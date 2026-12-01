@@ -866,6 +866,8 @@ struct EntryOrder {
     model_limit_price: Option<f64>,
     candidate_atr: Option<f64>,
     route_owner: Option<super::routing::Ownership>,
+    #[cfg(feature = "studio-script")]
+    producer_node_id: Option<String>,
 }
 
 fn reference_target(order: &EntryOrder, name: &str, tick: f64) -> Option<f64> {
@@ -1028,6 +1030,8 @@ impl<'a> SourceSignal<'a> {
             model_limit_price: self.row["entryPrice"].as_f64(),
             candidate_atr: self.row["metadata"]["candidateAtr20"].as_f64(),
             route_owner,
+            #[cfg(feature = "studio-script")]
+            producer_node_id: self.row["producerNodeId"].as_str().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned),
         })
     }
 }
@@ -1095,6 +1099,18 @@ struct Lot {
 struct PendingExit { id: Option<String>, reason: &'static str, rule: Option<String>, next_open: Option<NextOpen>, quantity: f64, source_index: usize }
 
 impl Lot {
+    #[cfg(feature = "studio-script")]
+    fn script_position(&self, track_lot: bool) -> Value {
+        let owner = self.order.route_owner.as_ref();
+        let mut position = json!({"symbol":self.order.symbol,"isFlat":false,
+            "side":self.side.position().to_ascii_lowercase(),"quantity":self.quantity,
+            "entryPrice":self.entry_price,"entryTime":utc_clock(self.entry),
+            "ownerRouteKey":owner.map(|owner| &owner.key),"entryRouteEpisodeId":owner.map(|owner| &owner.episode),
+            "entryProducerNodeId":self.order.producer_node_id});
+        if track_lot { position["lotId"] = json!(self.order.id); }
+        position
+    }
+
     fn open_entry(&self) -> OpenEntry {
         OpenEntry {source:self.order.source_time,occurrence:self.order.source_occurrence,
             filled_at:self.entry,side:self.side,price:self.entry_price,quantity:self.quantity}
@@ -2275,6 +2291,12 @@ impl<'a> Ledger<'a> {
             quantity: self.lot.as_ref().map_or(0.0, |lot| lot.quantity),
             pending_entry: self.pending_entry.is_some(), pending_exit: self.pending_exit.is_some(),
         }
+    }
+
+    #[cfg(feature = "studio-script")]
+    pub(super) fn script_positions(&self) -> Vec<Value> {
+        if let Some(capacity) = &self.capacity { return capacity.script_positions(); }
+        self.lot.iter().map(|lot| lot.script_position(false)).collect()
     }
 
     pub(super) fn route_position(&self) -> Option<super::routing::Position> {

@@ -70,7 +70,7 @@ struct BlackoutWindow {
     label: Value,
 }
 
-fn truthy(value: &Value) -> bool {
+pub(super) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(value) => *value,

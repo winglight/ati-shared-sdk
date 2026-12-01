@@ -50,6 +50,11 @@ impl CapacityBook {
         self.slots.iter().filter_map(|slot| slot.lot.as_ref()).map(Lot::open_entry).collect()
     }
 
+    #[cfg(feature = "studio-script")]
+    pub(super) fn script_positions(&self) -> Vec<Value> {
+        self.slots.iter().filter_map(|slot| slot.lot.as_ref()).map(|lot| lot.script_position(true)).collect()
+    }
+
     fn observation(&self) -> Value {
         let open: Vec<_> = self.slots.iter().filter_map(|slot|slot.lot.as_ref()).map(|lot|lot.order.source_key.as_str()).collect();
         let pending: Vec<_> = self.slots.iter().filter_map(|slot|slot.pending.as_ref()).collect();

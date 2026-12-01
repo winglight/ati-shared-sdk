@@ -51,6 +51,8 @@ impl ExitPreview {
                 side,symbol:symbol.to_owned(),feedback_reference:None,next_open:None,required_exit:None,
                 references:signal.row["referenceLevels"].clone(),effective_stop:None,model_limit_price:None,
                 candidate_atr:None,route_owner:None,
+                #[cfg(feature = "studio-script")]
+                producer_node_id:None,
             };
             let lot = Lot { entry:bar.start,entry_raw:price,entry_price:price,quantity,initial_quantity:quantity,side,
                 initial_stop:None,initial_risk:None,initial_atr:ledger.current_atr(),stop:None,target:None,watermark:price,

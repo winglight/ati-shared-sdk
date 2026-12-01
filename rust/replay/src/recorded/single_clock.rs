@@ -724,6 +724,7 @@ impl Features {
     }
 }
 
+#[derive(Clone)]
 struct Clock<'a> {
     symbol: &'a str,
     timeframe: &'a str,
@@ -880,10 +881,68 @@ struct CodedSignal<'a> {
     checkpoint_hash: Option<String>,
     computation_plan: Option<Value>,
     retained_feature_rows: usize,
+    snapshots: Vec<CodedSnapshot<'a>>,
+}
+
+#[cfg(feature = "studio-script")]
+struct CodedSnapshot<'a> {
+    port: &'a str,
+    path: &'a str,
+    config: &'a Value,
+}
+
+#[cfg(feature = "studio-script")]
+impl CodedSnapshot<'_> {
+    fn clock(value: &Value) -> String {
+        let label = value.as_str().map(str::trim).filter(|label| !label.is_empty());
+        let clock = if let Some(label) = label {
+            DateTime::parse_from_rfc3339(label).ok().map(|clock| clock.to_utc())
+                .or_else(|| label.replace(' ', "T").parse::<chrono::NaiveDateTime>().ok().map(|clock| clock.and_utc()))
+                .or_else(|| label.parse::<chrono::NaiveDate>().ok()?.and_hms_opt(0, 0, 0).map(|clock| clock.and_utc()))
+        } else { Some(chrono::Utc::now()) };
+        clock.map_or_else(|| label.unwrap_or_default().to_owned(), |clock| {
+            let format = if clock.timestamp_subsec_micros() == 0 { SecondsFormat::Secs } else { SecondsFormat::Micros };
+            clock.to_rfc3339_opts(format, false)
+        })
+    }
+
+    fn project(&self, primary_symbol: &str, positions: &[Value]) -> Value {
+        let snapshot = if self.port == "market" {
+            let quote = &self.config["quote"];
+            let symbol = if entry_risk::truthy(&quote["symbol"]) { quote["symbol"].as_str() } else { Some(primary_symbol) };
+            let symbol = symbol.map(str::trim).filter(|symbol| !symbol.is_empty()).map(str::to_uppercase);
+            let number = |value: &Value| value.as_str().map(|value| value.replace('%', "").trim().parse::<f64>().ok())
+                .unwrap_or_else(|| value.as_f64()).filter(|number| number.is_finite() && *number != 0.0);
+            let price = ["last", "price", "markPrice"].into_iter().map(|field| &quote[field])
+                .find(|value| entry_risk::truthy(value)).and_then(number).unwrap_or_default();
+            let bid = number(&quote["bid"]).unwrap_or(price);
+            let ask = number(&quote["ask"]).unwrap_or(price);
+            json!({"type":"market_snapshot", "data":{"symbol":symbol,"price":price,
+                "bid":bid,"ask":ask,"timestamp":Self::clock(&quote["timestamp"])},
+                "meta":{"snapshotType":"quote"},"trace":{},"artifacts":{},"stats":{"fields":4}})
+        } else {
+            let positions: Vec<_> = if positions.is_empty() {
+                self.config["positions"].as_array().into_iter().flatten().filter(|position| position.is_object()).collect()
+            } else { positions.iter().collect() };
+            json!({"type":"market_snapshot", "data":{"positions":positions,"accountId":self.config["accountId"]},
+                "meta":{"snapshotType":"account_positions"},"trace":{},"artifacts":{},"stats":{"positions":positions.len()}})
+        };
+        match self.path {
+            "$.data" => snapshot["data"].clone(),
+            _ => snapshot,
+        }
+    }
 }
 
 #[cfg(feature = "studio-script")]
 impl CodedSignal<'_> {
+    fn attach_snapshots(&self, inputs: &mut Value, symbol: &str, ledger: Option<&lifecycle::Ledger<'_>>) {
+        for snapshot in &self.snapshots {
+            let positions = if snapshot.port == "context" { ledger.map(lifecycle::Ledger::script_positions) } else { None };
+            inputs[snapshot.port] = snapshot.project(symbol, positions.as_deref().unwrap_or_default());
+        }
+    }
+
     fn feature_row(names: &[String], values: &[ScalarValue], bar: Bar, clock: &Clock<'_>) -> Result<Value> {
         let mut row = serde_json::Map::new();
         for (name, value) in names.iter().zip(values) {
@@ -908,14 +967,26 @@ impl CodedSignal<'_> {
         Ok(row)
     }
 
+    fn indicator_metadata(&self, carry: usize, retained: usize) -> Value {
+        json!({"indicatorConfig":self.feature_config,"computationPlan":self.computation_plan,
+            "incrementalReplayContextRows":carry,"incrementalReplayRetainedRows":retained})
+    }
+
+    fn indicator_window(&self, names: &[String], rows: Vec<Vec<ScalarValue>>) -> Value {
+        // Column names are invariant across the window. Send them once and
+        // reuse the guest's raw market window for the script's artifact view.
+        json!({"type":"feature_set","data":{},"meta":self.indicator_metadata(0, 0),
+            "artifacts":{"bars":null},"stats":{"rows":rows.len()},"trace":{},
+            "__atiFeatureWindow":{"columns":names,"rows":rows}})
+    }
+
     fn input(&self, rows: Vec<Value>, carry: usize, retained: usize, raw_bars: bool,
              transitions: Vec<Value>, checkpoint: Option<Value>) -> Value {
         let latest = rows.last().cloned().unwrap_or_else(|| json!({}));
         let feature_names = latest.as_object().into_iter().flatten().map(|(name, _)| name).collect::<Vec<_>>();
         let is_machine = self.feature_kind == "feature.state_machine";
-        let mut meta = json!({"featureNames": feature_names, "indicatorConfig": self.feature_config,
-            "incrementalReplayContextRows": carry, "incrementalReplayRetainedRows": retained.min(rows.len()),
-            "computationPlan": self.computation_plan});
+        let mut meta = self.indicator_metadata(carry, retained.min(rows.len()));
+        meta["featureNames"] = json!(feature_names);
         let mut stats = json!({"rows": rows.len()});
         let mut trace = json!({});
         let bars = if self.shared_market_artifact() { Value::Null }
@@ -1188,14 +1259,14 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     if enhanced && direct_named {
         return Err(invalid("EE Signal Engine does not pass aliased inputs to its decision rules"));
     }
-    let raw_script = scripted && graph.incoming(decision).len() == 1
-        && graph.incoming(decision)[0]["toInputKey"] == "bars";
+    let raw_script = scripted && !graph.incoming(decision).iter().any(|edge| edge["toInputKey"] == "features");
     let anchor = if direct_named {
         decision_config.and_then(|config| config["anchorInput"].as_str()).ok_or_else(|| invalid("missing historical decision anchor"))?
     } else if raw_script { "bars" } else { "features" };
     let mut inputs = BTreeMap::new();
     let mut analysis = None;
     let mut script_market_input = None;
+    let mut script_snapshots = BTreeMap::new();
     if let Some(route) = &routed { inputs.insert(anchor,route.anchor); }
     for edge in graph.incoming(decision).iter().filter(|_| routed.is_none()) {
         if enhanced && edge["toInputKey"] == "analysis" {
@@ -1215,6 +1286,16 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
             {
                 return Err(invalid("unsupported Coded Signal market input"));
             }
+            continue;
+        }
+        if scripted && let Some(port @ ("market" | "context")) = edge["toInputKey"].as_str() {
+            let kind = if port == "market" { "source.market_quote" } else { "source.account_positions" };
+            let path = edge["fromPath"].as_str().unwrap_or_default();
+            let node = snapshot_source(edge, kind)?;
+            if script_snapshots.insert(port, (path, node)).is_some() {
+                return Err(invalid("duplicate Coded Signal snapshot input"));
+            }
+            snapshot_nodes.insert(node);
             continue;
         }
         let (port, path) = if raw_script { ("bars", "$.data.bars") } else { ("features", "$") };
@@ -1335,7 +1416,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     if script_market_input.is_some_and(|node| node != source_node) {
         return Err(invalid("Coded Signal raw bars and features require the same market source"));
     }
-    extra_edges += usize::from(script_market_input.is_some());
+    extra_edges += usize::from(script_market_input.is_some()) + script_snapshots.len();
     let (symbol, timeframe) = asof::source_identity(source_config)?;
     let width = timeframe_width(timeframe).expect("validated native market resolution");
     let shared_features = usize::from(stage_nodes.contains(upstream));
@@ -1559,6 +1640,8 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 feature_node_id: anchor_node, feature_config, checkpoint_hash, computation_plan: None,
                 market_config: (raw_script || script_market_input.is_some()).then_some(source_config),
                 retained_feature_rows: 0,
+                snapshots: script_snapshots.into_iter().map(|(port, (path, node))|
+                    CodedSnapshot { port, path, config:&graph.node(node)["config"] }).collect(),
             })
         }).transpose()?,
     };
@@ -2270,6 +2353,7 @@ impl<'workflow> Program<'workflow> {
                 if script.market_config.is_some() {
                     input["bars"] = json!(market_rows);
                 }
+                script.attach_snapshots(&mut input, self.symbol, None);
                 let outcome = runtime.rows(input, script.projection, true, None)?;
                 let emitted = !outcome.is_empty();
                 let mut by_clock: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
@@ -2297,7 +2381,7 @@ impl<'workflow> Program<'workflow> {
         #[cfg(feature = "studio-script")]
         let raw_script_capacity = script.as_ref().map_or(0, CodedSignal::market_window);
         #[cfg(feature = "studio-script")]
-        let mut script_feature_bars = VecDeque::<Bar>::new();
+        let mut script_feature_bars = VecDeque::<(Bar, Clock<'_>)>::new();
         let mut bars = buffered.into_iter().map(Ok).chain(source).enumerate().peekable();
         let preserve_source_ordinal = matches!(plan.mode(), SignalTraceTask::Simulation { .. });
         let mut scored = 0;
@@ -2359,7 +2443,7 @@ impl<'workflow> Program<'workflow> {
                 } else if script.market_config.is_some() {
                     if script.shared_market_artifact() {
                         if script_feature_bars.len() == raw_script_capacity { script_feature_bars.pop_front(); }
-                        script_feature_bars.push_back(bar);
+                        script_feature_bars.push_back((bar, clock.clone()));
                     }
                     let row = CodedSignal::market_row(bar, &clock)?;
                     let mut input = if raw_script_initialized {
@@ -2377,16 +2461,22 @@ impl<'workflow> Program<'workflow> {
                         // indicators must restart at the current window origin.
                         let mut features = Features::compile(script.feature_config, self.width)?;
                         features.bind_cash(plan.cash_feature_calendar.as_ref())?;
-                        features.initialize_indicators(script_feature_bars.make_contiguous());
+                        for movement in features.directional_kernels() {
+                            let mut seed = movement.seed();
+                            for (bar, _) in &script_feature_bars {
+                                seed.observe(*bar);
+                                if seed.ready() { break; }
+                            }
+                            movement.bind_seed(&seed);
+                        }
                         let mut rows = Vec::with_capacity(script_feature_bars.len());
-                        for (index, &bar) in script_feature_bars.iter().enumerate() {
-                            let clock = Clock::new(bar, self.symbol, self.timeframe)?;
-                            let row = features.step(bar, &clock, index)?;
-                            rows.push(CodedSignal::indicator_row(&features.names, &row, bar, &clock)?);
+                        for (index, (bar, clock)) in script_feature_bars.iter().enumerate() {
+                            rows.push(features.step(*bar, clock, index)?);
                         }
                         self.features.computed_rows += features.computed_rows;
-                        input["features"] = script.input(rows, 0, 0, true, Vec::new(), None)["features"].take();
+                        input["features"] = script.indicator_window(&features.names, rows);
                     }
+                    script.attach_snapshots(&mut input, self.symbol, Some(&ledger));
                     let candidates = runtime.rows(input, script.projection, true, Some((raw_script_capacity, bar.start)))?;
                     CodedSignal::at_timestamp(candidates, bar.start)
                 } else {
@@ -2408,8 +2498,9 @@ impl<'workflow> Program<'workflow> {
                         let carry = usize::from(previous.is_some());
                         let checkpoint = self.script_checkpoint(script, Some(&current), &transitions);
                         let rows = previous.into_iter().chain([current]).collect();
-                        let candidates = runtime.rows(script.input(rows, carry, 0, false, transitions, checkpoint),
-                            script.projection, false, None)?;
+                        let mut input = script.input(rows, carry, 0, false, transitions, checkpoint);
+                        script.attach_snapshots(&mut input, self.symbol, Some(&ledger));
+                        let candidates = runtime.rows(input, script.projection, false, None)?;
                         CodedSignal::at_timestamp(candidates, bar.start)
                     }
                 };

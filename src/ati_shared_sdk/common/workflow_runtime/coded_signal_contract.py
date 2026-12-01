@@ -284,11 +284,28 @@ def coded_signal_restore_inputs(
             # A script can mutate its own rows without changing subsequent windows.
             inputs["bars"] = [dict(row) for row in market_history]
     if raw_bars and "features" in inputs:
-        artifacts = inputs["features"]["artifacts"]
+        features = inputs["features"]
+        artifacts = features["artifacts"]
         if artifacts["bars"] is None:
             artifacts["bars"] = [dict(row) for row in inputs["bars"]]
         else:
             restore_clocks(artifacts["bars"])
+        if (window := features.pop("__atiFeatureWindow", None)) is not None:
+            rows = []
+            for raw, cells in zip(artifacts["bars"], window["rows"], strict=True):
+                row = dict(zip(window["columns"], cells, strict=True))
+                row.setdefault("eventTime", row["timestamp"].removesuffix("Z") + "+00:00")
+                row.setdefault("availableAt", raw["end"])
+                row["timestamp"] = row["eventTime"]
+                row["end"] = row["availableAt"]
+                for flag in ("isClosed", "closed"):
+                    if flag in raw:
+                        row[flag] = raw[flag]
+                rows.append(row)
+            latest = rows[-1]
+            features["data"] = {"symbol": latest["symbol"], "latest": dict(latest),
+                                "rows": len(rows), "featureRows": rows}
+            features["meta"]["featureNames"] = sorted(latest)
     return inputs
 
 

@@ -219,6 +219,8 @@ mod tests {
             source_time:0, source_index:0, source_occurrence:0, source_key:String::new(), id:String::new(),
             side:Side::Long, symbol:"MNQ".into(), feedback_reference:None, next_open:None, required_exit:None,
             references:Value::Null, effective_stop:None, model_limit_price:None, candidate_atr:None, route_owner:None,
+            #[cfg(feature = "studio-script")]
+            producer_node_id:None,
         };
         let mut lot = Lot {
             entry:0, entry_raw:100.0, entry_price:100.0, quantity:1.0, initial_quantity:1.0, side:Side::Long,
