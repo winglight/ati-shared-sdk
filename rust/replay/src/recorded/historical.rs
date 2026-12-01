@@ -19,7 +19,8 @@ use super::{Bar, CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, Display, EXPLICIT_END,
 use crate::{Result, formula::ScalarFormula, invalid, plan::Task, workflow::WorkflowGraph};
 
 pub const PLAN_VERSION: &str = "ati-studio-historical-plan.v2";
-const MAX_PLAN_BYTES: usize = 512 * 1024;
+// Match the SDK transport cap, including per-bar context publication receipts.
+const MAX_PLAN_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_BATCH: usize = 8192;
 pub(super) const MAX_ROWS: usize = 2_000_000;
 pub(super) const BAR_BYTES: usize = 53;
@@ -1198,6 +1199,21 @@ mod tests {
         receipt().restore(&mut body.as_slice(), &mut request).unwrap();
         assert_eq!(request["dataSource"]["bars"], json!([{"close":101,"volume":null}]));
         assert_eq!(request["dataSource"]["datasetId"], "test");
+    }
+
+    #[test]
+    fn plan_reader_accepts_large_proofs_and_rejects_oversized_headers() {
+        let clock = json!({"timestamp":"2025-01-02T14:00:00Z","availableAt":"2025-01-02T15:00:00Z"});
+        let proof = json!({"contextProof":{"observations":vec![clock; 9000]}});
+        let data = serde_json::to_vec(&proof).unwrap();
+        assert!(data.len() > 512 * 1024);
+        let mut packet = (data.len() as u32).to_le_bytes().to_vec();
+        packet.extend_from_slice(&data);
+        let (decoded, digest) = read_plan::<Value>(&mut packet.as_slice()).unwrap();
+        assert_eq!(decoded, proof);
+        assert_eq!(digest, format!("{:x}", Sha256::digest(data)));
+        let oversized = ((MAX_PLAN_BYTES + 1) as u32).to_le_bytes();
+        assert_eq!(read_plan::<Value>(&mut oversized.as_slice()).unwrap_err().to_string(), "RUST_STUDIO_PLAN_SIZE_INVALID");
     }
 
     fn frame(bytes: &mut Vec<u8>, time: i64) {

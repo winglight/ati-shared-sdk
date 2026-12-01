@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalBarColumns
 from ati_shared_sdk.common.market_data.read_semantics import BAR_CONTEXT_SOURCE_FIELDS, BAR_READ_SEMANTICS_VERSION, BAR_TIMING_FIELDS
 from ati_shared_sdk.common.market_data.references import MarketDataReferenceError, StudioMarketDataReferenceReader, encode_reference_locator
-from ati_shared_sdk.common.rust_historical import _encode_columns, _read_report
+from ati_shared_sdk.common.rust_historical import _encode_columns, _pack_plan, _read_report
 
 
 def columns(*labels: datetime, null_price: bool = False) -> HistoricalBarColumns:
@@ -40,6 +40,21 @@ def test_column_packing_rejects_subsecond_and_null_values():
         _encode_columns(columns(clock + timedelta(microseconds=1)), 300)
     with pytest.raises(ValueError, match="RUST_STUDIO_BAR_INVALID"):
         _encode_columns(columns(clock, null_price=True), 300)
+
+
+def test_plan_retains_long_context_publication_receipts():
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    observations = [
+        {"timestamp": (start + timedelta(hours=i)).isoformat(),
+         "availableAt": (start + timedelta(hours=i + 1)).isoformat()}
+        for i in range(7500)
+    ]
+    plan = {"request": {"execution": {"researchSourceBarCoverage": [
+        {"datasetKey": "MNQ|1h", "contextProof": {"observations": observations}},
+    ]}}}
+    packed = _pack_plan(plan)
+    assert Struct("<I").unpack_from(packed)[0] == len(packed) - 4 > 512 * 1024
+    assert json.loads(packed[4:]) == plan
 
 
 def test_report_readback_requires_the_requested_identity(tmp_path):

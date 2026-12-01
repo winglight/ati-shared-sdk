@@ -26,7 +26,8 @@ _LENGTH = Struct("<I")
 _BAR = Struct("<qi5dB")
 _DAILY_FIELDS = Struct("<qqq32s")
 _MAX_BATCH = 8192
-_MAX_PLAN_BYTES = 512 * 1024
+# Long multi-timeframe research can carry a publication receipt per context bar.
+_MAX_PLAN_BYTES = 16 * 1024 * 1024
 _MAX_CHART_FIELDS_BYTES = 32_768
 _CHART_BASE_FIELDS = frozenset(("timestamp", "time", "symbol", "timeframe", "open", "high", "low", "close", "volume"))
 _ZONE = ZoneInfo("America/New_York")
