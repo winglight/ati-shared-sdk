@@ -1905,6 +1905,7 @@ async def refresh_request_research_bar_coverage(
 
 def validate_request_research_bar_coverage(
     request: Any, *, datasets: Sequence[tuple[str, str]] | None = None,
+    preserve_exact: bool = False,
 ) -> list[dict[str, Any]] | None:
     execution = getattr(request, "execution", None)
     policy = getattr(execution, "researchBarCoveragePolicy", None)
@@ -1914,7 +1915,7 @@ def validate_request_research_bar_coverage(
         getattr(execution, "researchSourceBarCoverage", None), policy=policy,
         start=request.start_time, end=request.end_time,
         source_windows=getattr(execution, "researchContextSourceWindows", None),
-        observed_only=True,
+        observed_only=not preserve_exact,
     )
     from ati_shared_sdk.common.market_data.coverage_contract import context_phase_read_windows, phase_context_evaluation_start, validate_context_history, validate_coverage_roles, validate_prepared_context_history
 
