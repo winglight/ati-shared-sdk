@@ -124,6 +124,16 @@ fn run() -> Result<()> {
         }
         return result;
     }
+    #[cfg(unix)]
+    if let [command, output] = args.as_slice()
+        && command == "historical-studio-arrow"
+    {
+        let result = recorded::run_historical_arrow(&PathBuf::from(output), io::stdin().lock());
+        if let Ok(seconds) = process_cpu_seconds() {
+            println!("CPU_SECONDS {seconds:.6}");
+        }
+        return result;
+    }
     if let [command, manifest, output] = args.as_slice()
         && command == "prepared-portfolio"
     {

@@ -420,6 +420,36 @@ def _set_study_simulation_sessions(request):
 
 
 class HistoricalMarketDataPipeline:
+    def prepare_rust_studio_arrow(self, request: Any, sources, *, final_labels):
+        from ati_shared_sdk.common.market_data.references import freeze_native_redis_bar_reads
+        from ati_shared_sdk.common.market_data.warmup_prefix import request_prefixes
+        from ati_shared_sdk.common.rust_historical import PreparedArrowReplay
+
+        locator = request.market_data_snapshot_locator
+        manifest = decode_reference_locator(locator)
+        if (is_historical_bar_model(request_historical_bar_model(request))
+                or request_prefixes(request, manifest=manifest)
+                or getattr(request.execution, "dailyExecutionClock", None) is not None):
+            return None
+        if getattr(request.execution, "researchDataWindow", None) is not None:
+            validate_request_research_data_window(request)
+        bindings = getattr(request, "market_data_source_bindings", None)
+        _validate_bound_source_manifest(manifest, bindings)
+        try:
+            reads = freeze_native_redis_bar_reads(locator, sources=sources, end=request.end_time,
+                                                  bindings=bindings, final_labels=final_labels)
+        except (ValueError, KeyError, TypeError):
+            # Older prepared references can still use the existing typed stream.
+            return None
+        if any(not source["chunks"] for source in reads):
+            return None
+        return PreparedArrowReplay(
+            sources=reads,
+            payloads=lambda: self._cache_reader.iter_prepared_arrow(reads),
+            renew=lambda: self._cache_reader.renew_prepared_arrow(reads),
+            ttl_seconds=self._cache_reader.prepared_payload_ttl_seconds,
+        )
+
     async def iter_rust_studio_bars(self, request: Any, symbol: str, timeframe: str, *, columnar: bool = True,
                                    final_label: datetime | None = None):
         """Stream the existing prepared source, including its frozen warmup prefix."""

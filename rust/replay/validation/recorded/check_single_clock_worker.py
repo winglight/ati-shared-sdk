@@ -65,6 +65,14 @@ class PreparedData(studio.HistoricalMarketDataPipeline):
         self.sources = []
         self.batch_sizes = []
         self.columnar_batches = 0
+        self.arrow_sources = None
+        self.native_redis_socket = False
+
+    def prepare_rust_studio_arrow(self, request, sources, *, final_labels):
+        prepared = super().prepare_rust_studio_arrow(request, sources, final_labels=final_labels)
+        if prepared is not None:
+            self.arrow_sources = prepared.sources
+        return prepared
 
     async def iter_rust_studio_bars(self, request, symbol, timeframe, *, columnar=True, final_label=None):
         self.sources.append((symbol, timeframe))
@@ -132,8 +140,8 @@ def backtest_analysis_options(run_id, request):
 
 
 class InlineBacktestWorker(studio.RustHistoricalWorker):
-    def __init__(self, rust_bin, evidence_root):
-        super().__init__(rust_bin, evidence_root=evidence_root)
+    def __init__(self, rust_bin, evidence_root, **transport):
+        super().__init__(rust_bin, evidence_root=evidence_root, **transport)
         self.analysis = None
 
     async def execute(self, kind, run_id, workflow, request, market_data, **options):
@@ -193,10 +201,14 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
     evidence_root = None if args.report_only else args.output
     adapter = None
     if implementation == "rust":
+        socket = getattr(args, "prepared_redis_socket", None)
+        transport = {"prepared_arrow": getattr(args, "prepared_arrow", False), "prepared_redis_socket": socket}
+        if market is not None:
+            market.native_redis_socket = socket is not None
         if monte_carlo is not None:
-            adapter = InlineBacktestWorker(args.rust_bin, evidence_root)
+            adapter = InlineBacktestWorker(args.rust_bin, evidence_root, **transport)
         else:
-            adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root)
+            adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root, **transport)
     if adapter:
         started = perf_counter()
         try:
@@ -675,6 +687,16 @@ async def bind_observed_study(kind, request, market, locator):
 
 
 def transport_receipt(market, sources):
+    if market.arrow_sources is not None:
+        observed = [(source["symbol"], source["timeframe"]) for source in market.arrow_sources]
+        if set(observed) != set(map(tuple, sources)) or market.sources:
+            raise ValueError("Rust worker used unexpected prepared Arrow sources")
+        return {
+            "preparedSources": observed,
+            "nativeArrow": True,
+            "nativeRedisSocket": market.native_redis_socket,
+            "preparedChunkRows": [chunk["rows"] for source in market.arrow_sources for chunk in source["chunks"]],
+        }
     if (len(market.sources) != len(sources) or set(market.sources) != set(map(tuple, sources))
             or not market.batch_sizes or max(market.batch_sizes) > 8192):
         raise ValueError(f"Rust worker did not use the bounded independent sources {sources!r}")
@@ -733,7 +755,9 @@ async def frozen_worker(frozen, output, implementation, binary, socket):
             original_init(self, run_id, limit=max(limit, trace_limit), timeframe=timeframe)
 
         NativeExecutionTrace.__init__ = capture_complete_trace
-    args = argparse.Namespace(rust_bin=binary, output=output, report_only=True)
+    args = argparse.Namespace(rust_bin=binary, output=output, report_only=True,
+                              prepared_arrow=task.get("preparedArrow", False),
+                              prepared_redis_socket=socket if task.get("preparedRedisSocket") else None)
     output.mkdir()
     async with Redis(unix_socket_path=str(socket)) as redis:
         market = PreparedData(redis, columnar=task["columnar"])
@@ -840,6 +864,8 @@ async def compare_cold(args, kind, workflow, packet, locator, timeframe, sources
     frozen = args.output / f"{kind}-frozen-task.json"
     frozen.write_text(json.dumps({"kind": kind, "workflow": workflow, "packet": packet, "locator": locator,
                                  "timeframe": timeframe, "sources": sources,
+                                 "preparedArrow": getattr(args, "prepared_arrow", False),
+                                 "preparedRedisSocket": getattr(args, "prepared_redis_socket", None) is not None,
                                  "columnar": not args.row_transport, "traceLimit":args.trace_limit}, allow_nan=False))
     native = await freeze_native_redis_worker(args, kind, workflow, packet, locator) if args.native_redis_cold else None
     samples = []
@@ -1201,6 +1227,8 @@ def main():
         parser.add_argument(field, type=Path)
     parser.add_argument("--report-only", action="store_true", help="Disable separate native event files")
     parser.add_argument("--row-transport", action="store_true", help="Use row packing for a transport baseline")
+    parser.add_argument("--prepared-arrow", action="store_true", help="Stream pinned Redis Arrow chunks through the Studio worker")
+    parser.add_argument("--prepared-redis-socket", type=Path, help="Use the prepared Redis socket from the Studio worker")
     parser.add_argument("--initial-cash", type=float, default=100_000)
     parser.add_argument("--scored-bars", type=int, help="Cap the observed bars to keep the complete trace")
     parser.add_argument("--extra-fixture", action="append", default=[], help="Additional independently observed SYMBOL=PATH")
@@ -1266,6 +1294,8 @@ def main():
                         help="Retain a larger event trace for direct Redis parity checks")
     parser.add_argument("--warmup-skip", type=int, default=0, help="Freeze a later scoring boundary in the prepared source")
     args = parser.parse_args()
+    if args.prepared_redis_socket is not None and args.prepared_redis_socket.resolve() != args.redis_socket.resolve():
+        parser.error("--prepared-redis-socket must name the benchmark's isolated Redis socket")
     if args.uploaded_dataset and (args.cold_repeats or args.report_only or args.python_only or args.kind == ["simulation"]):
         parser.error("--uploaded-dataset compares the two Backtest workers with native evidence")
     if args.native_redis_cold and (args.cold_repeats <= 0 or args.row_transport):

@@ -2,10 +2,10 @@
 
 use std::{
     collections::VecDeque, fs::File, io::{self, BufRead, BufReader, Cursor, Read, Write},
-    os::unix::net::UnixStream, path::Path, time::Duration,
+    os::unix::net::UnixStream, path::{Path, PathBuf}, time::Duration,
 };
 
-use arrow_array::{Array, BooleanArray, Float64Array, LargeStringArray, RecordBatch, StringArray, cast::AsArray, types::{Int8Type, Int16Type,
+use arrow_array::{Array, BooleanArray, Float64Array, LargeStringArray, RecordBatch, StringArray, cast::AsArray, types::{Float32Type, Float64Type, Int8Type, Int16Type,
     Int32Type, Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type}};
 use arrow_ipc::reader::StreamReader;
@@ -49,6 +49,14 @@ struct Source {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ArrowRead {
+    sources: Vec<Source>,
+    redis_socket: Option<PathBuf>,
+    ttl_seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Chunk {
     key: String,
     checksum: String,
@@ -65,15 +73,43 @@ pub(crate) fn run(job: &Path, socket: &Path, output: &Path) -> Result<()> {
         return Err(invalid("invalid frozen Studio Redis job"));
     }
     let is_portfolio = task["schema"] == "ati-prepared-shared-account.v1";
-    let packet = serde_json::to_vec(&task)?;
-    let size = u32::try_from(packet.len())?;
-    let framed = size.to_le_bytes().into_iter().chain(packet).collect::<Vec<_>>();
+    let framed = frame(&task)?;
     let order = if is_portfolio { portfolio::source_order(&task)? } else { historical::source_order(Cursor::new(&framed))? };
+    validate_sources(&task, &sources, &order)?;
+    replay(output, framed, task, sources, Redis::connect(socket)?, ttl_seconds, trace_limit)
+}
+
+pub(crate) fn run_arrow(output: &Path, mut input: impl Read) -> Result<()> {
+    let (task, _) = historical::read_plan::<Value>(&mut input)?;
+    let framed = frame(&task)?;
+    let order = historical::source_order(Cursor::new(&framed))?;
+    historical::ready(format!("ARROW SOURCES {}\n", serde_json::to_string(&order)?).as_bytes())?;
+    let (read, _) = historical::read_plan::<Option<ArrowRead>>(&mut input)?;
+    let Some(ArrowRead { sources, redis_socket, ttl_seconds }) = read else {
+        return historical::run(output, Cursor::new(framed).chain(input));
+    };
+    validate_sources(&task, &sources, &order)?;
+    match (redis_socket, ttl_seconds) {
+        (Some(socket), Some(ttl)) if socket.is_absolute() && (86_400..=31_536_000).contains(&ttl) => {
+            replay(output, framed, task, sources, Redis::connect(&socket)?, ttl, super::studio::trace::DEFAULT_LIMIT)
+        }
+        (None, None) => replay(output, framed, task, sources, ArrowStream(input), 0, super::studio::trace::DEFAULT_LIMIT),
+        _ => Err(invalid("invalid Studio Arrow Redis connection")),
+    }
+}
+
+fn frame(task: &Value) -> Result<Vec<u8>> {
+    let packet = serde_json::to_vec(task)?;
+    let size = u32::try_from(packet.len())?;
+    Ok(size.to_le_bytes().into_iter().chain(packet).collect())
+}
+
+fn validate_sources(task: &Value, sources: &[Source], order: &[(String, String)]) -> Result<()> {
     if !order.iter().map(|(symbol, timeframe)| (symbol.as_str(), timeframe.as_str()))
         .eq(sources.iter().map(|source| (source.symbol.as_str(), source.timeframe.as_str()))) {
         return Err(invalid("frozen Redis source order does not match the historical plan"));
     }
-    for source in &sources { source.validate()?; }
+    for source in sources { source.validate()?; }
     if let Some((start, end)) = historical::research_window(&task["request"])? {
         let authorized = |clock| chrono::DateTime::from_timestamp(clock, 0)
             .is_some_and(|time| start <= time && time <= end);
@@ -82,6 +118,12 @@ pub(crate) fn run(job: &Path, socket: &Path, output: &Path) -> Result<()> {
             return Err(invalid("research_data_window_violation"));
         }
     }
+    Ok(())
+}
+
+fn replay(output: &Path, framed: Vec<u8>, task: Value, sources: Vec<Source>,
+          input: impl PayloadInput, ttl_seconds: u64, trace_limit: usize) -> Result<()> {
+    let is_portfolio = task["schema"] == "ati-prepared-shared-account.v1";
     let chart_source_count = if is_portfolio && task["studioBacktest"].is_object() {
         task["sources"].as_array().expect("validated portfolio sources").len()
     } else { 0 };
@@ -90,7 +132,7 @@ pub(crate) fn run(job: &Path, socket: &Path, output: &Path) -> Result<()> {
             rule["enabled"] != false && rule["semantic"] == "protection.staged"
         })).then(|| (task["request"]["symbols"][0].as_str().unwrap_or_default().to_owned(),
                      task["request"]["timeframe"].as_str().unwrap_or_default().to_owned()));
-    let transport = RedisBars::new(socket, sources, ttl_seconds, is_portfolio, chart_source_count, protection_volume)?;
+    let transport = RedisBars::new(input, sources, ttl_seconds, is_portfolio, chart_source_count, protection_volume);
     let source = Cursor::new(framed).chain(transport);
     if is_portfolio { portfolio::run_studio_stream(output, source) }
     else { historical::run_with_trace_limit(output, source, trace_limit) }
@@ -215,6 +257,16 @@ fn chart_value(column: &dyn Array, index: usize) -> Result<Value> {
             Value::String(clock.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         }
         DataType::Boolean => Value::Bool(column.as_any().downcast_ref::<BooleanArray>().expect("typed closure").value(index)),
+        DataType::Float32 => Value::from(f64::from(column.as_primitive::<Float32Type>().value(index))),
+        DataType::Float64 => Value::from(column.as_primitive::<Float64Type>().value(index)),
+        DataType::Int8 => Value::from(column.as_primitive::<Int8Type>().value(index)),
+        DataType::Int16 => Value::from(column.as_primitive::<Int16Type>().value(index)),
+        DataType::Int32 => Value::from(column.as_primitive::<Int32Type>().value(index)),
+        DataType::Int64 => Value::from(column.as_primitive::<Int64Type>().value(index)),
+        DataType::UInt8 => Value::from(column.as_primitive::<UInt8Type>().value(index)),
+        DataType::UInt16 => Value::from(column.as_primitive::<UInt16Type>().value(index)),
+        DataType::UInt32 => Value::from(column.as_primitive::<UInt32Type>().value(index)),
+        DataType::UInt64 => Value::from(column.as_primitive::<UInt64Type>().value(index)),
         DataType::Utf8 => Value::String(column.as_any().downcast_ref::<StringArray>().expect("typed metadata").value(index).to_owned()),
         DataType::LargeUtf8 => Value::String(column.as_any().downcast_ref::<LargeStringArray>().expect("typed metadata").value(index).to_owned()),
         _ => return Err(invalid("unsupported frozen Redis chart metadata type")),
@@ -313,6 +365,36 @@ fn timestamp_at(column: &dyn Array, index: usize) -> Result<i64> {
 
 struct Redis(BufReader<UnixStream>);
 
+trait PayloadInput {
+    fn get(&mut self, chunks: &[Chunk]) -> Result<VecDeque<Vec<u8>>>;
+    fn renew(&mut self, _chunks: &[Chunk], _ttl: &str) -> Result<()> { Ok(()) }
+    fn finish(&mut self) -> Result<()> { Ok(()) }
+}
+
+struct ArrowStream<R>(R);
+
+impl<R: Read> PayloadInput for ArrowStream<R> {
+    fn get(&mut self, chunks: &[Chunk]) -> Result<VecDeque<Vec<u8>>> {
+        let mut payloads = VecDeque::with_capacity(chunks.len());
+        for _ in chunks {
+            let mut size = [0; 4];
+            self.0.read_exact(&mut size)?;
+            let size = u32::from_le_bytes(size) as usize;
+            if !(1..=MAX_PAYLOAD).contains(&size) {
+                return Err(invalid("invalid prepared Arrow payload length"));
+            }
+            let mut payload = vec![0; size];
+            self.0.read_exact(&mut payload)?;
+            payloads.push_back(payload);
+        }
+        Ok(payloads)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if self.0.read(&mut [0])? == 0 { Ok(()) } else { Err(invalid("RUST_STUDIO_TRAILING_INPUT")) }
+    }
+}
+
 impl Redis {
     fn connect(socket: &Path) -> Result<Self> {
         let stream = UnixStream::connect(socket)?;
@@ -339,7 +421,9 @@ impl Redis {
         line.truncate(line.len() - 2);
         Ok(line)
     }
+}
 
+impl PayloadInput for Redis {
     fn get(&mut self, refs: &[Chunk]) -> Result<VecDeque<Vec<u8>>> {
         let mut command = Vec::new();
         let mut args: Vec<_> = refs.iter().map(|item| item.key.as_str()).collect();
@@ -381,8 +465,8 @@ impl Redis {
     }
 }
 
-struct RedisBars {
-    client: Redis,
+struct RedisBars<P> {
+    client: P,
     sources: VecDeque<Source>,
     ttl: String,
     cursor: usize,
@@ -394,12 +478,12 @@ struct RedisBars {
     protection_volume: Option<(String, String)>,
 }
 
-impl RedisBars {
-    fn new(socket: &Path, sources: Vec<Source>, ttl: u64, portfolio: bool, chart_source_count: usize,
-           protection_volume: Option<(String, String)>) -> Result<Self> {
-        Ok(Self { client: Redis::connect(socket)?, sources: sources.into(), ttl: ttl.to_string(), cursor: 0,
+impl<P: PayloadInput> RedisBars<P> {
+    fn new(client: P, sources: Vec<Source>, ttl: u64, portfolio: bool, chart_source_count: usize,
+           protection_volume: Option<(String, String)>) -> Self {
+        Self { client, sources: sources.into(), ttl: ttl.to_string(), cursor: 0,
             group_start: 0, blobs: VecDeque::new(), wire: Cursor::new(Vec::new()), portfolio, chart_source_count,
-            protection_volume })
+            protection_volume }
     }
 
     fn next_bytes(&mut self) -> Result<Option<Vec<u8>>> {
@@ -427,11 +511,12 @@ impl RedisBars {
             }
             if !bytes.is_empty() { return Ok(Some(bytes)); }
         }
+        self.client.finish()?;
         Ok(None)
     }
 }
 
-impl Read for RedisBars {
+impl<P: PayloadInput> Read for RedisBars<P> {
     fn read(&mut self, destination: &mut [u8]) -> io::Result<usize> {
         if destination.is_empty() { return Ok(0); }
         let count = self.wire.read(destination)?;

@@ -99,6 +99,14 @@ explicit end and closed indication. All numeric values use little-endian
 encoding. A successful exit publishes `studio-report.json`, `trades.json`
 and `measurement.json` to the caller-owned output directory.
 
+`historical-studio-arrow OUTPUT` accepts the same plan. It returns the ordered
+source identities in an `ARROW SOURCES` receipt. The SDK binds those identities to
+the existing immutable Redis references, sends the length-prefixed read
+descriptors, and then sends the original Arrow payload bytes. Each payload is
+length-prefixed and checked by the Rust process against the frozen source before
+evaluation. The Studio adapter can also supply a trusted local Redis Unix socket
+so the same Rust process fetches and decodes the original Arrow chunks.
+
 Both task kinds currently accept the three-clock MACD/RSI/EMA/pivot workflow
 family. The compiler resolves node
 roles through graph input ports. It binds indicator periods, supported scalar

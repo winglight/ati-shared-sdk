@@ -304,6 +304,35 @@ class StudioMarketDataReferenceReader:
         self._redis_manager = redis_manager
         self._ttl_seconds = max(24 * 60 * 60, int(ttl_seconds))
 
+    @property
+    def prepared_payload_ttl_seconds(self) -> int:
+        return self._ttl_seconds
+
+    async def iter_prepared_arrow(self, sources) -> AsyncIterator[bytes]:
+        """Read ordered immutable chunks for the Rust Arrow decoder."""
+        client = await self._redis_manager.get_client()
+        for source in sources:
+            keys = [chunk["key"] for chunk in source["chunks"]]
+            for offset in range(0, len(keys), _MGET_BATCH_SIZE):
+                batch = keys[offset:offset + _MGET_BATCH_SIZE]
+                payloads = await observe_redis_operation(
+                    asyncio.wait_for(read_immutable_payloads(client, batch, many=True), timeout=_REDIS_READ_TIMEOUT_SECONDS),
+                    operation="MGET_BUDGET",
+                )
+                if not isinstance(payloads, (list, tuple)) or len(payloads) != len(batch):
+                    raise MarketDataReferenceError("prepared Arrow Redis response is incomplete")
+                for payload in payloads:
+                    if not isinstance(payload, bytes):
+                        raise MarketDataReferenceError(f"prepared market-data payload expired: {source['symbol']}|{source['timeframe']}")
+                    if not 0 < len(payload) <= _BAR_PAYLOAD_MAX_BYTES:
+                        raise MarketDataReferenceError("invalid prepared Arrow payload size")
+                    yield payload
+
+    async def renew_prepared_arrow(self, sources) -> None:
+        client = await self._redis_manager.get_client()
+        keys = list(dict.fromkeys(chunk["key"] for source in sources for chunk in source["chunks"]))
+        await _renew_payload_keys(client, keys, self._ttl_seconds)
+
     async def iter_bar_batches(
         self, locator: str | None, *, symbol: str, timeframe: str,
         start: datetime, end: datetime, source_version: str, source_manifest: str,

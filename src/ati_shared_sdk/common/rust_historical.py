@@ -7,8 +7,9 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import aclosing, suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
@@ -32,6 +33,28 @@ _MAX_CHART_FIELDS_BYTES = 32_768
 _CHART_BASE_FIELDS = frozenset(("timestamp", "time", "symbol", "timeframe", "open", "high", "low", "close", "volume"))
 _ZONE = ZoneInfo("America/New_York")
 _Report = TypeVar("_Report")
+
+
+@dataclass(frozen=True)
+class PreparedArrowReplay:
+    sources: list[dict[str, Any]]
+    payloads: Callable[[], AsyncIterator[bytes]]
+    renew: Callable[[], Awaitable[None]]
+    ttl_seconds: int
+    redis_socket: Path | None = None
+
+
+def _named_sources(header: bytes, prefix: bytes, primary: tuple[str, str]) -> list[tuple[str, str]]:
+    received = json.loads(header[len(prefix):])
+    if not isinstance(received, list) or not received or any(
+        not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str)
+        or _frame_width(item[1]) is None for item in received
+    ):
+        raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
+    named = [tuple(item) for item in received]
+    if len(set(named)) != len(named) or primary not in named:
+        raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
+    return named
 
 
 def _frame_width(timeframe):
@@ -328,7 +351,7 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
     await writer.drain()
 
 
-def _pack_plan(payload: Mapping[str, Any]) -> bytes:
+def _pack_plan(payload: Any) -> bytes:
     plan = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
     if len(plan) > _MAX_PLAN_BYTES:
         raise ValueError("RUST_STUDIO_PLAN_SIZE_INVALID")
@@ -738,6 +761,7 @@ async def run_historical_studio(
     report_decoder: Callable[[bytes], _Report] | None = None,
     candidate_workflow_hash: str | None = None,
     candidate_source_identity: Mapping[str, Any] | None = None,
+    prepare_arrow: Callable[[list[tuple[str, str]]], PreparedArrowReplay | None] | None = None,
 ) -> dict[str, Any] | _Report:
     """Submit one prepared task and read the native report after successful exit.
 
@@ -769,7 +793,7 @@ async def run_historical_studio(
         candidate_workflow_hash=candidate_workflow_hash, candidate_source_identity=candidate_source_identity,
     )
     process = await asyncio.create_subprocess_exec(
-        str(executable), "historical-studio", str(output),
+        str(executable), "historical-studio-arrow" if prepare_arrow is not None else "historical-studio", str(output),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -779,21 +803,40 @@ async def run_historical_studio(
         process.stdin.write(plan)
         await process.stdin.drain()
         header = await process.stdout.readline()
+        arrow = None
+        if prepare_arrow is not None:
+            prefix = b"ARROW SOURCES "
+            if not header.startswith(prefix):
+                if not header or header.startswith(b"CPU_SECONDS "):
+                    await process.wait()
+                    raise _failure(await stderr)
+                raise ValueError("RUST_STUDIO_UNEXPECTED_ARROW_RECEIPT")
+            order = _named_sources(header, prefix, (request["symbols"][0], request["timeframe"]))
+            arrow = prepare_arrow(order)
+            descriptor = None
+            if arrow is not None:
+                descriptor = {"sources": arrow.sources}
+                if arrow.redis_socket is not None:
+                    descriptor["redisSocket"] = str(arrow.redis_socket)
+                    descriptor["ttlSeconds"] = arrow.ttl_seconds
+            process.stdin.write(_pack_plan(descriptor))
+            await process.stdin.drain()
+            header = await process.stdout.readline()
         requested_frame = request.get("timeframe")
         width = _frame_width(requested_frame)
         single_frame = (requested_frame, width) if width is not None and header == f"READY {requested_frame}\n".encode() else None
         named_prefix = b"READY SOURCES "
-        if header.startswith(named_prefix):
+        if arrow is not None and (header.startswith(named_prefix) or single_frame is not None or header == b"READY\n"):
+            if arrow.redis_socket is None:
+                async with aclosing(arrow.payloads()) as chunks:
+                    async for payload in chunks:
+                        process.stdin.write(_LENGTH.pack(len(payload)))
+                        process.stdin.write(payload)
+                        await process.stdin.drain()
+            frames = ()
+        elif header.startswith(named_prefix):
             primary = (request["symbols"][0], request["timeframe"])
-            received = json.loads(header[len(named_prefix):])
-            if not isinstance(received, list) or not received or any(
-                not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str)
-                or _frame_width(item[1]) is None for item in received
-            ):
-                raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
-            named = [tuple(item) for item in received]
-            if len(set(named)) != len(named) or primary not in named:
-                raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
+            named = _named_sources(header, named_prefix, primary)
             for symbol, timeframe in named:
                 if read_named_batches is not None:
                     bars = read_named_batches(symbol, timeframe)
@@ -811,7 +854,7 @@ async def run_historical_studio(
             frames = _FRAMES
         elif single_frame is not None and request.get("timeframe") == single_frame[0]:
             frames = (single_frame,)
-        elif not header:
+        elif not header or header.startswith(b"CPU_SECONDS "):
             await process.wait()
             raise _failure(await stderr)
         else:
@@ -829,6 +872,8 @@ async def run_historical_studio(
         process.stdin.close()
         if await process.wait() != 0:
             raise _failure(await stderr)
+        if arrow is not None and arrow.redis_socket is None:
+            await arrow.renew()
         report = await asyncio.to_thread(_read_report, output, run_id, report_decoder)
         if candidate_workflow_hash is not None:
             sidecar = await asyncio.to_thread((output / "candidate-ledger.json").read_bytes)

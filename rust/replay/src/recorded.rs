@@ -42,6 +42,8 @@ pub use portfolio::{run as run_portfolio, run_stream as run_portfolio_stream};
 #[cfg(unix)]
 pub(crate) use redis_bars::run as run_historical_local_redis;
 #[cfg(unix)]
+pub(crate) use redis_bars::run_arrow as run_historical_arrow;
+#[cfg(unix)]
 pub(crate) use historical::source_order as historical_source_order;
 pub use single_clock::{SignalTraceTask, run as run_single_clock_signals, run_studio as run_single_clock_studio};
 
