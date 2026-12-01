@@ -8,22 +8,43 @@ from pathlib import Path
 from compare import COMPUTATION_TRACE_KINDS, check_report_trace, first_diff
 
 
+def empty_legacy_population(report):
+    shadow = report.get("runtimeParityShadow") or {}
+    layers = {row["layer"]: row for row in (shadow.get("artifact") or {}).get("layers", [])}
+    causal = report.get("causalEvidence") or {}
+    empty_hash = hashlib.sha256(b"[]").hexdigest()
+    return (shadow.get("status") == "captured"
+            and not report["tradeList"]
+            and bool(causal.get("counts"))
+            and all(value == 0 for value in causal["counts"].values())
+            and layers.get("riskDecisions", {}).get("evidenceLevel") == "missing"
+            and all(layers.get(name, {}).get("itemCount") == 0
+                    and layers[name].get("contentHash") == empty_hash
+                    for name in ("signals", "orders", "fills", "positions")))
+
+
 def compare(python, rust, trades):
     reference = dict(python)
     candidate = dict(rust)
-    observed_bars = reference["executionTrace"]["observedBars"]
-    events = check_report_trace(reference["executionTrace"], candidate["executionTrace"], observed_bars)
-    for trace in (reference["executionTrace"], candidate["executionTrace"]):
-        business_count = sum(count for kind, count in trace["counts"].items() if kind not in COMPUTATION_TRACE_KINDS)
-        if events != business_count:
-            raise ValueError("comparison requires the complete business trace")
     trace = candidate["executionTrace"]
-    if not trace["truncated"]:
-        digest = hashlib.sha256()
-        for event in trace["events"]:
-            digest.update(json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode() + b"\n")
-        if digest.hexdigest() != trace["eventStreamHash"]:
-            raise ValueError("Rust trace digest does not match the retained events")
+    if reference["executionTrace"] is None and trace is None and all(map(empty_legacy_population, (reference, candidate))):
+        observed_bars = reference["window"]["primaryBars"]
+        events = 0
+    else:
+        if reference["executionTrace"] is None or trace is None:
+            raise ValueError("comparison requires a retained business trace or proven empty legacy population")
+        observed_bars = reference["executionTrace"]["observedBars"]
+        events = check_report_trace(reference["executionTrace"], trace, observed_bars)
+        for source in (reference["executionTrace"], trace):
+            business_count = sum(count for kind, count in source["counts"].items() if kind not in COMPUTATION_TRACE_KINDS)
+            if events != business_count:
+                raise ValueError("comparison requires the complete business trace")
+        if not trace["truncated"]:
+            digest = hashlib.sha256()
+            for event in trace["events"]:
+                digest.update(json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode() + b"\n")
+            if digest.hexdigest() != trace["eventStreamHash"]:
+                raise ValueError("Rust trace digest does not match the retained events")
     observability = {}
     for key in ("generatedAt", "engineeringPerformance", "executionTrace", "logs"):
         if key in reference:
@@ -34,6 +55,13 @@ def compare(python, rust, trades):
                 raise ValueError("runtime baseline timestamp differs from its report")
             report["runtimeBaseline"] = dict(report["runtimeBaseline"])
             report["runtimeBaseline"].pop("generatedAt")
+    for report, original in ((reference, python), (candidate, rust)):
+        shadow = report.get("runtimeParityShadow")
+        if shadow is not None and shadow.get("status") == "captured":
+            artifact = dict(shadow["artifact"])
+            if artifact.pop("capturedAt") != original["generatedAt"]:
+                raise ValueError("runtime parity capture timestamp differs from its report")
+            report["runtimeParityShadow"] = {**shadow, "artifact": artifact}
     difference = first_diff(reference, candidate) or first_diff(python["tradeList"], trades, "trades")
     if difference:
         raise ValueError(f"Studio report differs at {difference}")

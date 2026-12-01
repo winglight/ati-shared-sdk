@@ -21,6 +21,14 @@ pub(super) struct Report {
 }
 
 impl Report {
+    pub(super) fn attach_empty_shadow(&mut self, request: &Value, run_id: &str, trades: &[Trade<'_>]) -> Result<()> {
+        let report = json!({"execution":self.fields["execution"],"orders":self.fields["orders"]});
+        let capture = super::shadow::empty_run(request, run_id, &self.fields["generatedAt"], trades,
+            &report, Some(&self.curves.daily_pnl))?;
+        self.fields.insert("runtimeParityShadow".into(), capture);
+        Ok(())
+    }
+
     pub(super) fn inline_baseline(&self, input: &ReportInput, data: &Data, trades: &[Trade<'_>]) -> crate::backtest_analysis::Baseline {
         use crate::backtest_analysis::{Baseline, Trade as AnalysisTrade, number};
 

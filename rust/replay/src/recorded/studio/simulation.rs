@@ -758,7 +758,7 @@ pub(super) fn build(
             "emptyExecution":empty_execution,
             "source":"native_simulation_order_and_trade_ledgers","scope":"INTERNAL_LEDGER","crossRunnerParity":false},
         "causalEvidence":audit.causal,"feeDiagnostics":{"scheduleVersion":execution["feeProfileId"],"commission":data.fees,"grossPnl":data.gross,"netPnl":data.net_sum,"checksPassed":has_fills},
-        "fillDiagnostics":{"fillProfileId":null,"fillModel":execution["fillModel"],"minFillQuantity":minimum_fill,"maxFillQuantity":maximum_fill,
+        "fillDiagnostics":{"fillProfileId":execution["fillProfileId"],"fillModel":execution["fillModel"],"minFillQuantity":minimum_fill,"maxFillQuantity":maximum_fill,
              "closedPositions":closed_positions,"orderCount":entry_fills.len() + closed_without_fill,
              "estimatedOrderCount":audit.checked,"unfilledCandidateCount":audit.not_filled - closed_without_fill,
              "partialExitCount":n-closed_positions,"calibrated":false},

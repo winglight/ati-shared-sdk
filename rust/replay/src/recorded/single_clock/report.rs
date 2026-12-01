@@ -381,7 +381,6 @@ impl Plan {
                 || stock && matches!(request["marketDataAdjustmentView"].as_str(), Some("qfq_split" | "hfq_split")))
             || request["taskTemplateId"] != "run_template.default" && !prop_template
                 && !(stock && request["taskTemplateId"] == "run_template.alpaca_us_equity_paper")
-            || !request["unifiedRuntimeShadow"].is_null()
             || execution.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(),
                 "initialCash" | "defaultQuantity" | "currency" | "commissionModel" | "feeProfileId" |
                 "slippageModel" | "fillModel" | "allowPyramiding" | "flattenAtEnd" | "maxHoldingBars" |
@@ -394,7 +393,9 @@ impl Plan {
                 | "sourceScoreCalendar" | "sourceSelectionBinding" | "researchDataWindow" | "researchSourceBarCoverage"
                 | "researchDatasetRoles" | "researchContextHistoryRequirements" | "researchContextSourceWindows"
                 | "researchContextReadWindows" | "researchContextEvaluationStartTime"
-            ) && !execution[key].is_null()))
+            ) && !execution[key].is_null()
+                && (request["unifiedRuntimeShadow"].is_null()
+                    || !matches!(key.as_str(), "costProfileId" | "fillProfileId" | "executionProfileId"))))
             || !matches!(execution["allowPyramiding"], Value::Bool(_) | Value::Null)
             // Ordinary historical admission still checks flat or paired entry eligibility.
             || execution["allowPyramiding"] == true && (simulation

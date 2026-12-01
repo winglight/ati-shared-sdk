@@ -7,6 +7,7 @@ pub(super) mod metrics;
 mod model_account;
 mod model_settlements;
 pub(super) mod prop;
+pub(super) mod shadow;
 pub(super) mod simulation;
 mod source_window;
 pub(super) mod trace;
@@ -481,6 +482,15 @@ pub(super) fn build(
             report["executionTrace"] = trace;
         }
         report["generatedAt"] = generated_at();
+        if !request["unifiedRuntimeShadow"].is_null() {
+            report["causalEvidence"] = shadow::empty_simulation_causality(&input, &report)?;
+            report["executionLedgerEvidence"]["status"] = json!("INSUFFICIENT");
+            report["executionLedgerEvidence"]["checks"] = report["eventReconciliation"]["checks"].clone();
+            report["executionLedgerEvidence"]["missing"] = json!(["incomplete_native_causal_population"]);
+            report["executionLedgerEvidence"]["emptyExecution"] = json!(false);
+            report["runtimeParityShadow"] = shadow::empty_run(&request, &input.spec.run_id,
+                &report["generatedAt"], &trades, &report, None)?;
+        }
         if input.spec.request.is_some() {
             report["runtimeBaseline"] = simulation::runtime_baseline(&report);
         }
@@ -508,6 +518,9 @@ pub(super) fn build(
             backtest::engineering_performance(native, report_started.elapsed().as_secs_f64()));
         report.fields.insert("executionTrace".into(), trace);
         report.fields.insert("generatedAt".into(), generated_at());
+        if !request["unifiedRuntimeShadow"].is_null() {
+            report.attach_empty_shadow(&request, &input.spec.run_id, &trades)?;
+        }
         if let Some(config) = inline_backtest_analysis {
             let analysis = config.analyze(report.inline_baseline(&input, &data, &trades))?;
             write_json(output, "backtest-analysis.json", &analysis)?;

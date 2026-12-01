@@ -322,6 +322,7 @@ fn check_envelope(plan: &Plan, admission: bool) -> Result<()> {
     {
         return Err(invalid("RUST_STUDIO_PLAN_INVALID"));
     }
+    studio::shadow::validate_supported(&plan.request, &plan.workflow)?;
     for (field, epoch) in [("startTime", plan.start), ("endTime", plan.end)] {
         if plan.request[field].as_str().and_then(|value| DateTime::parse_from_rfc3339(value).ok())
             .is_none_or(|value| value.timestamp() != epoch || value.timestamp_subsec_nanos() != 0)
@@ -1039,7 +1040,8 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         let capture = single_clock::report::Capture::new(output, &plan, start, end, report_only, trace_limit)?;
         let primary = program.source();
         let buffered_primary = bind_independent_sources(&mut program, &plan, end, &mut source)?;
-        if counterfactual || overlay.is_some() {
+        let empty_simulation_shadow = matches!(task, Task::Simulation) && !plan.request["unifiedRuntimeShadow"].is_null();
+        if counterfactual || overlay.is_some() || empty_simulation_shadow {
             let frames = model_primary_frames(buffered_primary, &mut source, width, end, plan.tick_size())?;
             let rows: Vec<_> = frames.iter().map(|frame| frame.bar).collect();
             let mut projection = if let Some(overlay) = overlay {
@@ -1056,6 +1058,8 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
                     let split = rows.partition_point(|bar| bar.start < start);
                     super::ml_projection::project_market_bars(overlay, primary.0, &rows[split..])?
                 }
+            } else if empty_simulation_shadow {
+                json!({"signals":[]})
             } else {
                 let (hash, source_identity) = candidate_context.as_ref().expect("validated candidate context");
                 let (outcomes, signals) = single_clock::counterfactual::replay(&mut program, &workflow, &plan, (&rows, &frames), start,
@@ -1104,7 +1108,9 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
             if source.read(&mut [0])? != 0 {
                 return Err(invalid("RUST_STUDIO_TRAILING_INPUT"));
             }
-            input.spec.request = report_request;
+            if let Some(request) = report_request {
+                input.spec.request = Some(request);
+            }
             let (orders, risk_events, pre_execution) = if let Some(final_orders) = final_orders {
                 (final_orders, execution_risks.clone(), Some((risk_events, orders)))
             } else { (orders, risk_events, None) };
