@@ -86,6 +86,28 @@ package installation supplies the adapter. Build and provision the Rust
 executable separately with Cargo. The market reader remains with the service
 that prepared the immutable references.
 
+The local Coded Signal build uses a WebAssembly module in the same executor
+process. Build the module with Rust 1.97 and the `wasm32-wasip1` target, then
+build the executor with its `studio-script` feature.
+
+```sh
+cargo +1.97 build --manifest-path script_vm/Cargo.toml --release --locked --target wasm32-wasip1
+cargo +1.91 build --release --locked --features studio-script
+cp script_vm/target/wasm32-wasip1/release/ati-studio-script-vm.wasm target/release/
+```
+
+The executor loads the module only when the prepared workflow contains a
+Coded Signal node. Calls use bounded memory and instruction budgets. The
+module receives the feature payload and node configuration, plus read access
+to the packaged IANA timezone database.
+
+For local cold-start comparisons, place an `ati-studio-script-cache.toml`
+beside the executable with a `[cache]` table and a writable `directory`.
+Run `ati-replay-prototype historical-studio-prepare-script-cache` on the
+installed executable to compile the VM module and verify that it can run a
+HOLD script before starting the timed runs. Each task compiles its own
+strategy source inside the guest.
+
 The plan contains the task kind, run identity, effective workflow and request,
 scoring window and optional report sampling metadata. The executor validates
 the plan and emits `READY` before reading bars. The data stream supplies

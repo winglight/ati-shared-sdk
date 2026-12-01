@@ -30,6 +30,8 @@ mod portfolio;
 mod redis_bars;
 mod single_clock;
 mod studio;
+#[cfg(feature = "studio-script")]
+pub(crate) use single_clock::prepare_script_cache;
 pub(crate) use studio::prop::{Point as PropPoint, grouped_equity as group_prop_equity};
 
 pub use historical::{

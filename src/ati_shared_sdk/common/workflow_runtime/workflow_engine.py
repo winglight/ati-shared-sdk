@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import builtins
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -135,31 +134,27 @@ from .schemas import (
     strategy_studio_node_primary_from_path,
 )
 from .semantic_capabilities import semantic_capabilities_for
+from .coded_signal_contract import (
+    _CODED_SIGNAL_ALLOWED_IMPORTS,
+    _coded_signal_import as _coded_signal_import,
+    _coerce_float,
+    _extract_contract_identity,
+    _extract_signal_rows,
+    _parse_timestamp,
+    _timestamp_to_iso,
+    _unwrap_node_output_data,
+    coded_signal_feature_latest,
+    coded_signal_globals,
+    coded_signal_helpers,
+    decision_result,
+    normalize_trade_signal,
+    normalize_trade_signals,
+    wrap_coded_signal_result,
+)
 from .row_merge import RowMergeError, compile_row_merge_config, merge_row_aligned_features
 
-_US_EASTERN = ZoneInfo("America/New_York")
-_OPTION_LATE_CLOSE_UNDERLYINGS = frozenset({"SPY", "QQQ", "IWM"})
-_CODED_SIGNAL_ALLOWED_IMPORTS = frozenset({"datetime", "math", "statistics", "zoneinfo"})
 _CODED_SIGNAL_ENTRY_ARG_COUNT = 3
 _OWNERSHIP_SAFETY_BYPASS_SOURCES = frozenset({"account_risk", "emergency_exit"})
-
-
-def _coded_signal_import(
-    name: str,
-    globals: Mapping[str, Any] | None = None,
-    locals: Mapping[str, Any] | None = None,
-    fromlist: Sequence[str] | None = (),
-    level: int = 0,
-) -> Any:
-    if level != 0:
-        raise ImportError("relative imports are not allowed in coded signal nodes")
-    root_name = name.split(".", 1)[0]
-    if root_name not in _CODED_SIGNAL_ALLOWED_IMPORTS:
-        raise ImportError(f"module `{name}` is not allowed in coded signal nodes")
-    safe_globals = dict(globals or {})
-    safe_locals = dict(locals or {})
-    safe_fromlist = tuple(fromlist or ())
-    return builtins.__import__(name, safe_globals, safe_locals, safe_fromlist, level)
 
 
 def _validate_coded_signal_source(
@@ -227,52 +222,6 @@ def _format_coded_signal_exception(source_code: str, exc: Exception) -> str:
     return "\n".join(parts)
 
 
-def _parse_timestamp(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    normalized = text.replace("Z", "+00:00") if text.endswith("Z") else text
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
-
-
-def _is_us_equity_option_session(timestamp: Any, symbol: Any = None) -> bool:
-    parsed = _parse_timestamp(timestamp)
-    if parsed is None:
-        return False
-    eastern = parsed.astimezone(_US_EASTERN)
-    if eastern.weekday() >= 5:
-        return False
-    start = time(9, 30)
-    symbol_token = str(symbol or "").strip().upper()
-    end = time(16, 15) if symbol_token in _OPTION_LATE_CLOSE_UNDERLYINGS else time(16, 0)
-    current = eastern.time()
-    return start <= current <= end
-
-
-def _coerce_float(value: Any) -> float | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    if isinstance(value, str):
-        text = value.strip().replace("%", "")
-        if not text:
-            return None
-        try:
-            return float(text)
-        except ValueError:
-            return None
-    return None
-
-
 def _coerce_int(value: Any, *, default: int) -> int:
     parsed = _coerce_float(value)
     if parsed is None:
@@ -317,77 +266,6 @@ def _normalize_symbol(value: Any) -> str | None:
         return None
     text = value.strip().upper()
     return text or None
-
-
-def _extract_contract_identity(source: Any) -> dict[str, Any]:
-    if not isinstance(source, Mapping):
-        return {}
-    candidates: list[Mapping[str, Any]] = [source]
-    for key in ("contractIdentity", "contract_identity", "contract"):
-        nested = source.get(key)
-        if isinstance(nested, Mapping):
-            candidates.append(nested)
-
-    def first_text(*keys: str) -> str | None:
-        for candidate in candidates:
-            for key in keys:
-                value = candidate.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value.strip()
-        return None
-
-    def first_int(*keys: str) -> int | None:
-        for candidate in candidates:
-            for key in keys:
-                value = candidate.get(key)
-                if value is None or isinstance(value, bool):
-                    continue
-                try:
-                    return int(value)
-                except (TypeError, ValueError):
-                    continue
-        return None
-
-    identity: dict[str, Any] = {}
-    sec_type = first_text("secType", "sec_type")
-    if sec_type:
-        identity["secType"] = sec_type.upper()
-        identity["sec_type"] = sec_type.upper()
-    exchange = first_text("exchange")
-    if exchange:
-        identity["exchange"] = exchange
-    currency = first_text("currency")
-    if currency:
-        identity["currency"] = currency
-    local_symbol = first_text("localSymbol", "local_symbol", "ibLocalSymbol", "ib_local_symbol")
-    if local_symbol:
-        identity["localSymbol"] = local_symbol
-        identity["local_symbol"] = local_symbol
-    contract_id = first_int("contractId", "contract_id", "conId", "con_id", "ibContractId", "ib_contract_id")
-    if contract_id is not None:
-        identity["contractId"] = contract_id
-        identity["contract_id"] = contract_id
-    last_trade_date = first_text(
-        "lastTradeDate",
-        "last_trade_date",
-        "lastTradeDateOrContractMonth",
-        "expiry",
-        "expiration",
-    )
-    if last_trade_date:
-        identity["lastTradeDate"] = last_trade_date
-        identity["last_trade_date"] = last_trade_date
-    strike = first_text("strike")
-    if strike:
-        identity["strike"] = strike
-    right = first_text("right")
-    if right:
-        identity["right"] = right.upper()
-    underlying_symbol = first_text("underlyingSymbol", "underlying_symbol")
-    if underlying_symbol:
-        identity["underlyingSymbol"] = underlying_symbol
-        identity["underlying_symbol"] = underlying_symbol
-    return identity
 
 
 def _bars_to_dicts(items: Sequence[MarketDataBarPayload]) -> list[dict[str, Any]]:
@@ -577,21 +455,6 @@ def _infer_interval_seconds_from_timestamps(timestamps: Sequence[Any]) -> int | 
     return deltas[len(deltas) // 2]
 
 
-def _timestamp_to_iso(value: Any) -> str | None:
-    if isinstance(value, datetime):
-        timestamp = value if value.tzinfo else value.replace(tzinfo=UTC)
-        return timestamp.astimezone(UTC).isoformat()
-    if isinstance(value, str) and value.strip():
-        text = value.strip()
-        try:
-            timestamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        except ValueError:
-            return text
-        timestamp = timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=UTC)
-        return timestamp.astimezone(UTC).isoformat()
-    return None
-
-
 def _interval_seconds(timeframe: str) -> int:
     return require_fixed_bar_timeframe_seconds(timeframe)
 
@@ -713,35 +576,6 @@ def _workflow_edge_condition_matches(payload: Any, condition: Any) -> bool:
         return True
     condition_payload = condition.model_dump(by_alias=True) if hasattr(condition, "model_dump") else condition
     return _condition_matches(payload, condition_payload)
-
-
-def _unwrap_node_output_data(payload: Any) -> Mapping[str, Any] | None:
-    if not isinstance(payload, Mapping):
-        return None
-    data = payload.get("data")
-    if isinstance(data, Mapping):
-        return data
-    return payload
-
-
-def _extract_signal_rows(payload: Any) -> list[dict[str, Any]]:
-    if not isinstance(payload, Mapping):
-        return []
-    candidates: list[Any] = [payload]
-    data = payload.get("data")
-    if isinstance(data, Mapping):
-        candidates.append(data)
-    for candidate in candidates:
-        raw_signals = candidate.get("signals")
-        if isinstance(raw_signals, Sequence) and not isinstance(raw_signals, (str, bytes)):
-            signals = [dict(item) for item in raw_signals if isinstance(item, Mapping)]
-            if signals:
-                return signals
-    for candidate in candidates:
-        latest_signal = candidate.get("latestSignal")
-        if isinstance(latest_signal, Mapping):
-            return [dict(latest_signal)]
-    return []
 
 
 def _extract_runtime_signal_rows(payload: Any) -> list[dict[str, Any]]:
@@ -6079,40 +5913,8 @@ class StrategyStudioWorkflowEngine:
             raise RuntimeError("Coded Signal 节点缺少 sourceCode 配置。")
         entry_function = str(node.config.get("entryFunction") or "generate_signal").strip() or "generate_signal"
         latest = self._extract_feature_latest(inputs.get("features"))
-        helpers = {
-            "decision_result": self._decision_result,
-            "coerce_float": _coerce_float,
-            "is_us_equity_option_session": _is_us_equity_option_session,
-            "latest": latest,
-        }
-        safe_globals: dict[str, Any] = {
-            "__builtins__": {
-                "abs": abs,
-                "all": all,
-                "any": any,
-                "min": min,
-                "max": max,
-                "sum": sum,
-                "len": len,
-                "range": range,
-                "enumerate": enumerate,
-                "getattr": getattr,
-                "sorted": sorted,
-                "round": round,
-                "str": str,
-                "int": int,
-                "float": float,
-                "bool": bool,
-                "dict": dict,
-                "list": list,
-                "set": set,
-                "tuple": tuple,
-                "zip": zip,
-                "isinstance": isinstance,
-                "Exception": Exception,
-                "__import__": _coded_signal_import,
-            }
-        }
+        helpers = coded_signal_helpers(latest, self._decision_result)
+        safe_globals = coded_signal_globals()
         local_scope: dict[str, Any] = {}
         try:
             exec(source_code, safe_globals, local_scope)
@@ -6126,20 +5928,7 @@ class StrategyStudioWorkflowEngine:
             result = signal_fn(inputs, dict(node.config), helpers)
         except Exception as exc:
             raise RuntimeError(f"Coded Signal 运行失败: {_format_coded_signal_exception(source_code, exc)}") from exc
-        if not isinstance(result, Mapping):
-            raise RuntimeError("Coded Signal 必须返回 dict。")
-        if isinstance(result.get("data"), Mapping) and isinstance(result.get("type"), str):
-            return dict(result)
-        action = str(result.get("action") or "HOLD").upper()
-        confidence = _coerce_float(result.get("confidence")) or (0.0 if action == "HOLD" else 0.5)
-        reason = str(result.get("reason") or "coded_signal")
-        wrapped = self._decision_result(action=action, confidence=confidence, latest=latest, reason=reason)
-        if isinstance(wrapped.get("data"), Mapping):
-            wrapped["data"] = {
-                **dict(wrapped["data"]),
-                **{key: value for key, value in result.items() if key not in {"type", "data"}},
-            }
-        return wrapped
+        return wrap_coded_signal_result(result, latest, self._decision_result)
 
     async def _execute_ee_signal_engine(
         self,
@@ -7087,61 +6876,12 @@ class StrategyStudioWorkflowEngine:
         else:
             passthrough_rows = _extract_runtime_signal_rows(decision)
 
-        def normalize_signal(raw: Mapping[str, Any]) -> dict[str, Any]:
-            row = dict(raw)
-            row_action = str(row.get("action") or row.get("side") or action or "HOLD").upper()
-            row["action"] = row_action
-            row["side"] = row.get("side") or ("long" if row_action in {"BUY", "EXIT_SHORT"} else "short" if row_action in {"SELL", "EXIT_LONG"} else row_action)
-            row["timestamp"] = _timestamp_to_iso(row.get("timestamp") or row.get("time")) or timestamp
-            if "entryPrice" not in row and "price" in row:
-                row["entryPrice"] = row.get("price")
-            return row
-
-        signals = [
-            normalize_signal(item)
-            for item in passthrough_rows
-            if str(item.get("action") or item.get("side") or "").upper() not in {"", "HOLD"}
-        ]
-        if not passthrough_rows:
-            signal = {
-                "symbol": data.get("symbol"),
-                "action": action,
-                "side": action,
-                "timestamp": timestamp,
-                "entryPrice": data.get("entryPrice") or data.get("price"),
-                "reason": data.get("reason"),
-                "confidence": data.get("confidence"),
-            }
-            for key in (
-                "signalId",
-                "routeKey",
-                "routeEpisodeId",
-                "producerNodeId",
-                "signalRole",
-                "intent",
-                "source",
-                "ownershipBypassReason",
-                "contract",
-                "direction",
-                "secType",
-                "underlyingSymbol",
-                "executionTarget",
-                "metadata",
-                "limitPrice",
-                "effectiveQuantity",
-                "quantityMultiplier",
-                "maxSlippageTicks",
-                "ttlSeconds",
-                "preEntryRisk",
-            ):
-                if key in data:
-                    signal[key] = data.get(key)
-            signals = [] if action == "HOLD" else [signal]
+        signals = normalize_trade_signals(passthrough_rows, data, action, timestamp)
         # Historical research/replay rows remain available to historical
         # consumers. Only the upstream runtime contract is actionable now;
         # copying history here promotes every old entry/exit into a new signal.
         runtime_signals = [
-            normalize_signal(item)
+            normalize_trade_signal(item, action, timestamp)
             for item in _extract_runtime_signal_rows(decision)
             if str(item.get("action") or item.get("side") or "").upper() not in {"", "HOLD"}
         ] if runtime_mode in {"research", "replay"} else list(signals)
@@ -7343,26 +7083,7 @@ class StrategyStudioWorkflowEngine:
         return rows if preserve_event_order else _sort_bars_chronologically(rows)
 
     def _extract_feature_latest(self, payload: Any) -> dict[str, Any]:
-        if isinstance(payload, Mapping):
-            latest = payload.get("latest")
-            if isinstance(latest, Mapping):
-                merged = dict(latest)
-                symbol = payload.get("symbol")
-                if symbol is not None and merged.get("symbol") is None:
-                    merged["symbol"] = symbol
-                return merged
-            data = payload.get("data")
-            if isinstance(data, Mapping):
-                latest = data.get("latest")
-                if isinstance(latest, Mapping):
-                    merged = dict(latest)
-                    symbol = data.get("symbol")
-                    if symbol is None:
-                        symbol = payload.get("symbol")
-                    if symbol is not None and merged.get("symbol") is None:
-                        merged["symbol"] = symbol
-                    return merged
-        return {}
+        return coded_signal_feature_latest(payload)
 
     def _extract_feature_rows(self, payload: Any) -> list[dict[str, Any]]:
         if isinstance(payload, Mapping):
@@ -7396,34 +7117,9 @@ class StrategyStudioWorkflowEngine:
         timestamp: Any | None = None,
         trace: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        resolved_timestamp = (
-            _timestamp_to_iso(timestamp)
-            or _timestamp_to_iso(latest.get("timestamp"))
-            or _timestamp_to_iso(latest.get("time"))
-            or _timestamp_to_iso(latest.get("end"))
-            or datetime.now(UTC).isoformat()
+        return decision_result(
+            action=action, confidence=confidence, latest=latest, reason=reason, timestamp=timestamp, trace=trace,
         )
-        contract_identity = _extract_contract_identity(latest)
-        metadata = {"engine": "rules"}
-        if contract_identity:
-            metadata["contractIdentity"] = contract_identity
-        return {
-            "type": "decision_result",
-            "data": {
-                "symbol": latest.get("symbol"),
-                "action": action,
-                "confidence": confidence,
-                "price": latest.get("close"),
-                "entryPrice": latest.get("close"),
-                "timestamp": resolved_timestamp,
-                "reason": reason,
-                **contract_identity,
-            },
-            "meta": metadata,
-            "trace": dict(trace or {}),
-            "artifacts": {},
-            "stats": {"signals": 0 if action == "HOLD" else 1},
-        }
 
     async def _load_bars_from_api(
         self,

@@ -69,6 +69,10 @@ fn run() -> Result<()> {
             println!("{}", recorded::HISTORICAL_PLAN_VERSION);
             return Ok(());
         }
+        #[cfg(feature = "studio-script")]
+        if command == "historical-studio-prepare-script-cache" {
+            return recorded::prepare_script_cache();
+        }
         if command == "historical-studio-check" {
             return recorded::check_historical(io::stdin().lock());
         }

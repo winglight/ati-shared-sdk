@@ -884,16 +884,21 @@ fn reference_target_error(target: Option<f64>, price: f64, side: Side) -> Option
 impl NextOpen {
     fn parse(metadata: Option<&BTreeMap<&str, &super::ScalarValue>>, time: i64) -> Result<Option<Self>> {
         let Some(metadata) = metadata else { return Ok(None) };
-        let exact = match metadata.get("nextBarOpenContract").map(|value| value.as_scalar()) {
-            None | Some(crate::formula::Scalar::Null) => return Ok(None),
-            Some(crate::formula::Scalar::Text("exact_next_open.v1")) => true,
-            Some(crate::formula::Scalar::Text("next_observed_open.v1")) => false,
+        let contract = metadata.get("nextBarOpenContract").map(|value| value.as_scalar());
+        let epoch = metadata.get("expectedNextBarOpenEpoch").and_then(|value| super::numeric(value));
+        Self::from_metadata(contract, epoch, time)
+    }
+
+    fn from_metadata(contract: Option<crate::formula::Scalar<'_>>, epoch: Option<f64>, time: i64) -> Result<Option<Self>> {
+        use crate::formula::Scalar;
+        let exact = match contract {
+            None | Some(Scalar::Null) => return Ok(None),
+            Some(Scalar::Text("exact_next_open.v1")) => true,
+            Some(Scalar::Text("next_observed_open.v1")) => false,
             _ => return Err(invalid("exact_next_bar_open_contract_invalid")),
         };
-        let epoch = match metadata.get("expectedNextBarOpenEpoch").map(|value| value.as_scalar()) {
-            Some(crate::formula::Scalar::Number(epoch)) if epoch.is_finite() && epoch >= time as f64 => epoch,
-            _ => return Err(invalid("exact_next_bar_open_clock_invalid")),
-        };
+        let epoch = epoch.filter(|epoch| epoch.is_finite() && *epoch >= time as f64)
+            .ok_or_else(|| invalid("exact_next_bar_open_clock_invalid"))?;
         Ok(Some(Self { epoch, exact }))
     }
 }
@@ -2354,6 +2359,48 @@ impl<'a> Ledger<'a> {
 
     pub(super) fn close_bar(&mut self, bar: Bar, open: OpenBar, signals: Vec<Signal<'_>>, last: bool) -> Result<Events> {
         self.close_source_bar(bar, bar.start, None, open, signals, last, WorkflowGuards::default())
+    }
+
+    #[cfg(feature = "studio-script")]
+    pub(super) fn close_coded_bar(&mut self, bar: Bar, open: OpenBar, rows: Vec<Value>,
+                                  symbol: &str, last: bool) -> Result<Events> {
+        let mut sources = Vec::with_capacity(rows.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for mut row in rows {
+            if !row.is_object() || !seen.insert(super::super::ml_projection::canonical_json(&row)?) {
+                continue;
+            }
+            let action = match row["action"].as_str() {
+                Some("BUY") => "BUY",
+                Some("SELL") => "SELL",
+                Some("EXIT_LONG") => "EXIT_LONG",
+                Some("EXIT_SHORT") => "EXIT_SHORT",
+                _ => return Err(invalid("unsupported historical Coded Signal action")),
+            };
+            if row["symbol"].as_str().is_some_and(|source| source != symbol) {
+                return Err(invalid("historical Coded Signal symbol differs from its market clock"));
+            }
+            row["timestamp"] = json!(utc_clock(bar.start).replace('T', " "));
+            if matches!(action, "BUY" | "SELL") && let Some(quantity) = self.terms.sizing.signal_quantity() {
+                row["quantity"] = json!(quantity);
+            }
+            let key = if let Some(key) = row["sourceSignalKey"].as_str().filter(|key| !key.is_empty()) {
+                key.to_owned()
+            } else if let Some(run_id) = self.run_id {
+                rehashed_signal(run_id, &row, &mut self.identity_json)?
+            } else {
+                super::super::ml_projection::occurrence_key(&row)?
+            };
+            let metadata = &row["metadata"];
+            let contract = match &metadata["nextBarOpenContract"] {
+                Value::Null => crate::formula::Scalar::Null,
+                Value::String(value) => crate::formula::Scalar::Text(value),
+                _ => return Err(invalid("exact_next_bar_open_contract_invalid")),
+            };
+            let next_open = NextOpen::from_metadata(Some(contract), metadata["expectedNextBarOpenEpoch"].as_f64(), bar.start)?;
+            sources.push(SourceSignal { row, key, action, symbol, timestamp: bar.start, next_open });
+        }
+        self.close_sources(bar, bar.start, None, open, sources, last)
     }
 
     pub(super) fn close_source_bar(&mut self, bar: Bar, label: i64, daily: Option<super::daily_clock::Row>,

@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.91"
 publish = false
 
+[features]
+studio-script = ["dep:wasmtime", "dep:wasmtime-wasi"]
+
 [dependencies]
 arrow-array = "57.0"
 arrow-ipc = "57.0"
@@ -18,6 +21,8 @@ num-traits = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
+wasmtime = { version = "=36.0.23", default-features = false, features = ["cache", "cranelift", "runtime", "std"], optional = true }
+wasmtime-wasi = { version = "=36.0.23", default-features = false, features = ["preview1"], optional = true }
 
 [profile.release]
 lto = "thin"

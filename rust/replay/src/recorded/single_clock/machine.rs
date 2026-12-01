@@ -78,6 +78,8 @@ struct Machine {
     id: String,
     state: String,
     variables: Vec<ScalarValue>,
+    #[cfg(feature = "studio-script")]
+    variable_names: Vec<(String, bool)>,
     transitions: Vec<Transition>,
     sequence: u64,
     age: u64,
@@ -149,6 +151,8 @@ impl Machines {
         let mut programs = Vec::new();
         let mut input_slots = BTreeSet::new();
         for machine in machines {
+            #[cfg(feature = "studio-script")]
+            let raw_variables = &config["machines"][programs.len()]["variables"];
             let mut transition_ids = BTreeSet::new();
             let fields: Vec<_> = machine.variables.keys().map(String::as_str).collect();
             let mut local_names = fields.clone();
@@ -193,7 +197,15 @@ impl Machines {
                 }
                 transitions.push(Transition { id: transition.id.clone(), from, to: transition.to.clone(), when, assignments });
             }
-            programs.push(Machine { id: machine.id, state: machine.initial_state, variables, transitions, sequence: 0, age:0 });
+            #[cfg(feature = "studio-script")]
+            let variable_names = machine.variables.keys().map(|name| {
+                let initial = &raw_variables[name]["initial"];
+                (name.clone(), initial.is_i64() || initial.is_u64())
+            }).collect();
+            programs.push(Machine { id: machine.id, state: machine.initial_state, variables, transitions, sequence: 0, age:0,
+                #[cfg(feature = "studio-script")]
+                variable_names,
+            });
         }
         let exports: Vec<_> = exports.into_iter().map(|(name, source)| {
             if global_names.contains(&name.as_str()) {
@@ -215,6 +227,41 @@ impl Machines {
 
     pub(super) fn export_names(&self) -> impl Iterator<Item = &str> {
         self.exports.iter().map(|(name, _)| name.as_str())
+    }
+
+    #[cfg(feature = "studio-script")]
+    pub(super) fn script_checkpoint(&self, latest: &Value, config_hash: &str, transitions_at_last_bar: &[Value]) -> Value {
+        use serde_json::json;
+
+        let machines = self.machines.iter().map(|machine| {
+            let transition = transitions_at_last_bar.iter().find(|trace| trace["machineId"] == machine.id);
+            let variables = machine.variable_names.iter().zip(&machine.variables).map(|((name, integer), value)| {
+                let value = match value {
+                    ScalarValue::Number(number) if *integer && number.fract() == 0.0
+                        && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(number) =>
+                        json!(*number as i64),
+                    _ => json!(value),
+                };
+                (name.clone(), value)
+            }).collect::<serde_json::Map<_, _>>();
+            (machine.id.clone(), json!({
+                "state": machine.state, "stateAgeBars": machine.age, "sequence": machine.sequence,
+                "variables": variables, "stores": {}, "transitioned": transition.is_some(),
+                "enteredState": transition.map(|row| &row["to"]), "exitedState": transition.map(|row| &row["from"]),
+                "lastTransitionId": transition.map(|row| &row["transitionId"]),
+            }))
+        }).collect::<serde_json::Map<_, _>>();
+        let mut checkpoint = json!({
+            "schemaVersion": "state_checkpoint.v2", "configHash": config_hash,
+            "lastInputTimestamp": latest["timestamp"], "lastInputBarIndex": latest["barIndex"],
+            "machines": machines, "windowDslVersion": "window_dsl.v4", "windowRequiresFixedOrigin": false,
+            "historyValueEncoding": "window_values.v1", "historyRows": [],
+        });
+        if self.market_clock {
+            checkpoint["marketClockScope"] = json!({"symbol":latest["symbol"],"timeframe":latest["timeframe"],
+                "version":"bar_clock.v1","timezone":"America/New_York"});
+        }
+        json!({latest["symbol"].as_str().expect("state partition symbol"): checkpoint})
     }
 
     pub(super) fn step(
