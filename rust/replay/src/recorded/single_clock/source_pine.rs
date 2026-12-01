@@ -81,10 +81,12 @@ impl Contract {
         } else if !admission {
             return Err(invalid("source_execution_actual_history_receipt_mismatch"));
         }
+        let fill_model = terms["fillModel"].as_str().or_else(|| terms["fillModel"]["type"].as_str());
         if terms["initialCash"].as_f64() != Some(10_000.0) || terms["defaultQuantity"].as_f64() != Some(1.0)
-            || terms["fillModel"]["type"] != "bar_close" || terms["slippageModel"]["ticks"].as_f64() != Some(0.0)
+            || fill_model != Some("bar_close") || terms["slippageModel"]["ticks"].as_f64() != Some(0.0)
             || !matches!(terms["commissionModel"].as_str(), Some("cash_per_contract" | "per_contract"))
-            || terms["allowPyramiding"] != false || terms["flattenAtEnd"] != false || terms["maxHoldingBars"] != 0
+            || !matches!(terms["allowPyramiding"], Value::Null | Value::Bool(false)) || terms["flattenAtEnd"] != false
+            || !(terms["maxHoldingBars"].is_null() || terms["maxHoldingBars"].as_u64() == Some(0))
         {
             return Err(invalid("source_execution_cost_quantity_fill_mismatch"));
         }
@@ -195,6 +197,7 @@ impl Contract {
         }
         let bar = last.ok_or_else(||invalid("source_execution_report_last_bar_missing"))?;
         capture.source_accounting = Some(ledger.source_accounting(&self, bar));
+        capture.source_observations(ledger.finish_source_observations()?);
         capture.open_entries = ledger.open_entries();
         capture.source_scoring = scoring.map(source_score::Ledger::finish).transpose()?;
         let execution = ledger.execution.ok_or_else(||invalid("missing source-owned execution facts"))?;

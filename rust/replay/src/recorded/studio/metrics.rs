@@ -34,7 +34,7 @@ pub(super) struct Data {
 }
 
 impl Data {
-    pub fn new(input: &ReportInput, trades: &[Trade<'_>]) -> Result<Self> {
+    pub fn new(input: &ReportInput, trades: &[Trade<'_>], simulation: bool) -> Result<Self> {
         let execution = &input.facts.execution;
         let ordinary = observed_data_days(&execution.days, input.spec.initial_cash, execution.data_day_bars)?;
         let research = match &input.replay {
@@ -82,7 +82,7 @@ impl Data {
             if (cash - (ending - prepaid)).abs() > 1e-8 || (marked - equity).abs() > 1e-8 {
                 return Err(invalid("source_execution_report_accounting_cash_mismatch"));
             }
-            fees += prepaid;
+            if !simulation { fees += prepaid; }
             ending = marked;
         } else if ending != equity && !(matches!(&input.replay,
             ReportReplay::SingleClock(report) if !report.open_entries.is_empty()) && !research_session) {
@@ -226,8 +226,13 @@ pub(super) fn trade_metrics(
     for trade in trades {
         *by_close_day.entry(trade.exit.local_day).or_default() += trade.exit.net;
         holding_seconds += (trade.exit.time - trade.fill.time) as f64;
-        holding_bars += trade.exit.holding_bars as f64;
-        zero_holdings += usize::from(trade.exit.holding_bars == 0);
+        let recorded_holding_bars = if matches!(&input.replay, ReportReplay::SingleClock(report) if report.source_accounting.is_some()) {
+            trade.row["holdingBars"].as_u64().unwrap_or(0)
+        } else {
+            trade.exit.holding_bars as u64
+        };
+        holding_bars += recorded_holding_bars as f64;
+        zero_holdings += usize::from(recorded_holding_bars == 0);
     }
     let returns: Vec<_> = by_close_day.values().map(|pnl| pnl / input.spec.initial_cash).collect();
     let (avg, dev) = moments(&returns);

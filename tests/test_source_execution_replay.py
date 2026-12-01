@@ -36,6 +36,26 @@ def test_legacy_checkpoint_and_model_remain_absent():
     assert 'source_execution' not in state.__getstate__()['state']
     assert pickle.loads(pickle.dumps(state)).source_execution is None
 
+@pytest.mark.parametrize("quantity", [1.0, 2.0])
+def test_simulation_reconciles_the_live_source_position_with_its_applied_fill(quantity):
+    from ati_shared_sdk.common.historical_runtime.audit import HistoricalReplayAudit
+
+    closed = ORIGIN + timedelta(minutes=5)
+    audit = HistoricalReplayAudit(start=ORIGIN, end=closed, timeframe="5m")
+    rows = audit.source_batch({"action": "BUY", "symbol": "MNQ", "timestamp": ORIGIN}, bar(), 0)
+    signal = rows["_backtestCandidates"][0]
+    key = signal["sourceSignalKey"]
+    audit.risk(signal, allowed=True)
+    audit.account_observed()
+    audit.fill(key, quantity=1.0, price=100.0, timestamp=closed)
+    held = _OpenPosition("MNQ", "LONG", quantity, closed, 100.0, entry_order={"sourceSignalKey": key})
+
+    evidence = audit.seal(expected_bars=1, trades=[], orders=[{"sourceSignalKey": key, "status": "simulated"}],
+                          terminal_source_position=held)
+
+    assert evidence.causal["checks"]["filledEntryConservation"] == (quantity == 1.0)
+    assert evidence.causal["sharedReplayProof"]["terminalOpenPosition"]["sourceSignalKey"] == key
+
 @pytest.mark.parametrize('field,value',[('initialCash',100000),('flattenAtEnd',True),('defaultQuantity',2),('commissionPerContract',0),('fillModel',{'type':'next_bar_open'}),('maxHoldingBars',1)])
 def test_task_defaults_cannot_replace_source(field,value):
     c=contract()

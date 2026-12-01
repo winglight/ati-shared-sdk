@@ -441,10 +441,10 @@ pub(super) fn build(
         "warmupSkippedInterval":(requested<input.spec.start).then(||json!({
             "startTime":utc_clock(requested),"endTime":utc_clock(input.spec.start),"endExclusive":true,
         }))});
-    let data = metrics::Data::new(&input, &trades)?;
+    let data = metrics::Data::new(&input, &trades, simulation)?;
     let generated_at = || json!(Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true));
     let source_scoring = match &input.replay {
-        ReportReplay::SingleClock(report) if report.source_scoring.is_some() => Some(report),
+        ReportReplay::SingleClock(report) if !simulation && report.source_scoring.is_some() => Some(report),
         _ => None,
     };
     let mut model_rows = None;

@@ -1123,7 +1123,11 @@ impl<'a> Ledger<'a> {
             return Err(invalid("source_execution_point_value_mismatch"));
         }
         let exit = json!({"schemaVersion":"strategy-exit-lifecycle.v3","rules":[]});
-        let mut ledger = Self::compile(workflow, start, Some(&plan.run_id), plan.execution, false, false, Some(&exit))?;
+        let run_id = match plan.mode() {
+            super::SignalTraceTask::Backtest { run_id } => Some(run_id),
+            super::SignalTraceTask::Simulation { .. } => None,
+        };
+        let mut ledger = Self::compile(workflow, start, run_id, plan.execution, false, false, Some(&exit))?;
         ledger.execution = Some(ReportExecution::new(plan.execution.initial_cash));
         ledger.bind_policy(plan)?;
         ledger.prepaid_source_fee = Some(owner.fee_per_side);
@@ -1167,10 +1171,23 @@ impl<'a> Ledger<'a> {
                 "quantity":if fixed_quantity {json!(1.0)} else {json!(1)},"orderType":"MKT",
                 "timestamp":utc_clock(bar.start).replace('T'," "),"symbol":symbol,"producerNodeId":"source-pine-ema-reclaim",
                 "metadata":{"sourceExecutionContractHash":owner.contract_hash,"sourceExecutionHistoryBindingHash":owner.history_binding_hash}});
-            let key = rehashed_signal(self.run_id.expect("source-owned backtest run"), &row, &mut self.identity_json)?;
+            let key = if let Some(run_id) = self.run_id {
+                rehashed_signal(run_id, &row, &mut self.identity_json)?
+            } else {
+                self.identity_json.clear();
+                serde_json::to_writer(&mut self.identity_json, &row)?;
+                self.identity_json.extend_from_slice(b":0");
+                format!("{:x}", Sha256::digest(ascii_json(std::str::from_utf8(&self.identity_json)?).as_bytes()))
+            };
             result.events.push(json!(["SIGNAL",bar.start,self.scored_bars,action,symbol,key]));
             Ok::<_,Box<dyn std::error::Error>>((side,SourceSignal {row,key,action,symbol,timestamp:bar.start,next_open:None}))
         }).transpose()?;
+        let clock = self.account.is_some().then(|| Clock::new(bar));
+        if let Some(clock) = &clock {
+            let adverse = self.lot.as_ref().map_or(self.cash, |lot|lot.mark(self.cash,
+                lot.adverse_price(bar), self.terms.point_value));
+            self.account_phase(&mut result, clock, bar, bar, adverse, false, false, entry.is_some())?;
+        }
         if let Some(fill) = &decision.exit {
             self.settle(&mut result, bar, fill.time, fill.price, fill.reason, Some("source-pine-atr-bracket"), None)?;
         } else if entry.is_some() && self.lot.is_some() {
@@ -1182,12 +1199,23 @@ impl<'a> Ledger<'a> {
         }
         state.after_close(self.source_position(), decision);
         let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, bar.close, self.terms.point_value));
+        if let Some(clock) = &clock {
+            let filled = result.filled && self.lot.is_some();
+            let risk_bar = if filled { Bar {open:bar.close,high:bar.close,low:bar.close,..bar} } else { bar };
+            let adverse = self.lot.as_ref().map_or(self.cash, |lot|lot.mark(self.cash,
+                lot.adverse_price(risk_bar), self.terms.point_value));
+            self.account_phase(&mut result, clock, bar, risk_bar, adverse, true, filled, false)?;
+        }
         if let Some(score) = scoring {
             score.after_bar(bar, self.cash, equity, &result.events, &result.trades, entry_suppressed)?;
         }
         self.observe_equity(bar, None, equity);
         self.scored_bars += 1;
         Ok(result)
+    }
+
+    pub(super) fn finish_source_observations(&mut self) -> Result<Option<super::super::account::AccountReceipt>> {
+        self.account.take().map(|account| account.finish(self.scored_bars)).transpose()
     }
 
     pub(super) fn source_accounting(&self, owner: &super::source_pine::Contract, bar: Bar) -> Value {
@@ -2882,6 +2910,9 @@ impl<'a> Ledger<'a> {
                 "sourceSignalKey": lot.order.source_key, "nativeOrderId": lot.order.id,
             });
             if self.multilot { trade["entryOrder"]["nativeLotId"] = json!(lot.order.id); }
+            if let Some(fee) = self.prepaid_source_fee {
+                trade["entryOrder"]["sourceEntryCommissionPaid"] = json!(fee);
+            }
             if matches!(self.exit.target, Some((_, ProfitTarget::Reference(_)))) {
                 trade["entryOrder"]["referenceTakeProfitProtection"] = json!(true);
                 if immediate_protection {
@@ -2893,7 +2924,9 @@ impl<'a> Ledger<'a> {
             }
         }
         if self.run_id.is_none() {
-            if self.cash_session.is_none() { trade["holdingBars"] = json!(holding_bars); }
+            if self.cash_session.is_none() && self.prepaid_source_fee.is_none() {
+                trade["holdingBars"] = json!(holding_bars);
+            }
             trade["experimentId"] = json!("baseline");
             trade["maePoints"] = json!(-lot.mae.abs());
             trade["mfePoints"] = json!(lot.mfe);

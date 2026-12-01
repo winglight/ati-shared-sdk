@@ -942,6 +942,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let mut volatility_guard = None;
     let mut trend_guard = None;
     let mut trend_nodes = BTreeSet::new();
+    let mut snapshot_nodes = BTreeSet::new();
     while matches!(graph.node_type(decision),
         "risk.signal_guardrails" | "risk.volatility_range_gate" | "risk.trend_guardrails" | "risk.runtime_rule")
     {
@@ -995,10 +996,30 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
             // These nodes evaluate the latest decision while forwarding the raw vector of historical signals.
             input(decision, "decision", "$")?
         } else {
-            if graph.incoming(decision).len() != 1 {
-                return Err(invalid("historical signal guardrails with snapshot inputs require a native snapshot source"));
+            let mut ports = BTreeSet::new();
+            for edge in graph.incoming(decision) {
+                let port = edge["toInputKey"].as_str().unwrap_or_default();
+                let path = edge["fromPath"].as_str().unwrap_or_default();
+                if !ports.insert(port) || !edge["when"].is_null() || !edge["toInputHandle"].is_null()
+                    || !edge["toInputAlias"].is_null()
+                {
+                    return Err(invalid("unsupported historical signal guardrails edge"));
+                }
+                let kind = match (port, path) {
+                    ("decision", "$") => continue,
+                    ("market", "$" | "$.data") => "source.market_quote",
+                    ("account", "$" | "$.data") => "source.account_positions",
+                    _ => return Err(invalid("unsupported historical signal guardrails input")),
+                };
+                let snapshot = edge["fromNodeId"].as_str().expect("validated snapshot edge");
+                config(snapshot, kind)?;
+                if !graph.incoming(snapshot).is_empty() {
+                    return Err(invalid("historical signal guardrails require direct snapshot sources"));
+                }
+                // The historical trade signal projection does not read marketPrice or guardrail statistics.
+                snapshot_nodes.insert(snapshot);
             }
-            input(decision, "decision", "$")?
+            graph.single_input(decision, "decision")?
         };
         signal_guards.push(decision);
         decision = upstream;
@@ -1159,6 +1180,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     for node in trend_nodes {
         if counted.insert(node) { extra_edges += graph.incoming(node).len(); }
     }
+    counted.extend(snapshot_nodes);
     let node_count = counted.len() + usize::from(feedback);
     let decision_edges = routed.as_ref().map_or(3, |route| 2 + route.edges);
     let guard_edges = signal_guards.iter().map(|node| graph.incoming(node).len()).sum::<usize>();

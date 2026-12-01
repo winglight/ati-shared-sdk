@@ -807,6 +807,10 @@ async def _advance_entry(
                 )
                 pending_order.state = "FILLED" if position is not None and position is not previous_position else "REJECTED"
                 if position is not None and position is not previous_position and position.quantity > 0:
+                    if session.source_execution is not None:
+                        fee = session.source_execution.fee_per_side * position.quantity
+                        cash -= fee
+                        position.entry_order["sourceEntryCommissionPaid"] = fee
                     position.entry_order['nativeOrderId'] = pending_order.order_id
                     position.entry_order['sourceSignalKey'] = trace_source_key(pending_order.signal)
                     from .causal_entry_observation import observe_native_entry
@@ -1360,8 +1364,10 @@ async def replay_history_batch(
         if request.unified_runtime_shadow is not None:
             self._record_runtime_shadow_signals(state, raw_signal)
         if observer is not None:
+            # The source-owned reversal releases its lot before the new order's admission.
+            admission_position = None if source_execution is not None and raw_signal is not None else position
             raw_signal = observer.source_batch(raw_signal, bar, session.processed_bars + index,
-                                               position=position, pending=pending_order)
+                                               position=admission_position, pending=pending_order)
         raw_signal = trace_signal_batch(raw_signal, bar, session.processed_bars + index)
         if source_execution is not None:
             actual = ({k:raw_signal.get(k) for k in ('action','side','intent','quantity','symbol','orderType')}
@@ -1381,8 +1387,10 @@ async def replay_history_batch(
             else []
         )
         if source_execution is not None:
-            signal = raw_signal
-            entry_candidates = [raw_signal] if raw_signal is not None else []
+            entry_candidates = raw_signal.get("_backtestCandidates", [raw_signal]) if raw_signal is not None else []
+            if len(entry_candidates) > 1:
+                raise ValueError("source_execution_signal_owner_mutated")
+            signal = entry_candidates[0] if entry_candidates else None
         # A newly filled bar-close reference target has no exposure to the
         # preceding bar range. Account risk sees only the observable close.
         account_risk_bar = bar
@@ -1528,10 +1536,6 @@ async def replay_history_batch(
             if filled_risk_bar is not None:
                 account_risk_bar = filled_risk_bar
         if source_execution is not None:
-            if position is not None and not position.entry_order.get('sourceEntryCommissionPaid'):
-                fee = source_execution.fee_per_side * position.quantity
-                cash -= fee
-                position.entry_order['sourceEntryCommissionPaid'] = fee
             source_execution.after_close(position, source_projected)
         equity = cash
         risk_equity = cash

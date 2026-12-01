@@ -260,7 +260,7 @@ class HistoricalReplayAudit:
             entryTime=_time(timestamp).isoformat(),
         )
 
-    def seal(self, *, expected_bars, trades, orders):
+    def seal(self, *, expected_bars, trades, orders, terminal_source_position=None):
         if self.sealed or self.bars != expected_bars:
             raise ValueError("historical_replay_population_incomplete")
         checks = {
@@ -337,6 +337,21 @@ class HistoricalReplayAudit:
             for key, row in self.entries.items()
             if row["disposition"] == "FILLED"
         }
+        terminal_position = None
+        if terminal_source_position is not None:
+            position = terminal_source_position
+            key = position.entry_order.get("sourceSignalKey")
+            source = self.entries.get(key) or {}
+            quantity = position.quantity
+            if (key not in fills or position.symbol != source.get("symbol")
+                    or ("BUY" if position.side == "LONG" else "SELL") != source.get("side")
+                    or position.entry_price != source.get("entryPrice")
+                    or _time(position.entry_time) != _time(source["entryTime"])
+                    or not math.isfinite(quantity) or quantity <= 0):
+                raise ValueError("historical_replay_terminal_position_mismatch")
+            quantities[key] += quantity
+            terminal_position = {"sourceSignalKey": key, "symbol": position.symbol, "side": position.side,
+                "quantity": quantity, "entryPrice": position.entry_price, "entryTime": _time(position.entry_time).isoformat()}
         checks["filledEntryConservation"] = set(fills) == set(quantities) and all(
             math.isclose(qty, quantities[key], abs_tol=1e-8) for key, qty in fills.items()
         )
@@ -385,6 +400,8 @@ class HistoricalReplayAudit:
         if self.account_recorder is not None:
             from .account_evidence import evidence_digest
             causal["sharedReplayProof"]["accountLedgerDigest"] = evidence_digest(self.account_recorder.output)
+        if terminal_position is not None:
+            causal["sharedReplayProof"]["terminalOpenPosition"] = terminal_position
         return SealedHistoricalEvidence(
             causal,
             economic_digest(trades),

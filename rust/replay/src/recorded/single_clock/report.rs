@@ -564,6 +564,10 @@ impl<'a> Capture<'a> {
         self.observe_source(bar, bar, index, step, None)
     }
 
+    pub(super) fn source_observations(&mut self, account: Option<AccountReceipt>) {
+        self.account = account;
+    }
+
     pub(super) fn observe_source(&mut self, bar: Bar, chart_bar: Bar, index: usize, step: Events,
                                  evidence: Option<Box<super::daily_clock::Evidence>>) -> Result<()> {
         if let Some(display) = &mut self.display {

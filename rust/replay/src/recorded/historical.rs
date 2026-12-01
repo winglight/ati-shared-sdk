@@ -593,8 +593,8 @@ fn source_execution(plan: &Plan, admission: bool) -> Result<Option<single_clock:
         }
         return Ok(None);
     }
-    if plan.kind != "backtest" || single_clock_width(&plan.request).is_none() || plan.daily_clock_owner.is_some() {
-        return Err(invalid("source_execution_requires_single_instrument_backtest"));
+    if single_clock_width(&plan.request).is_none() || plan.daily_clock_owner.is_some() {
+        return Err(invalid("source_execution_requires_single_instrument_historical_clock"));
     }
     single_clock::source_pine::Contract::validate(&plan.request, &plan.workflow, plan.source_execution_receipt.as_ref(),
         plan.certified_source_calendar_hash.as_deref(),
@@ -925,9 +925,11 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
         let capture = single_clock::report::Capture::new(output, &terms, start, end, report_only, trace_limit)?;
         ready(format!("READY {timeframe}\n").as_bytes())?;
         let bars = Bars::instrument(&mut source, width, end, terms.tick_size());
-        let input = owner.replay(workflow, bars, &terms, capture, start, plan_digest)?;
+        let mut input = owner.replay(workflow, bars, &terms, capture, start, plan_digest)?;
+        input.spec.simulation_order_reference = simulation_order_reference;
+        input.spec.simulation_execution_calibration = simulation_execution_calibration;
         if source.read(&mut [0])? != 0 { return Err(invalid("RUST_STUDIO_TRAILING_INPUT")); }
-        return studio::build(input, output, task, report_only, clock, false, None, inline_backtest_analysis);
+        return studio::build(input, output, task, report_only, clock, false, inline_stress, inline_backtest_analysis);
     }
     if let Some(width) = native_workflow_width(&plan)? {
         let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width, false)?;
