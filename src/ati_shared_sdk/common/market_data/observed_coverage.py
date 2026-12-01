@@ -5,7 +5,11 @@ expected denominator, venue identity, holiday grid or future completion clock.
 """
 from collections.abc import Mapping
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
+
+from .equity_calendar import (
+    EQUITY_23X5_START, EQUITY_ETH_CALENDAR_VERSION, EQUITY_ETH_PROFILES, NEW_YORK, equity_trade_date,
+)
 
 BASIS = 'OBSERVED_TIMESTAMPS'
 SCHEMA = 'research-observed-coverage.v1'
@@ -56,7 +60,7 @@ def normalize(row, *, start, end):
     if not is_observed(row) or (lower, upper) != (old_start, old_end):
         # Retain legacy records at their source, not as current causal proof.
         for field in ('sessions', 'missingBarRanges', 'contextProof', 'firstBarTime',
-                      'lastBarTime', 'firstAvailableAt', 'observedBars'):
+                      'lastBarTime', 'firstAvailableAt', 'observedBars', 'equityEthObservation'):
             result.pop(field, None)
         result.update(observedBars=None, observationStatus='UNKNOWN')
         if is_observed(row) and isinstance(row.get('contextProof'), Mapping):
@@ -83,7 +87,7 @@ def normalize(row, *, start, end):
 
 
 class ObservedCoverageAccumulator:
-    def __init__(self, *, symbol, timeframe, start, end, role=None):
+    def __init__(self, *, symbol, timeframe, start, end, role=None, calendar=None):
         self.start, self.end = instant(start), instant(end)
         self.row = dict(schemaVersion=SCHEMA, coverageBasis=BASIS,
             datasetKey=f'{symbol}|{timeframe}', symbol=symbol, timeframe=timeframe,
@@ -95,6 +99,13 @@ class ObservedCoverageAccumulator:
             self.row['coverageRole'] = role
         self.previous = None
         self.context = [] if role == 'HIGHER_CONTEXT' else None
+        self.equity_profile = EQUITY_ETH_PROFILES.get(calendar)
+        if self.equity_profile is not None:
+            self.row['equityEthObservation'] = {
+                'sessionProfile': self.equity_profile, 'calendarVersion': EQUITY_ETH_CALENDAR_VERSION,
+                'scheduledStart': text(EQUITY_23X5_START), 'preLaunchBars': 0, 'postLaunchBars': 0,
+                'observedOvernightBars': 0, 'firstObservedOvernightBar': None,
+            }
 
     def add_timestamps(self, values):
         for value in values:
@@ -105,6 +116,17 @@ class ObservedCoverageAccumulator:
             self.row['observedBars'] += 1
             self.row['firstBarTime'] = self.row['firstBarTime'] or text(stamp)
             self.row['lastBarTime'] = text(stamp)
+            if self.equity_profile is not None:
+                equity = self.row['equityEthObservation']
+                if stamp < EQUITY_23X5_START:
+                    equity['preLaunchBars'] += 1
+                else:
+                    equity['postLaunchBars'] += 1
+                    local_time = stamp.astimezone(NEW_YORK).time()
+                    if (local_time >= time(21) or local_time < time(4)) and equity_trade_date(stamp, self.equity_profile):
+                        equity['observedOvernightBars'] += 1
+                        if equity['firstObservedOvernightBar'] is None:
+                            equity['firstObservedOvernightBar'] = text(stamp)
 
     def add_timing_rows(self, rows):
         for row in rows:

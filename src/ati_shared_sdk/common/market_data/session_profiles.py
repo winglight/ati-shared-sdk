@@ -1,9 +1,13 @@
 """Explicit research windows, separate from instrument venue classification."""
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from .equity_calendar import (
+    EQUITY_ETH_CALENDAR_VERSION, EQUITY_ETH_PROFILES, NEW_YORK, cash_sessions,
+    equity_matching_intervals,
+)
 
 class SessionCalendarUnavailable(ValueError):
     """An exact exchange schedule cannot be resolved for this scope."""
@@ -16,6 +20,10 @@ class ExactSessionProfile:
     timezone: str
     daily_labels: bool
 
+    @property
+    def bounded_schedule(self) -> bool:
+        return self.schedule == "CME_EQUITY_GLOBEX" or self.name in EQUITY_ETH_PROFILES.values()
+
 
 # RTH in Studio research is the US cash-equity window, not CME Globex or
 # product-specific pit hours. Keep this whitelist narrow: metals/energy have
@@ -26,8 +34,13 @@ _CME_CASH_RTH_INSTRUMENTS = frozenset({"future.MNQ", "future.NQ", "future.MES", 
 def exact_session_profile(
     calendar_code: str, session: str, instrument_id: str, timeframe: str,
 ) -> ExactSessionProfile:
-    if session == "RTH" and calendar_code == "US_EQUITIES":
+    if session == "RTH" and calendar_code in EQUITY_ETH_PROFILES:
         return ExactSessionProfile("US_EQUITIES_RTH", "XNYS", "America/New_York", True)
+    if (session == "ETH" and calendar_code in EQUITY_ETH_PROFILES
+            and instrument_id.split(".", 1)[0] in {"stock", "equity", "etf"}
+            and timeframe in {"1m", "5m", "15m", "30m", "1h"}
+            and (calendar_code != "US_EQUITIES_NASDAQ" or timeframe in {"1m", "5m"})):
+        return ExactSessionProfile(EQUITY_ETH_PROFILES[calendar_code], "XNYS", NEW_YORK.key, False)
     if (
         session == "ETH"
         and calendar_code == "CME_FUTURES"
@@ -117,15 +130,23 @@ def exact_session_schedule(
             },
             "calendarEvidenceSources": result["evidenceSources"],
         }}
-    import exchange_calendars as calendars
-
-    calendar = calendars.get_calendar(
-        profile.schedule, start=f"{start.year}-01-01", end=f"{end.year}-12-31",
-    )
+    if profile.name in EQUITY_ETH_PROFILES.values():
+        first = start.astimezone(NEW_YORK).date()
+        last = end.astimezone(NEW_YORK).date() + timedelta(days=1)
+        sessions = []
+        for offset in range((last - first).days + 1):
+            day = first + timedelta(days=offset)
+            intervals = equity_matching_intervals(day, profile.name)
+            if intervals and intervals[0][0] < end and start < intervals[-1][1]:
+                opened, closed = intervals[0][0], intervals[-1][1]
+                sessions.append({"date": day.isoformat(), "startTime": opened, "endTime": closed,
+                                 "sessionOpen": opened, "sessionClose": closed,
+                                 "matchingIntervals": [{"startTime": left, "endTime": right}
+                                                       for left, right in intervals]})
+        return {"sessions": sessions, "identity": {"calendarVersion": EQUITY_ETH_CALENDAR_VERSION}}
     sessions = []
-    for label, row in calendar.schedule.iterrows():
-        opened = row["open"].to_pydatetime().astimezone(UTC)
-        closed = row["close"].to_pydatetime().astimezone(UTC)
-        sessions.append({"date": label.date().isoformat(), "startTime": opened, "endTime": closed,
-                         "sessionOpen": opened, "sessionClose": closed})
+    for year in range(start.year, end.year + 1):
+        for day, (opened, closed) in cash_sessions(year).items():
+            sessions.append({"date": day.isoformat(), "startTime": opened, "endTime": closed,
+                             "sessionOpen": opened, "sessionClose": closed})
     return {"sessions": sessions, "identity": {}}

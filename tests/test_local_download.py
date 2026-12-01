@@ -155,9 +155,37 @@ def test_ib_download_preserves_cross_midnight_bars_and_rerun_deduplicates(tmp_pa
     assert cli.run(params, output=lambda _: None) == 0
     requests = [call.kwargs for call in ib.reqHistoricalDataAsync.await_args_list]
     assert [request["endDateTime"] for request in requests] == [end, page_boundary] * 2
+    assert [request["durationStr"] for request in requests] == ["86400 S", "3600 S"] * 2
     assert all(request["useRTH"] is False and request["formatDate"] == 2 for request in requests)
     stored = asyncio.run(HistoricalDataProvider(tmp_path).fetch_bars("SPY", "1m", start=start, end=end))
     assert [row["timestamp"] for row in stored] == actual_bars
+
+
+@pytest.mark.parametrize("fault,expected", [(TimeoutError(), "IB_historical_request_timeout"),
+                                            (None, "IB_historical_request_error_162")])
+def test_ib_incomplete_download_preserves_existing_data(tmp_path, monkeypatch, fault, expected):
+    from unittest.mock import AsyncMock
+    import ib_async
+    from ib_async.wrapper import RequestError
+
+    existing_source = {"provider": "ib", "symbol": "SPY", "timeframe": "1m", "conId": 123, "exchange": "SMART"}
+    write_native_bars(tmp_path, "SPY", "1m", [bar()], existing_source)
+    parquet = next(tmp_path.rglob("*.parquet"))
+    original = parquet.read_bytes()
+    mapping = tmp_path / "contracts.json"
+    mapping.write_text(json.dumps({"SPY": {"conId": 123, "exchange": "SMART"}}))
+    ib = Mock()
+    ib.client.connectAsync = AsyncMock()
+    ib.qualifyContractsAsync = AsyncMock(side_effect=lambda contract: [contract])
+    ib.reqHistoricalDataAsync = AsyncMock(side_effect=fault if fault is not None else
+        RequestError(1, 162, "No market data permissions"))
+    monkeypatch.setattr(ib_async, "IB", lambda: ib)
+    outputs = []
+    params = args(tmp_path, "--provider", "ib", "--ib-contracts", str(mapping), "--execute")
+    assert cli.run(params, output=outputs.append) == 1
+    assert json.loads(outputs[-1])["code"] == expected
+    assert parquet.read_bytes() == original
+    ib.disconnect.assert_called_once()
 
 
 def test_fixed_assets():

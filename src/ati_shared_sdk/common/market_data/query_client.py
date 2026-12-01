@@ -652,8 +652,10 @@ class StudioMarketDataQueryClient:
                 for symbol, timeframe in group:
                     key = f'{symbol}|{timeframe}'
                     role = (roles or {}).get(key)
+                    profile = (manifest.get('datasetProfiles') or {}).get(key) or {}
                     accumulator = ObservedCoverageAccumulator(symbol=symbol, timeframe=timeframe,
-                        start=lower, end=upper, role=role)
+                        start=lower, end=upper, role=role,
+                        calendar=profile.get('calendar') if isinstance(profile, Mapping) else None)
                     # Actual completion clocks are needed for context warmup,
                     # not calendar names nor a context-source identity tag.
                     days = ObservedDayProjection(start=lower, end=upper, timezone_name=timezone_name) if include_day_projection else None
@@ -688,7 +690,6 @@ class StudioMarketDataQueryClient:
                         value = (manifest.get(source) or {}).get(key)
                         if isinstance(value, str) and value:
                             row[target] = value
-                    profile = (manifest.get('datasetProfiles') or {}).get(key)
                     if isinstance(profile, Mapping) and isinstance(profile.get('instrumentId'), str):
                         row['instrumentId'] = profile['instrumentId']
                     result.append(row)

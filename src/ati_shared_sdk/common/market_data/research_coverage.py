@@ -36,7 +36,7 @@ def _eth_source_sessions(
         evidence.get("calendar"), evidence.get("session"),
         evidence.get("instrumentId"), evidence.get("timeframe"),
     )
-    if (profile.name != "CME_EQUITY_GLOBEX_ETH"
+    if (not profile.bounded_schedule or evidence.get("session") != "ETH"
             or evidence.get("sessionProfile") != profile.name
             or evidence.get("timezone") != profile.timezone):
         raise ValueError("source ETH bar coverage session identity is inconsistent")

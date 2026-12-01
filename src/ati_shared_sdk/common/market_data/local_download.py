@@ -64,6 +64,7 @@ def alpaca_rows(symbol: str, timeframe: str, start: datetime, end: datetime, fee
 
 async def ib_rows(symbol: str, timeframe: str, start: datetime, end: datetime, args, *, ib=None):
     from ib_async import IB, Contract
+    from ib_async.wrapper import RequestError
     # All contracts must be explicit, including stocks; never guess a futures roll.
     contracts = json.loads(Path(args.ib_contracts).read_text()) if args.ib_contracts else {}
     spec = contracts.get(symbol)
@@ -80,6 +81,7 @@ async def ib_rows(symbol: str, timeframe: str, start: datetime, end: datetime, a
             # IB.connectAsync fetches positions even in readonly mode. The public
             # transport handshake avoids account synchronization entirely.
             ib.wrapper.clientId = args.ib_client_id
+            ib.RaiseRequestErrors = True
             await ib.client.connectAsync(args.ib_host, args.ib_port, clientId=args.ib_client_id, timeout=20)
         qualified = await ib.qualifyContractsAsync(contract)
         if len(qualified) != 1 or qualified[0] is None or qualified[0].conId != requested_con_id:
@@ -87,9 +89,19 @@ async def ib_rows(symbol: str, timeframe: str, start: datetime, end: datetime, a
         rows, cursor = [], end
         while cursor > start:
             lower = max(start, cursor - timedelta(days=1))
-            bars = await ib.reqHistoricalDataAsync(qualified[0], endDateTime=cursor,
-                durationStr="1 D", barSizeSetting=TIMEFRAMES[timeframe][1], whatToShow="TRADES",
-                useRTH=False, formatDate=2, keepUpToDate=False, timeout=120)
+            try:
+                # Match the UTC page length even across DST. ib_async's internal
+                # timeout returns an empty list, so own the deadline here.
+                bars = await asyncio.wait_for(ib.reqHistoricalDataAsync(qualified[0], endDateTime=cursor,
+                    durationStr=f"{math.ceil((cursor - lower).total_seconds())} S",
+                    barSizeSetting=TIMEFRAMES[timeframe][1], whatToShow="TRADES",
+                    useRTH=False, formatDate=2, keepUpToDate=False, timeout=0), timeout=120)
+            except TimeoutError as exc:
+                raise LocalDataError("IB_historical_request_timeout") from exc
+            except RequestError as exc:
+                if exc.code != 162 or "hmds query returned no data" not in exc.message.lower():
+                    raise LocalDataError(f"IB_historical_request_error_{exc.code}") from exc
+                bars = []
             for bar in bars:
                 # Daily IB dates have no timezone/settlement convention. Do not invent UTC.
                 if not isinstance(bar.date, datetime) or bar.date.tzinfo is None:

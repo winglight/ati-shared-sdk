@@ -1836,7 +1836,9 @@ async def resolve_native_bar_coverage(request: Any, cache_reader: Any, *, datase
         if type(exclusive) is not bool:
             raise ValueError("invalid observed end-boundary semantics")
         end = request.end_time if exclusive else request.end_time + timedelta(microseconds=1)
-        accumulator = ObservedCoverageAccumulator(symbol=symbol, timeframe=timeframe, start=request.start_time, end=end)
+        profile = (manifest.get("datasetProfiles") or {}).get(key) or {}
+        accumulator = ObservedCoverageAccumulator(symbol=symbol, timeframe=timeframe,
+            start=request.start_time, end=end, calendar=profile.get("calendar") if isinstance(profile, Mapping) else None)
         read_start = max(request.start_time, _research_window_timestamp(manifest.get("startTime")),
             _research_window_timestamp((manifest.get("datasetStartTimes") or {}).get(key, manifest.get("startTime"))))
         prepared_end = min(_research_window_timestamp(manifest.get("endTime")),
@@ -1941,8 +1943,9 @@ def validate_request_research_bar_coverage(
     policy = getattr(execution, "researchBarCoveragePolicy", None)
     if policy is None:
         return None
+    raw_evidence = getattr(execution, "researchSourceBarCoverage", None)
     evidence = validate_source_bar_coverage(
-        getattr(execution, "researchSourceBarCoverage", None), policy=policy,
+        raw_evidence, policy=policy,
         start=request.start_time, end=request.end_time,
         source_windows=getattr(execution, "researchContextSourceWindows", None),
         observed_only=not preserve_exact,
@@ -1975,6 +1978,9 @@ def validate_request_research_bar_coverage(
     if locator:
         prepared = decode_reference_locator(locator)
         _validate_source_coverage_identity(evidence, prepared)
+        from .observed_coverage import is_observed
+        if any(not is_observed(row) for row in raw_evidence):
+            _validate_frozen_coverage_identities(raw_evidence, prepared)
         validate_prepared_context_history(evidence, prepared, requirements=requirements, evaluation_start=evaluation)
         for field, expected in (("datasetRoles", roles), ("contextHistoryRequirements", requirements),
                                 ("contextEvaluationStartTime", evaluation),
@@ -1995,6 +2001,21 @@ def _validate_source_coverage_identity(
     declared = {row["datasetKey"] for row in references}
     if not declared <= {row["datasetKey"] for row in evidence}:
         raise ValueError("exact source bar coverage is missing prepared workflow datasets")
+
+
+def _validate_frozen_coverage_identities(evidence, manifest):
+    """Match declared legacy source proofs when the frozen locator supplies identities."""
+    from .observed_coverage import is_observed
+
+    covered = {row["datasetKey"]: row for row in evidence}
+    for field, manifest_field in (("datasetVersion", "sourceDatasetVersions"),
+                                  ("manifestHash", "sourceManifestHashes")):
+        identities = manifest.get(manifest_field) or {}
+        if not isinstance(identities, Mapping) or not identities.keys() <= covered.keys():
+            raise ValueError("research source coverage is missing prepared source identities")
+        if any(not is_observed(covered[key]) and covered[key].get(field) not in (None, value)
+               for key, value in identities.items()):
+            raise ValueError(f"research source coverage {field} differs from prepared source identity")
 
 
 def validate_request_market_data_adjustment(request: Any) -> None:
