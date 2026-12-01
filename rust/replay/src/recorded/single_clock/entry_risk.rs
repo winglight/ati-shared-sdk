@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -221,6 +221,118 @@ impl OrderMarketGuard {
 
 fn first_number(source: &Value, keys: &[&str]) -> Option<f64> {
     keys.iter().find_map(|key| super::lifecycle::numeric(&source[*key]))
+}
+
+pub(super) enum SignalGuard {
+    LossStreak { maximum: Option<f64>, require_input: bool },
+    DataAge { maximum: Option<f64>, require_timestamp: bool },
+    Regime { allowed: BTreeSet<String>, blocked: BTreeSet<String> },
+}
+
+impl SignalGuard {
+    pub(super) fn compile(kind: &str, params: &Value) -> Option<Self> {
+        Some(match kind {
+            "loss_streak_gate" => Self::LossStreak {
+                maximum: first_number(params, &["maxLossStreak", "max_loss_streak", "maxConsecutiveLosses", "threshold", "value"]),
+                require_input: configured_bool(&params["requireInput"]),
+            },
+            "market_data_freshness_gate" => Self::DataAge {
+                maximum: first_number(params, &["maxAgeSeconds", "max_age_seconds", "value"]),
+                require_timestamp: configured_bool(&params["requireTimestamp"]),
+            },
+            "regime_filter_gate" => Self::Regime {
+                allowed: regime_set(first_value(params, &["allowedRegimes", "allowed_regimes"])),
+                blocked: regime_set(first_value(params, &["blockedRegimes", "blocked_regimes"])),
+            },
+            _ => return None,
+        })
+    }
+
+    fn evaluate(&self, signal: &Value) -> (&'static str, String, Value) {
+        use super::lifecycle::risk_amount;
+
+        match self {
+            Self::LossStreak { maximum, require_input } => {
+                let losses = first_number(signal, &["lossStreak", "loss_streak", "consecutiveLosses", "consecutive_losses"]);
+                let mut metrics = json!({"lossStreak":losses, "maxLossStreak":maximum});
+                let Some((losses, maximum)) = losses.zip(*maximum) else {
+                    metrics["requireInput"] = json!(require_input);
+                    let (decision, reason) = if *require_input {
+                        ("block", "loss streak gate requires streak input that is unavailable")
+                    } else {
+                        ("not_evaluated", "loss streak gate not evaluated: streak input or threshold unavailable")
+                    };
+                    return (decision, reason.into(), metrics);
+                };
+                if losses >= maximum {
+                    ("block", format!("loss streak {} breaches max {}", risk_amount(losses), risk_amount(maximum)), metrics)
+                } else {
+                    ("allow", "loss streak gate passed".into(), metrics)
+                }
+            }
+            Self::DataAge { maximum, require_timestamp } => {
+                let age = risk_timestamp(&signal["timestamp"]).zip(risk_timestamp(first_value(signal,
+                    &["marketDataTimestamp", "market_data_timestamp", "sourceTimestamp", "barTimestamp", "timestamp"])))
+                    .and_then(|(signal, source)| (signal - source).num_microseconds())
+                    .map(|elapsed| elapsed.max(0) as f64 / 1_000_000.0);
+                let Some(age) = age else {
+                    let (decision, reason) = if *require_timestamp {
+                        ("block", "market data timestamp is required but unavailable")
+                    } else {
+                        ("not_evaluated", "market data freshness not evaluated: missing timestamp input")
+                    };
+                    return (decision, reason.into(), json!({"maxAgeSeconds":maximum,"requireTimestamp":require_timestamp}));
+                };
+                let metrics = json!({"ageSeconds":age,"maxAgeSeconds":maximum});
+                if let Some(maximum) = maximum.filter(|limit| age > *limit) {
+                    ("block", format!("market data age {}s exceeds max {}s", risk_amount(age), risk_amount(maximum)), metrics)
+                } else {
+                    ("allow", "market data freshness passed".into(), metrics)
+                }
+            }
+            Self::Regime { allowed, blocked } => {
+                let value = first_value(signal, &["regime", "marketRegime", "trendRegime"]);
+                let regime = if value.is_null() { String::new() } else { regime_label(value) };
+                let regime = regime.trim();
+                let mut metrics = json!({"allowedRegimes":allowed,"blockedRegimes":blocked});
+                if regime.is_empty() {
+                    return ("not_evaluated", "regime filter not evaluated: signal has no regime input".into(), metrics);
+                }
+                metrics["regime"] = json!(regime);
+                let key = regime.to_lowercase();
+                if blocked.contains(&key) || !allowed.is_empty() && !allowed.contains(&key) {
+                    ("block", format!("regime '{regime}' is not allowed"), metrics)
+                } else {
+                    ("allow", "regime filter passed".into(), metrics)
+                }
+            }
+        }
+    }
+
+    pub(super) fn blocked(&self, signal: &Value) -> bool {
+        self.evaluate(signal).0 == "block"
+    }
+
+    pub(super) fn evidence(&self, id: &str, kind: &str, signal: &Value) -> Value {
+        let (decision, reason, metrics) = self.evaluate(signal);
+        json!({"ruleId":id,"type":kind,"scope":"preEntry","decision":decision,"reason":reason,"metrics":metrics})
+    }
+}
+
+fn regime_label(value: &Value) -> String {
+    match value {
+        Value::String(label) => label.clone(),
+        Value::Bool(true) => "True".into(),
+        Value::Bool(false) => "False".into(),
+        Value::Null => "None".into(),
+        _ => value.to_string(),
+    }
+}
+
+fn regime_set(value: &Value) -> BTreeSet<String> {
+    if value.is_null() { return BTreeSet::new(); }
+    let values = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
+    values.iter().map(|item| regime_label(item).trim().to_lowercase()).filter(|label| !label.is_empty()).collect()
 }
 
 pub(super) struct OrderSpacing {

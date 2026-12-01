@@ -20,7 +20,7 @@ use crate::{
     Result, invalid,
 };
 
-use super::{Execution, FillModel, decision::Signal, entry_risk::{self, EventBlackout, OrderMarketGuard, OrderSpacing, PositionBudget, Predicate, ReferenceDistance},
+use super::{Execution, FillModel, decision::Signal, entry_risk::{self, EventBlackout, OrderMarketGuard, OrderSpacing, PositionBudget, Predicate, ReferenceDistance, SignalGuard},
     next_open::{Clock as NextOpen, Schedule}, session::{Liquidation, Policies}};
 use super::super::{
     Bar, Side,
@@ -477,6 +477,7 @@ enum Risk {
     ReferenceDistance { rule: String, distance: ReferenceDistance, order_scope: bool },
     PositionBudget { rule: String, budget: PositionBudget },
     OrderMarketGuard { rule: String, guard: OrderMarketGuard },
+    SignalGuard { rule: String, guard: SignalGuard },
     OrderSpacing { rule: String, guard: OrderSpacing, phase_order: u8 },
 }
 
@@ -781,6 +782,8 @@ impl Risk {
                     Self::OrderSpacing { rule: id, guard: OrderSpacing::compile(params), phase_order: 2 },
                 ("feature_predicate_gate", "strategy_portfolio") => Self::Predicate {rule:id,predicate:Predicate::compile(params)?},
                 ("event_blackout_gate", "strategy_portfolio") => Self::EventBlackout {rule:id,blackout:EventBlackout::compile(params)},
+                (kind @ ("loss_streak_gate" | "market_data_freshness_gate" | "regime_filter_gate"), "strategy_portfolio") =>
+                    Self::SignalGuard { rule: id, guard: SignalGuard::compile(kind, params).expect("recognized signal guard") },
                 ("reference_stop_distance_band", scope @ ("strategy_portfolio" | "order_intent")) =>
                     Self::ReferenceDistance {rule:id,distance:ReferenceDistance::compile(params),order_scope:scope=="order_intent"},
                 ("risk_budget_position_sizing", "order_intent") => Self::PositionBudget {rule:id,budget:PositionBudget::compile(params)},
@@ -1155,12 +1158,12 @@ pub(in crate::recorded) struct Ledger<'a> {
     terms: Execution,
     cash: f64,
     last_realized_loss: Option<i64>,
+    entry_order_times: BTreeMap<String, DateTime<Utc>>,
     account: Option<Account>,
     account_limits: Option<account_risk::State<'a>>,
     exposure_limits: HardLimits,
     session_policy: Option<&'a Policies>,
     requested_end: Option<i64>,
-    entry_order_times: BTreeMap<String, DateTime<Utc>>,
     flatten_at_end: bool,
     latest_account_trigger: Option<Value>,
     prop_path: Option<ReplayPath>,
@@ -1565,12 +1568,12 @@ impl<'a> Ledger<'a> {
             terms,
             cash: terms.initial_cash,
             last_realized_loss: None,
+            entry_order_times: BTreeMap::new(),
             account: run_id.is_none().then(|| Account::new(terms.initial_cash)),
             account_limits: None, latest_account_trigger: None, prop_path: None, research_equity:false, research_close:None,
             exposure_limits: HardLimits::default(),
             session_policy: None, requested_end: None, flatten_at_end: true,
             feedback: feedback_enabled.then(super::feedback::Ledger::default),
-            entry_order_times: BTreeMap::new(),
             days: BTreeMap::new(),
             identity_json: Vec::new(),
             projected_model: false,
@@ -1715,13 +1718,14 @@ impl<'a> Ledger<'a> {
             Risk::Predicate {rule,predicate} => (rule, !predicate.evaluate(&self.entry_risk_context(signal)).allowed),
             Risk::ReferenceDistance {rule,distance,..} => (rule, !distance.evaluate(&self.entry_risk_context(signal)).allowed),
             Risk::PositionBudget {rule,budget} => (rule, !budget.evaluate(&self.entry_risk_context(signal), self.terms.point_value).allowed),
+            Risk::OrderMarketGuard {rule,guard} => (rule, guard.blocked(signal)),
+            Risk::SignalGuard {rule,guard} => (rule, guard.blocked(signal)),
+            Risk::OrderSpacing {rule,guard,..} => (rule, guard.blocked(signal, (!candidate).then_some(&self.entry_order_times))),
         };
         (rule, blocked)
     }
 
     fn entry_risk_context(&self, original: &Value) -> Value {
-            Risk::OrderMarketGuard {rule,guard} => (rule, guard.blocked(signal)),
-            Risk::OrderSpacing {rule,guard,..} => (rule, guard.blocked(signal, (!candidate).then_some(&self.entry_order_times))),
         let mut signal = original.clone();
         if let Some(atr) = self.atr.as_ref().and_then(|atr| atr.value) {
             signal["atr"] = json!(atr);
@@ -1793,15 +1797,19 @@ impl<'a> Ledger<'a> {
                     if blocked && !candidate { return Ok(decisions); }
                     continue;
                 }
-                if blocked && !matches!(kind, "daily_trade_limit" | "max_notional" | "time_window_gate" | "max_open_positions"
-                    | "cooldown_after_realized_loss" | "max_order_quantity" | "max_symbol_position" | "max_risk_per_trade"
-                    | "feature_predicate_gate" | "reference_stop_distance_band" | "risk_budget_position_sizing") {
-                    return Err(invalid(format!("unsupported Studio account risk block evidence for {kind}")));
-                }
                 if scope == "order" && let Some(guard) = OrderMarketGuard::compile(kind, params) {
                     let result = guard.evidence(id, signal);
                     if blocked != (result["decision"] == "block") {
                         return Err(invalid("Studio market quality evidence differs from the order risk decision"));
+                    }
+                    decisions.push(json!({"ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result}));
+                    if blocked && !candidate { return Ok(decisions); }
+                    continue;
+                }
+                if scope == "preEntry" && let Some(guard) = SignalGuard::compile(kind, params) {
+                    let result = guard.evidence(id, kind, signal);
+                    if blocked != (result["decision"] == "block") {
+                        return Err(invalid("Studio signal guard evidence differs from the risk decision"));
                     }
                     decisions.push(json!({"ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result}));
                     if blocked && !candidate { return Ok(decisions); }
@@ -1816,6 +1824,11 @@ impl<'a> Ledger<'a> {
                     decisions.push(json!({"ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result}));
                     if blocked && !candidate { return Ok(decisions); }
                     continue;
+                }
+                if blocked && !matches!(kind, "daily_trade_limit" | "max_notional" | "time_window_gate" | "max_open_positions"
+                    | "cooldown_after_realized_loss" | "max_order_quantity" | "max_symbol_position" | "max_risk_per_trade"
+                    | "feature_predicate_gate" | "reference_stop_distance_band" | "risk_budget_position_sizing") {
+                    return Err(invalid(format!("unsupported Studio account risk block evidence for {kind}")));
                 }
                 let mut result = json!({"ruleId":id,"type":kind,"scope":scope,"decision":if blocked {"block"} else {"allow"}});
                 if matches!(kind, "feature_predicate_gate" | "reference_stop_distance_band" | "risk_budget_position_sizing") {
@@ -2825,6 +2838,9 @@ impl<'a> Ledger<'a> {
                     signal["_historicalReentryAfterExitId"] = json!(exit_id);
                     Some(rehashed_signal(run_id, &signal, &mut self.identity_json)?)
                 } else { None };
+                if self.risk.iter().any(|risk| matches!(risk, Risk::OrderSpacing { .. })) {
+                    OrderSpacing::record(&mut self.entry_order_times, &entry.row);
+                }
                 let mut order = entry.order(bar.start, occurrence, self.scored_bars,
                                         self.run_id.is_none(), side, self.feedback.is_some())?;
                 order.required_exit = paired;
@@ -2872,9 +2888,6 @@ impl<'a> Ledger<'a> {
                 self.settle(result,bar,time,bar.open,"market_close_protection",Some("market_close_protection.default"),None)?;
                 self.pending_exit = None;
                 if let Some(order) = self.pending_entry.take() && let Some(account) = &mut self.account {
-                if self.risk.iter().any(|risk| matches!(risk, Risk::OrderSpacing { .. })) {
-                    OrderSpacing::record(&mut self.entry_order_times, &entry.row);
-                }
                     account.event(Step::AccountCancelled { time: bar.start, source_key: order.source_key });
                 }
             } else if let Some((_, time, price, rule, trigger)) = session_exit.filter(|(opening,_,_,rule,_)| *opening || *rule == super::session::RESEARCH_OVERNIGHT || protection.is_none()) {
