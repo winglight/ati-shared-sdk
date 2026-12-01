@@ -15,7 +15,7 @@ from .contract import content_hash
 from .economics import expiry_risk, portfolio_greeks, quote_value
 from .errors import require
 from .market import OptionMarketEvidence
-from .schedule import entry_day, entry_window
+from .schedule import entry_day, entry_window, matches_holding_window
 from .underlying_market import UnderlyingSnapshot, UnderlyingHistoryPage, protective_underlying_price
 from .market_calendar import OptionMarketCalendarEvidence
 from .models import ExecutionTarget, OptionExecutionSpec
@@ -256,7 +256,7 @@ def assess_entry(request, account, market, calendar, policy, *, now, model=None,
             for row in calendar.calendar['sessions']))
     review = request.assessment_phase == 'PLAN_REVIEW' and spec.entry_policy.schedule is not None
     require(start < end and now < end and (review or start <= now)
-            and (spec.entry_policy.schedule is not None or utc_datetime(spec.exit_policy.due_at) <= utc_datetime(calendar.due_at))
+            and (spec.entry_policy.schedule is not None or matches_holding_window(spec, calendar))
             and (review or all(utc_datetime(row['session_open_at']) <= now < utc_datetime(row['broker_entry_cutoff_at'])
                     for row in calendar.calendar['sessions'])),
             'ENTRY_WINDOW_CLOSED', 'The plan exceeds the current entry or closing deadline.')

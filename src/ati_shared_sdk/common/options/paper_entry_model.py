@@ -22,7 +22,7 @@ from .errors import OptionDomainError, require
 from .market_calendar import OptionMarketCalendarEvidence
 from .market_reads import market_scope
 from .models import OptionExecutionSpec
-from .schedule import entry_day, entry_window
+from .schedule import entry_day, entry_window, matches_holding_window
 from .semantics import structure_family
 from ..broker.options_validation import scope_of, validate_read_response
 
@@ -85,7 +85,7 @@ def validate_paper_model_calendar(spec, calendar, *, now):
             "PAPER_MODEL_CALENDAR_INVALID", "The paid-long holding window requires its exact native calendar.")
     require(utc_datetime(calendar.calendar["observed_at"]) <= now < utc_datetime(calendar.expires_at)
             and now < utc_datetime(calendar.entry_deadline)
-            and utc_datetime(spec.exit_policy.due_at) <= utc_datetime(calendar.due_at)
+            and matches_holding_window(spec, calendar)
             and all(utc_datetime(spec.exit_policy.due_at) < min(utc_datetime(row["session_close_at"]),
                 utc_datetime(row["broker_close_cutoff_at"])) for row in calendar.calendar["sessions"]),
             "PAPER_MODEL_CALENDAR_INVALID", "The holding window must end before the current native closing cutoff.")

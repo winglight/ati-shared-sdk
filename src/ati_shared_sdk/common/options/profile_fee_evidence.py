@@ -24,7 +24,7 @@ from .market_reads import market_scope
 from .models import OptionExecutionSpec
 from .paper_entry_model import _native
 from .premium_income import cash_secured_put_collateral
-from .schedule import entry_day
+from .schedule import entry_day, matches_holding_window
 from .semantics import SUPPORTED_STRUCTURES, structure_family
 from ..broker.options_validation import scope_of, validate_read_response
 
@@ -36,7 +36,7 @@ def validate_profile_fee_scope(spec):
     require(spec.execution_target.broker == 'IBKR' and spec.execution_target.environment == 'PAPER',
         'PROFILE_FEE_SCOPE_UNSUPPORTED', 'This fee/funding estimate is restricted to current IBKR PAPER.')
     require(1 <= len(spec.legs) <= 3 and structure_family([x.model_dump(mode='json') for x in spec.legs]) in SUPPORTED_STRUCTURES
-        and spec.exit_policy.overnight == 'DENY' and not spec.order_policy.normal_leg_fallback
+        and spec.exit_policy.overnight in {'DENY', 'HOLD_TO_DEADLINE'} and not spec.order_policy.normal_leg_fallback
         and spec.algorithm_versions.entry != 'option-entry-model-1.0.0',
         'PROFILE_FEE_SCOPE_UNSUPPORTED', 'Use a supported native1–3-leg intraday fixed-price structure.')
     payoff = expiry_risk(spec.legs, entry_signed_price=spec.order_policy.entry_signed_limit, groups=spec.groups)
@@ -126,7 +126,7 @@ class NativeOpenProfileFeeEvidence(EvidenceModel):
             and calendar.query.bindings == spec.bindings and calendar.query.trade_date == day
             and not calendar.reason_codes and calendar.entry_deadline is not None and calendar.due_at is not None
             and cohort_at < utc_datetime(calendar.entry_deadline) and cohort_at < utc_datetime(calendar.expires_at)
-            and utc_datetime(spec.exit_policy.due_at) <= utc_datetime(calendar.due_at),
+            and matches_holding_window(spec, calendar),
             'PROFILE_FEE_CALENDAR_INVALID', 'The current exact native holding window must cover this estimate.')
         by_contract = {q.contract_id: q for q in market.quotes}
         stops = {x.leg_id: x.stop for x in (spec.exit_policy.rule.leg_prices or [])} if spec.exit_policy.rule is not None else {}

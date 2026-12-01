@@ -22,7 +22,7 @@ from .market_reads import market_scope
 from .models import OptionExecutionSpec
 from .paper_entry_model import _native, _payload
 from .premium_income import cash_secured_put_collateral
-from .schedule import entry_day, entry_window
+from .schedule import entry_day, entry_window, matches_holding_window
 from .semantics import SUPPORTED_STRUCTURES, structure_family
 from ..broker.options_validation import scope_of, validate_read_response
 
@@ -53,7 +53,7 @@ class NativeOpenBrokerEvidence(EvidenceModel):
         require(target.broker == 'IBKR' and target.environment == 'PAPER',
             'NATIVE_OPEN_SCOPE_UNSUPPORTED', 'This native funding proof covers the current IBKR PAPER adapter.')
         require(structure_family([x.model_dump(mode='json') for x in spec.legs]) in SUPPORTED_STRUCTURES
-            and spec.exit_policy.overnight == 'DENY' and not spec.order_policy.normal_leg_fallback,
+            and spec.exit_policy.overnight in {'DENY', 'HOLD_TO_DEADLINE'} and not spec.order_policy.normal_leg_fallback,
             'NATIVE_OPEN_SCOPE_UNSUPPORTED', 'Native bounded intraday structures without leg fallback are required.')
         native = _native(self.opening_request, OptionExecutionRequest)
         preview = _native(self.opening_preview, OrderPreview)
@@ -108,7 +108,7 @@ class NativeOpenBrokerEvidence(EvidenceModel):
             and not calendar.reason_codes and calendar.entry_deadline is not None and calendar.due_at is not None
             and utc_datetime(calendar.calendar['observed_at']) <= at < utc_datetime(calendar.expires_at)
             and at < utc_datetime(calendar.entry_deadline)
-            and utc_datetime(spec.exit_policy.due_at) <= utc_datetime(calendar.due_at),
+            and matches_holding_window(spec, calendar),
             'NATIVE_OPEN_CALENDAR_INVALID', 'The exact native calendar must cover the confirmed holding window.')
         fee = preview.estimated_fee_cash
         # This scalar is the directly reported current OPEN estimate only. No

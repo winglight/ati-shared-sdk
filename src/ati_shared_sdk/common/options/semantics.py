@@ -283,6 +283,14 @@ def validate_semantics(name: str, p: dict) -> None:
                     "EXIT_RULE_INVALID", "Keeping take profit requires a confirmed value.")
     elif name in {"OptionExecutionSpec", "OptionPlanSpec"}:
         from .plan_profiles import is_release_pin, profile_pin
+        if p['exit_policy']['overnight'] == 'HOLD_TO_DEADLINE':
+            from .schedule import ny_date
+            trade_day = p['entry_policy']['trade_date']
+            due = utc_datetime(p['exit_policy']['due_at'])
+            require(p['entry_policy'].get('schedule') is None and trade_day is not None
+                and trade_day < ny_date(due) <= min(leg['contract']['expiry'] for leg in p['legs'])
+                and utc_datetime(p['entry_policy']['entry_deadline']) < due,
+                'HOLDING_WINDOW_INVALID', 'A direct multi-day plan needs a later exit deadline within every contract lifetime.')
         profile = p.get('plan_profile')
         if profile:
             require(profile_pin(profile) in p['template_pins'],

@@ -60,6 +60,19 @@ class ProtectionCarryApproval(ProtectionCommand):
     review_hash: Hash
 
 
+class ProtectionHoldingRevision(ProtectionCommand):
+    mode: Literal['INTRADAY', 'MULTI_DAY']
+    expected_due_at: str
+    due_at: str | None = None
+
+    @model_validator(mode='after')
+    def validate_deadlines(self):
+        utc_datetime(self.expected_due_at)
+        if self.due_at is not None:
+            utc_datetime(self.due_at)
+        return self
+
+
 class ProtectionCloseRequest(ProtectionCommand):
     reason: Literal["USER", "GLOBAL_HALT", "TIME", "STOP", "ASSIGNMENT"]
     requested_groups: Epoch | None = None
@@ -827,6 +840,9 @@ class OptionProtectionClient(OptionServiceHttpClient):
     async def tighten(self, session_id: str, request: ProtectionTighten) -> ProtectionDetails:
         checked = ProtectionTighten.model_validate(request.model_dump(mode="json"))
         return await self._read(session_id, checked.context, "tighten", checked)
+
+    async def revise_holding(self, session_id: str, request: ProtectionHoldingRevision) -> ProtectionDetails:
+        return await self._read(session_id, request.context, 'holding-revision', request)
 
     async def set_trail(self, session_id: str, request: ProtectionTrailToggle) -> ProtectionDetails:
         checked = ProtectionTrailToggle.model_validate(request.model_dump(mode="json"))

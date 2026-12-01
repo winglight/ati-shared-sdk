@@ -260,7 +260,7 @@ export type OptionExitPolicy = {
   readonly "trailing_activation_profit": DecimalString | null;
   readonly "trailing_distance": DecimalString | null;
   readonly "due_at": string;
-  readonly "overnight": "DENY" | "REVIEW_DAILY";
+  readonly "overnight": "DENY" | "REVIEW_DAILY" | "HOLD_TO_DEADLINE";
   readonly "emergency_policy": "CANCEL_RECONCILE_LIMITED_REDUCE";
   readonly "max_exit_slippage": DecimalString;
   readonly "rule"?: OptionExitRule;

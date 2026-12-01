@@ -240,7 +240,7 @@ class OptionExitPolicy(OptionModel):
     trailing_activation_profit: str | None
     trailing_distance: str | None
     due_at: str
-    overnight: Literal['DENY', 'REVIEW_DAILY']
+    overnight: Literal['DENY', 'REVIEW_DAILY', 'HOLD_TO_DEADLINE']
     emergency_policy: Literal['CANCEL_RECONCILE_LIMITED_REDUCE']
     max_exit_slippage: str
     rule: OptionExitRule | None = None

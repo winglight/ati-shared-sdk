@@ -48,8 +48,19 @@ def within_entry_window(spec, now):
 
 def protection_deadline(spec, calendar):
     absolute = utc_datetime(spec.exit_policy.due_at)
+    if spec.exit_policy.overnight == 'HOLD_TO_DEADLINE':
+        return absolute
     # Overnight permission is re-evaluated separately before each session ends.
     return min(absolute, utc_datetime(calendar.due_at))
+
+
+def matches_holding_window(spec, calendar):
+    """The entry session and the planned last holding session have different clocks."""
+    due = utc_datetime(spec.exit_policy.due_at)
+    if spec.exit_policy.overnight == 'HOLD_TO_DEADLINE':
+        first_expiry = min(leg.contract.expiry for leg in spec.legs)
+        return calendar.query.trade_date < ny_date(due) <= first_expiry
+    return due <= utc_datetime(calendar.due_at)
 
 
 def automatic_day_eligible(spec, day, now):

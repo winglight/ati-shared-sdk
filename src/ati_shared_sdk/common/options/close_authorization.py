@@ -49,6 +49,24 @@ class ProtectionCloseAuthorization(EvidenceModel):
         return self
 
 
+def allocate_closing_lots(legs, groups, lots):
+    allocations = []
+    ordered = sorted(lots, key=lambda item: item.lot_id)
+    for leg in legs:
+        remaining = groups * abs(leg.ratio)
+        for lot in ordered:
+            if lot.leg_id != leg.leg_id:
+                continue
+            require(lot.signed_remaining_contracts * leg.ratio >= 0, "CLOSE_OWNERSHIP_CONFLICT", "A lot has the wrong original direction.")
+            take = min(remaining, abs(lot.signed_remaining_contracts) - lot.reserved_close_contracts)
+            require(take >= 0, "CLOSE_OWNERSHIP_CONFLICT", "A lot has more reserved than owned quantity.")
+            if take:
+                allocations.append(dict(lot_id=lot.lot_id, leg_id=leg.leg_id, contracts=take))
+                remaining -= take
+        require(remaining == 0, "CLOSE_QUANTITY_EXCEEDED", "The close exceeds unreserved owned quantities.")
+    return allocations
+
+
 def build_close_authorization(details, *, now, group_id, command_id, permit_id, market_override=None,
                               renew_dispatch_quote=False):
     """Normal closes or a proven next step of residual liquidation."""
@@ -115,19 +133,7 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
                 "PRICE_POLICY_EXCEEDED", "Requested replacement price exceeds current exit slippage or the native tick.")
         limit = requested
     require(limit != 0 or shape.zero_net_price, "ZERO_NET_PRICE_UNSUPPORTED", "The route does not accept zero net limits.")
-    allocations = []
-    for leg in legs:
-        remaining = groups * abs(leg.ratio)
-        for lot in sorted(orders.lots, key=lambda item: item.lot_id):
-            if lot.leg_id != leg.leg_id:
-                continue
-            require(lot.signed_remaining_contracts * leg.ratio >= 0, "CLOSE_OWNERSHIP_CONFLICT", "A lot has the wrong original direction.")
-            take = min(remaining, abs(lot.signed_remaining_contracts) - lot.reserved_close_contracts)
-            require(take >= 0, "CLOSE_OWNERSHIP_CONFLICT", "A lot has more reserved than owned quantity.")
-            if take:
-                allocations.append(dict(lot_id=lot.lot_id, leg_id=leg.leg_id, contracts=take))
-                remaining -= take
-        require(remaining == 0, "CLOSE_QUANTITY_EXCEEDED", "The close exceeds unreserved owned quantities.")
+    allocations = allocate_closing_lots(legs, groups, orders.lots)
     expiry = min(now + timedelta(seconds=10), utc_datetime(state.lease_expires_at))
     # Runner revalidates the exact fixed limit with live BBO at the send gate
     # for renewed permits. Ownership and the original quote are fresh here.

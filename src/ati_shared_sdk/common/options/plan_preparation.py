@@ -15,7 +15,7 @@ from .errors import require
 from .market_calendar import OptionMarketCalendarEvidence
 from .market_reads import market_scope
 from .premium_income import cash_secured_put_collateral
-from .schedule import entry_day, entry_window
+from .schedule import entry_day, entry_window, matches_holding_window
 from .semantics import structure_family, execution_status_available
 
 
@@ -74,7 +74,7 @@ def _assess_preparation(request, account, calendar, policy, capabilities, *, now
         'CALENDAR_UNAVAILABLE','Preparation needs the exact native trading calendar.')
     start,end=entry_window(spec,day)
     require(start<end and now<min(end,utc_datetime(calendar.entry_deadline))
-        and (spec.entry_policy.schedule is not None or utc_datetime(spec.exit_policy.due_at)<=utc_datetime(calendar.due_at))
+        and (spec.entry_policy.schedule is not None or matches_holding_window(spec, calendar))
         and all(leg.contract.expiry>=day for leg in spec.legs),
         'ENTRY_WINDOW_CLOSED','The fixed plan must still have a future valid entry window.')
     native=option_from_payload(OptionCapabilities,capabilities)
