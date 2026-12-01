@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use super::{
     Bar, Fingerprint, Side, account::{date, market_close_day, market_day}, historical::{Bars, read_plan, ready},
-    read_market_series, single_clock::{self, lifecycle::TradingWindow, timeframe_width},
+    read_market_series, single_clock::{self, lifecycle::TradingWindows, timeframe_width},
 };
 use crate::{Result, invalid, json_line};
 
@@ -67,13 +67,13 @@ enum EntryRule {
     MaxNotional { rule_id: String, maximum: f64 },
     MaxOrderQuantity { rule_id: String, maximum: f64 },
     MaxSymbolPosition { rule_id: String, maximum: f64 },
-    TimeWindowGate { rule_id: String, windows: Vec<Value> },
+    TimeWindowGate { rule_id: String, timezone: Option<String>, windows: Vec<Value> },
 }
 
 enum CompiledRule<'a> {
     MaxNotional { id: &'a str, maximum: f64 },
     QuantityLimit { id: &'a str, maximum: f64, reason: &'static str },
-    TimeWindowGate { id: &'a str, windows: Vec<TradingWindow> },
+    TimeWindowGate { id: &'a str, windows: TradingWindows },
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -295,8 +295,8 @@ impl Plan {
                     else { "max_symbol_position" };
                 Ok(CompiledRule::QuantityLimit { id: rule_id, maximum: *maximum, reason })
             }
-            EntryRule::TimeWindowGate { rule_id, windows } if !rule_id.is_empty() && !windows.is_empty() => {
-                let windows = windows.iter().map(TradingWindow::parse).collect::<Result<_>>()?;
+            EntryRule::TimeWindowGate { rule_id, timezone, windows } if !rule_id.is_empty() => {
+                let windows = TradingWindows::compile(timezone.as_deref().unwrap_or("America/New_York"), windows)?;
                 Ok(CompiledRule::TimeWindowGate { id: rule_id, windows })
             }
             _ => Err(invalid("invalid prepared portfolio entry rule")),
@@ -550,7 +550,7 @@ impl<'a> Account<'a> {
             let (id, reason) = match rule {
                 CompiledRule::MaxNotional { id, maximum } if (price * quantity).abs() > *maximum => (*id, "max_notional"),
                 CompiledRule::QuantityLimit { id, maximum, reason } if quantity > *maximum => (*id, *reason),
-                CompiledRule::TimeWindowGate { id, windows } if !windows.iter().any(|window| window.contains(bar)) => {
+                CompiledRule::TimeWindowGate { id, windows } if !windows.allows(bar.start) => {
                     (*id, "time_window_gate")
                 }
                 _ => continue,

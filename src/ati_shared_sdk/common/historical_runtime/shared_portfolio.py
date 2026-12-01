@@ -85,7 +85,7 @@ def replay_prepared_portfolio(plan, bars, *, stateful=None):
                     default_quantity=signal["quantity"])
             else:
                 result = evaluate_time_window_gate_rule(rule_id=rule["ruleId"], rule_type=kind, scope="preEntry",
-                    signal=evidence, params={"timezone": "America/New_York", "windows": rule["windows"]})
+                    signal=evidence, params={"timezone": rule.get("timezone", "America/New_York"), "windows": rule["windows"]})
             if result["decision"] == "block":
                 return {"ruleId": rule["ruleId"], "reason": kind}
         return None

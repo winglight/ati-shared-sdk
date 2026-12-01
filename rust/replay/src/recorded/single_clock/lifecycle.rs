@@ -9,7 +9,8 @@ pub(super) use exit_preview::ExitPreview;
 
 use std::{borrow::Cow, collections::{BTreeMap, BTreeSet, VecDeque}, io::Write};
 
-use chrono::NaiveTime;
+use chrono::{DateTime, NaiveTime, TimeZone, Timelike};
+use chrono_tz::{OffsetComponents, Tz};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -338,29 +339,17 @@ fn select_stop<'a>(lot: &Lot, candidates: impl IntoIterator<Item = StopAdjustmen
         .max_by(|left, right| (left.price * direction).total_cmp(&(right.price * direction)).then(left.priority.cmp(&right.priority)))
 }
 
-pub(in crate::recorded) struct TradingWindow {
+struct TradingWindow {
     standard: (NaiveTime, NaiveTime),
     daylight: (NaiveTime, NaiveTime),
 }
 
 impl TradingWindow {
-    fn daylight(bar: Bar) -> bool {
-        let utc = bar.start.rem_euclid(86400);
-        let local = (i64::from(bar.ny_close_second) - (bar.end - bar.start)).rem_euclid(86400);
-        (utc - local).rem_euclid(86400) == 4 * 3600
-    }
-
-    pub(in crate::recorded) fn parse(window: &Value) -> Result<Self> {
+    fn parse(window: &Value) -> Result<Self> {
         Ok(Self {
             standard: (parse_clock(field(window, "startUtcStandard")?)?, parse_clock(field(window, "endUtcStandard")?)?),
             daylight: (parse_clock(field(window, "startUtcDaylight")?)?, parse_clock(field(window, "endUtcDaylight")?)?),
         })
-    }
-
-    pub(in crate::recorded) fn contains(&self, bar: Bar) -> bool {
-        let hour = bar.start.rem_euclid(86400) as u32;
-        let clock = NaiveTime::from_num_seconds_from_midnight_opt(hour, 0).expect("UTC day clock");
-        self.contains_at(clock, Self::daylight(bar))
     }
 
     fn contains_at(&self, clock: NaiveTime, daylight: bool) -> bool {
@@ -373,24 +362,78 @@ impl TradingWindow {
     }
 }
 
-pub(in crate::recorded) fn time_window_metrics(params: &Value, stamp: i64, daylight: bool) -> Result<(bool, Value)> {
-    let second = stamp.rem_euclid(86_400) as u32;
-    let clock = NaiveTime::from_num_seconds_from_midnight_opt(second, 0).expect("UTC day clock");
-    let mut metrics = json!({"timeUtc":clock.format("%H:%M").to_string(),"timezone":params["timezone"],"daylightSaving":daylight});
+pub(in crate::recorded) struct TradingWindows {
+    timezone: Tz,
+    windows: Vec<TradingWindow>,
+}
+
+impl TradingWindows {
+    pub(in crate::recorded) fn compile(timezone: &str, windows: &[Value]) -> Result<Self> {
+        Ok(Self {
+            timezone: timezone.parse().map_err(|_| invalid("invalid Studio trading window timezone"))?,
+            windows: windows.iter().map(TradingWindow::parse).collect::<Result<_>>()?,
+        })
+    }
+
+    fn compile_overlay(params: &Value) -> Result<Self> {
+        let windows = params["windows"].as_array().ok_or_else(|| invalid("missing UTC risk windows"))?;
+        let timezone = field(params, "timezone")?;
+        let mut compiled = Self::compile(timezone, windows)?;
+        let sessions = params["sessions"].as_array().ok_or_else(|| invalid("missing Studio trading sessions"))?;
+        // The editor may persist selected sessions separately from custom UTC windows.
+        for session in sessions {
+            let local_windows: &[(&str, &str)] = match session.as_str() {
+                Some("RTH") => &[("09:30", "16:00")],
+                Some("ETH") => &[("18:00", "09:30"), ("16:00", "17:00")],
+                _ => return Err(invalid("unsupported single-clock trading session")),
+            };
+            for &(open, close) in local_windows {
+                let utc = |clock, month| -> Result<NaiveTime> {
+                    let local = parse_clock(clock)?;
+                    compiled.timezone.with_ymd_and_hms(2026, month, 15, local.hour(), local.minute(), 0)
+                        .earliest().map(|time| time.to_utc().time())
+                        .ok_or_else(|| invalid("invalid Studio local trading window"))
+                };
+                compiled.windows.push(TradingWindow {
+                    standard: (utc(open, 1)?, utc(close, 1)?),
+                    daylight: (utc(open, 7)?, utc(close, 7)?),
+                });
+            }
+        }
+        Ok(compiled)
+    }
+
+    fn clock(stamp: i64, timezone: Tz) -> (NaiveTime, bool) {
+        let second = (stamp.rem_euclid(86_400) / 60 * 60) as u32;
+        let clock = NaiveTime::from_num_seconds_from_midnight_opt(second, 0).expect("UTC day clock");
+        let daylight = DateTime::from_timestamp(stamp, 0).is_some_and(|time| {
+            time.with_timezone(&timezone).offset().dst_offset().num_seconds() != 0
+        });
+        (clock, daylight)
+    }
+
+    pub(in crate::recorded) fn allows(&self, stamp: i64) -> bool {
+        let (clock, daylight) = Self::clock(stamp, self.timezone);
+        self.windows.iter().any(|window| window.contains_at(clock, daylight))
+    }
+}
+
+pub(in crate::recorded) fn time_window_metrics(params: &Value, stamp: i64) -> Result<(bool, Value)> {
+    let timezone = params["timezone"].as_str().unwrap_or("America/New_York");
     let windows = params["windows"].as_array().ok_or_else(|| invalid("missing Studio risk windows"))?;
+    let compiled = TradingWindows::compile(timezone, windows)?;
+    let (clock, daylight) = TradingWindows::clock(stamp, compiled.timezone);
+    let mut metrics = json!({"timeUtc":clock.format("%H:%M").to_string(),"timezone":timezone,"daylightSaving":daylight});
     let mut labels = Vec::with_capacity(windows.len());
-    for window in windows {
-        let parsed = TradingWindow::parse(window)?;
-        let label = field(window, "label")?;
+    for (window, parsed) in windows.iter().zip(compiled.windows) {
+        let (start, end) = if daylight { parsed.daylight } else { parsed.standard };
+        let label = ["label", "windowId"].into_iter().find_map(|key| window[key].as_str().filter(|label| !label.is_empty()))
+            .map(str::to_owned).unwrap_or_else(|| format!("{}-{}", start.format("%H:%M"), end.format("%H:%M")));
         if parsed.contains_at(clock, daylight) {
             metrics["matchedWindow"] = json!(label);
             return Ok((true, metrics));
         }
-        let (start, end) = if daylight { parsed.daylight } else { parsed.standard };
         labels.push(format!("{label}:{}-{}Z", start.format("%H:%M"), end.format("%H:%M")));
-    }
-    if labels.is_empty() {
-        return Err(invalid("Studio trading window rule requires a frozen window"));
     }
     metrics["windowsUtc"] = json!(labels);
     Ok((false, metrics))
@@ -418,7 +461,7 @@ enum Risk {
     OrderQuantity { rule: String, maximum: f64 },
     ProductPosition { rule: String, limit: ProductPositionLimit },
     SymbolPosition { rule: String, maximum: f64 },
-    Window { rule: String, windows: Vec<TradingWindow> },
+    Window { rule: String, windows: TradingWindows },
     LossCooldown { rule: String, seconds: f64 },
     PerTrade { rule: String, limit: TradeRiskLimit },
     Predicate { rule: String, predicate: Predicate },
@@ -730,20 +773,8 @@ impl Risk {
                 ("max_symbol_position","position_group") if keys(params,&["maxSymbolPosition"]) => {
                     Self::SymbolPosition {rule:id,maximum:positive_number(params,"maxSymbolPosition")?}
                 }
-                ("time_window_gate", "strategy_portfolio") if params["timezone"] == "America/New_York"
-                    && keys(params, &["timezone", "sessions", "windows"]) => {
-                    let mut windows = Vec::new();
-                    match &params["sessions"] {
-                        value if value == &json!(["RTH"]) => windows.push(TradingWindow {
-                            standard: (parse_clock("14:30")?, parse_clock("21:00")?),
-                            daylight: (parse_clock("13:30")?, parse_clock("20:00")?),
-                        }),
-                        value if value == &json!([]) => (),
-                        _ => return Err(invalid("unsupported single-clock trading session")),
-                    }
-                    for window in params["windows"].as_array().ok_or_else(|| invalid("missing UTC risk windows"))? {
-                        windows.push(TradingWindow::parse(window)?);
-                    }
+                ("time_window_gate", "strategy_portfolio") if keys(params, &["timezone", "sessions", "windows"]) => {
+                    let windows = TradingWindows::compile_overlay(params)?;
                     Self::Window { rule: id, windows }
                 }
                 _ => return Err(invalid(format!("unsupported single-clock risk rule {id}"))),
@@ -1622,7 +1653,7 @@ impl<'a> Ledger<'a> {
             Risk::OrderQuantity {rule,maximum} => (rule,self.terms.quantity>*maximum),
             Risk::ProductPosition {rule,limit} => (rule,limit.blocked(signal["symbol"].as_str().unwrap_or_default(),self.terms.quantity)),
             Risk::SymbolPosition {rule,maximum} => (rule,existing.abs()+self.terms.quantity>*maximum),
-            Risk::Window { rule, windows } => (rule, !windows.iter().any(|window| window.contains(bar))),
+            Risk::Window { rule, windows } => (rule, !windows.allows(bar.start)),
             Risk::LossCooldown {rule,seconds} => (rule, !candidate && cooldown_remaining(self.last_realized_loss,bar.start,*seconds)>0.0),
             Risk::Predicate {rule,predicate} => (rule, !predicate.evaluate(&self.entry_risk_context(signal)).allowed),
             Risk::ReferenceDistance {rule,distance,..} => (rule, !distance.evaluate(&self.entry_risk_context(signal)).allowed),
@@ -1736,7 +1767,7 @@ impl<'a> Ledger<'a> {
                         }))
                     }
                     "time_window_gate" => {
-                        let (allowed, metrics) = time_window_metrics(params, bar.start, TradingWindow::daylight(bar))?;
+                        let (allowed, metrics) = time_window_metrics(params, bar.start)?;
                         if allowed == blocked {
                             return Err(invalid("Studio trading window evidence differs from the rejection decision"));
                         }
@@ -3063,12 +3094,12 @@ mod tests {
 
     #[test]
     fn risk_window_selects_the_dst_bound_and_includes_the_endpoint() {
-        let window = TradingWindow {
-            standard: (parse_clock("15:10").unwrap(), parse_clock("16:05").unwrap()),
-            daylight: (parse_clock("14:10").unwrap(), parse_clock("15:05").unwrap()),
-        };
-        assert!(window.contains(bar(16 * 3600 + 300, 11 * 3600 + 600, 10.0, 9.0)));
-        assert!(window.contains(bar(15 * 3600 + 300, 11 * 3600 + 600, 10.0, 9.0)));
-        assert!(!window.contains(bar(15 * 3600 + 600, 11 * 3600 + 900, 10.0, 9.0)));
+        let window = json!({"windowId":"custom.1","startUtcStandard":"15:10","endUtcStandard":"16:05",
+            "startUtcDaylight":"14:10","endUtcDaylight":"15:05"});
+        let windows = TradingWindows::compile("America/Chicago", &[window]).unwrap();
+        let at = |value: &str| DateTime::parse_from_rfc3339(value).unwrap().timestamp();
+        assert!(windows.allows(at("2026-01-02T16:05:59Z")));
+        assert!(windows.allows(at("2026-06-01T15:05:59Z")));
+        assert!(!windows.allows(at("2026-06-01T15:06:00Z")));
     }
 }

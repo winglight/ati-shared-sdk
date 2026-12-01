@@ -310,9 +310,7 @@ impl Audit {
                                     "evaluatedAt":utc_clock(*time),"ruleId":rule["ruleId"],"scope":"preEntry","ruleType":kind,
                                     "decision":"block","ruleDigest":rule_digest,"journalSequence":sequence});
                                 if kind == "time_window_gate" {
-                                    let daylight = result["metrics"]["daylightSaving"].as_bool()
-                                        .ok_or_else(|| invalid("missing trading window clock offset"))?;
-                                    let (allowed, metrics) = time_window_metrics(&rule["params"], *time, daylight)?;
+                                    let (allowed, metrics) = time_window_metrics(&rule["params"], *time)?;
                                     require(!allowed && result["metrics"] == metrics, "trading window rejection differs from frozen rules")?;
                                     receipt["window"] = metrics;
                                     *verified_blocks.entry("time_window_gate").or_insert(0) += 1;
