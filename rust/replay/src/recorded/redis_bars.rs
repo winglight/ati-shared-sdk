@@ -74,6 +74,14 @@ pub(crate) fn run(job: &Path, socket: &Path, output: &Path) -> Result<()> {
         return Err(invalid("frozen Redis source order does not match the historical plan"));
     }
     for source in &sources { source.validate()?; }
+    if let Some((start, end)) = historical::research_window(&task["request"])? {
+        let authorized = |clock| chrono::DateTime::from_timestamp(clock, 0)
+            .is_some_and(|time| start <= time && time <= end);
+        if sources.iter().any(|source| !authorized(source.start) || !authorized(source.end)
+            || source.chunks.iter().any(|chunk| !authorized(chunk.first) || !authorized(chunk.last))) {
+            return Err(invalid("research_data_window_violation"));
+        }
+    }
     let chart_source_count = if is_portfolio && task["studioBacktest"].is_object() {
         task["sources"].as_array().expect("validated portfolio sources").len()
     } else { 0 };

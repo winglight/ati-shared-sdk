@@ -426,6 +426,8 @@ class HistoricalMarketDataPipeline:
         from ati_shared_sdk.common.market_data.warmup_prefix import FIELD as WARMUP_FIELD, read_prefix, request_prefixes
 
         locator = request.market_data_snapshot_locator
+        if getattr(getattr(request, "execution", None), "researchDataWindow", None) is not None:
+            validate_request_research_data_window(request)
         manifest = decode_reference_locator(locator)
         key = f"{symbol}|{timeframe}"
         required_maps = ("datasetStartTimes", "datasetEndTimes", "sourceDatasetVersions", "sourceManifestHashes")

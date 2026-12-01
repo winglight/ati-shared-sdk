@@ -390,7 +390,7 @@ impl Plan {
                 "strategyEntryCountLimit" | "strategySessionEntryLimit" | "sameOpenReentry" | "cashSessionHold" | "entryCapacitySpec"
                 | "researchSessionWindows" | "researchBarCoveragePolicy" | "researchQuantity" | "dailyExecutionClock" | "researchObservedBarPolicy"
                 | "sourceExecutionContract" | "sourceExecutionHistoryBinding" | "sourceExecutionFeeOverride" | "sourceScoringContract"
-                | "sourceScoreCalendar" | "sourceSelectionBinding"
+                | "sourceScoreCalendar" | "sourceSelectionBinding" | "researchDataWindow"
             ) && !execution[key].is_null()))
             || !matches!(execution["allowPyramiding"], Value::Bool(_) | Value::Null)
             // Ordinary historical admission still checks flat or paired entry eligibility.

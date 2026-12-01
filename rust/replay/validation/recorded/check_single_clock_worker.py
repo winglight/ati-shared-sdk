@@ -199,7 +199,13 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
             adapter = studio.RustHistoricalWorker(args.rust_bin, evidence_root=evidence_root,
                 local_legacy_replay=getattr(args, "local_model_worker", False) or getattr(args, "local_candidate_worker", False))
     if adapter:
-        await adapter.check_request(kind, service.workflow, request)
+        started = perf_counter()
+        try:
+            await adapter.check_request(kind, service.workflow, request)
+        except ValueError as error:
+            if (expected := getattr(args, "expect_rejection", None)) and expected in str(error):
+                return {"status": "failed", "error": str(error)}, perf_counter() - started
+            raise
     journal_type = AnalysisJournal if monte_carlo is not None else ReportJournal
     journal = journal_type() if kind == "backtest" else None
     backtest = studio.StudioBacktestRunner(service, repository=journal, historical_market_data=market,
@@ -1091,7 +1097,7 @@ async def verify(args):
                 request = await bind_session_proof(kind, packet, request, locator, bars, workflow)
             for subscription in runner._derive_bar_subscriptions(service.workflow, request):
                 key = f"{subscription.symbol}|{subscription.timeframe}"
-                if key in locator["datasetStartTimes"]:
+                if key in locator["datasetStartTimes"] and getattr(request.execution, "researchDataWindow", None) is None:
                     locator["datasetStartTimes"][key] = lower_for(subscription).astimezone(UTC).isoformat()
             if args.warmup_skip:
                 from ati_shared_sdk.common.market_data.history_execution import HISTORY_EXECUTION_VERSION

@@ -937,12 +937,28 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     };
     let output = graph.output();
     let output_config = config(output, "execution.trade_signal_batch")?;
-    let mut decision = input(output, "decision", "$")?;
+    let projection = graph.incoming(output).first().and_then(|edge| edge["fromPath"].as_str())
+        .filter(|path| matches!(*path, "$" | "$.data"))
+        .ok_or_else(|| invalid("historical trade signal batch requires a decision projection"))?;
+    let mut decision = input(output, "decision", projection)?;
     let mut signal_guards = Vec::new();
     let mut volatility_guard = None;
     let mut trend_guard = None;
     let mut trend_nodes = BTreeSet::new();
     let mut snapshot_nodes = BTreeSet::new();
+    let snapshot_source = |edge: &Value, kind: &str| -> Result<&str> {
+        let snapshot = graph.single_input(
+            edge["toNodeId"].as_str().expect("validated snapshot destination"),
+            edge["toInputKey"].as_str().expect("validated snapshot port"),
+        )?;
+        config(snapshot, kind)?;
+        if !matches!(edge["fromPath"].as_str(), Some("$" | "$.data")) || !edge["when"].is_null()
+            || !edge["toInputHandle"].is_null() || !edge["toInputAlias"].is_null() || !graph.incoming(snapshot).is_empty()
+        {
+            return Err(invalid("historical guard requires a direct snapshot source"));
+        }
+        Ok(snapshot)
+    };
     while matches!(graph.node_type(decision),
         "risk.signal_guardrails" | "risk.volatility_range_gate" | "risk.trend_guardrails" | "risk.runtime_rule")
     {
@@ -972,6 +988,11 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
             }
             for edge in graph.incoming(decision) {
                 let port = edge["toInputKey"].as_str().unwrap_or_default();
+                match port {
+                    "market" => { snapshot_nodes.insert(snapshot_source(edge, "source.market_quote")?); continue; }
+                    "account" | "context" => { snapshot_nodes.insert(snapshot_source(edge, "source.account_positions")?); continue; }
+                    _ => {}
+                }
                 if !matches!(port, "decision" | "features" | "featuresList" | "trendFeatures" | "trendFeaturesList")
                     || edge["fromPath"] != "$" || !edge["when"].is_null() || !edge["toInputHandle"].is_null()
                 {
@@ -1004,18 +1025,13 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                     return Err(invalid("unsupported historical signal guardrails edge"));
                 }
                 let kind = match (port, path) {
-                    ("decision", "$") => continue,
+                    ("decision", "$" | "$.data") => continue,
                     ("market", "$" | "$.data") => "source.market_quote",
                     ("account", "$" | "$.data") => "source.account_positions",
                     _ => return Err(invalid("unsupported historical signal guardrails input")),
                 };
-                let snapshot = edge["fromNodeId"].as_str().expect("validated snapshot edge");
-                config(snapshot, kind)?;
-                if !graph.incoming(snapshot).is_empty() {
-                    return Err(invalid("historical signal guardrails require direct snapshot sources"));
-                }
                 // Both snapshot guards preserve the upstream historical and runtime signal rows.
-                snapshot_nodes.insert(snapshot);
+                snapshot_nodes.insert(snapshot_source(edge, kind)?);
             }
             graph.single_input(decision, "decision")?
         };

@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -266,6 +266,21 @@ fn strip_nulls(value: &mut Value) {
     }
 }
 
+pub(super) fn research_window(request: &Value) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
+    let Some(window) = request["execution"].get("researchDataWindow") else { return Ok(None) };
+    let parse = |value: &Value| value.as_str().and_then(|clock| DateTime::parse_from_rfc3339(clock).ok())
+        .map(|clock| clock.to_utc()).ok_or_else(|| invalid("research_data_window_invalid"));
+    if window.as_object().is_none_or(|fields| fields.len() != 2) {
+        return Err(invalid("research_data_window_invalid"));
+    }
+    let (start, end) = (parse(&window["startTime"])?, parse(&window["endTime"])?);
+    if start >= end { return Err(invalid("research_data_window_invalid")); }
+    if parse(&request["startTime"])? < start || parse(&request["endTime"])? > end {
+        return Err(invalid("research_data_window_violation"));
+    }
+    Ok(Some((start, end)))
+}
+
 fn check_envelope(plan: &Plan) -> Result<()> {
     if plan.schema_version != PLAN_VERSION
         || plan.run_id.is_empty()
@@ -286,9 +301,11 @@ fn check_envelope(plan: &Plan) -> Result<()> {
             return Err(invalid("RUST_STUDIO_PLAN_WINDOW_MISMATCH"));
         }
     }
+    let research_window = research_window(&plan.request)?;
     let uploaded = plan.request["dataSource"]["type"] == "uploaded_dataset";
     if uploaded && (plan.kind != "backtest" || plan.request["dataSource"]["bars"] != json!([])
         || !plan.request["execution"]["sourceExecutionContract"].is_null()
+        || research_window.is_some()
         || plan.daily_clock_owner.is_some() || plan.observed_bar_day_policy_hash.is_some())
         || plan.uploaded_bars_receipt.as_ref().is_some_and(|receipt|
             !uploaded || receipt.bytes < 2 || receipt.sha256.len() != 64
@@ -1099,6 +1116,15 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_research_window_checks_evaluation_times_in_utc() {
+        let mut request = json!({"startTime":"2026-01-05T14:30:00Z", "endTime":"2026-01-05T21:00:00Z",
+            "execution":{"researchDataWindow":{"startTime":"2026-01-05T09:25:00-05:00", "endTime":"2026-01-05T16:00:00-05:00"}}});
+        assert!(research_window(&request).unwrap().is_some());
+        request["endTime"] = json!("2026-01-05T21:00:00.000001Z");
+        assert_eq!(research_window(&request).unwrap_err().to_string(), "research_data_window_violation");
+    }
 
     #[test]
     fn restores_only_the_uploaded_rows_authenticated_by_the_plan() {

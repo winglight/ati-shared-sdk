@@ -517,6 +517,14 @@ def _encode_plan(
     uploaded_bars: bytes | None = None,
 ) -> bytes:
     data_source = request.get("dataSource") or {}
+    execution = request.get("execution") or {}
+    if "researchDataWindow" in execution:
+        from types import SimpleNamespace
+
+        from .market_data.preparation import validate_request_research_data_window
+
+        validate_request_research_data_window(SimpleNamespace(execution=execution, start_time=start, end_time=end,
+            market_data_snapshot_locator=request.get("marketDataSnapshotLocator")))
     if data_source.get("type") == "uploaded_dataset":
         request = {**request, "dataSource": {**data_source, "bars": []}}
     payload = {
