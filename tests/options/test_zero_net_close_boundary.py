@@ -115,7 +115,8 @@ def test_unrelated_account_facts_do_not_block_owned_close():
     details.account_evidence.require_fresh.assert_not_called()
 
 
-def test_copilot_trail_freezes_reanchors_and_closes_only_remaining_owned_lots():
+@pytest.mark.parametrize(('next_long_bid', 'close_reason'), [('1.85', 'TAKE_PROFIT'), ('1.00', 'STOP')])
+def test_copilot_trail_freezes_reanchors_and_closes_only_remaining_owned_lots(next_long_bid, close_reason):
     now, details = scenario()
     details.account_evidence = None
     base = details.spec.exit_policy.model_dump(mode='json')
@@ -173,9 +174,11 @@ def test_copilot_trail_freezes_reanchors_and_closes_only_remaining_owned_lots():
     assert details.trail_mode.distances['long600'].target == '0.5'
     assert evaluate('0.10', '0.90', 1).action == 'RECONCILE'
     assert evaluate('1.30', '0.85', 3).action == 'HOLD'
-    assert evaluate('1.85', '0.85', 4).reason == 'TAKE_PROFIT'
+    decision = evaluate(next_long_bid, '0.85', 4)
+    assert (decision.action, decision.reason) == ('CLOSE', close_reason)
     details.session = details.session.model_copy(update={'status': 'EXIT_REQUESTED'})
     details.active_close_intent_id = 'trail-close'
+    details.close_reason = decision.reason
     details.orders_evidence.ownership.as_of = utc_string(now+timedelta(seconds=4))
     command = authorize(now+timedelta(seconds=4), details).command
     assert command.order_group.groups == 1
