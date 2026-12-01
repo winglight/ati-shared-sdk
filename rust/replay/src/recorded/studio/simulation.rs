@@ -145,13 +145,8 @@ fn risk(audit: &Audit) -> Value {
     let blocked = audit.risk_block_reasons.values().sum::<usize>() + verified;
     let count = audit.checked + blocked;
     let mut blocked_by_rule = BTreeMap::new();
-    let mut input_errors = 0;
     let reasons: Vec<_> = audit.risk_block_reasons.iter().map(|((kind, reason), count)| {
         *blocked_by_rule.entry(kind.as_str()).or_insert(0) += count;
-        if matches!(reason.as_str(), "max risk per trade could not be evaluated: missing stop distance inputs"
-            | "required stop reference or entry price is missing") {
-            input_errors += count;
-        }
         json!({"ruleType":kind,"reason":reason,"count":count})
     }).collect();
     for (&kind, &count) in &audit.verified_blocks {
@@ -161,7 +156,7 @@ fn risk(audit: &Audit) -> Value {
         "countBasis":"native_entry_admission_checks","blockedByRuleType":blocked_by_rule,"verifiedBlocks":verified,
         "verifiedBlocksByRuleType":audit.verified_blocks,
         "verifiedCooldownBlocks":audit.verified_blocks.get("cooldown_after_realized_loss").copied().unwrap_or(0),
-        "riskEvaluationInputErrors":input_errors,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":true,"unverifiedBlocksByReason":reasons})
+        "riskEvaluationInputErrors":audit.risk_input_errors,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":audit.risk_supported,"unverifiedBlocksByReason":reasons})
 }
 
 fn orders(count: usize, not_filled: usize, days: f64, totals: [f64; 3]) -> Value {

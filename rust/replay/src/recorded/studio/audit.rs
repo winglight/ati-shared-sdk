@@ -68,9 +68,31 @@ pub(super) struct Audit {
     pub geometry_rejected: usize,
     pub portfolio_cancellations: usize,
     pub risk_block_reasons: BTreeMap<(String, String), usize>,
+    pub risk_input_errors: usize,
+    pub risk_supported: bool,
     pub verified_blocks: BTreeMap<&'static str, usize>,
     pub preview_totals: [f64; 3],
     pub orders: Option<Vec<Value>>,
+}
+
+fn missing_risk_input(record: &Value) -> bool {
+    let result = &record["result"];
+    matches!(result["reasonCode"].as_str(), Some("DAILY_ENTRY_TIME_UNAVAILABLE" | "POSITION_SESSION_MISSING"))
+        || matches!(result["reason"].as_str(), Some(
+            "realized-loss cooldown cannot be evaluated without a current timestamp"
+            | "daily trade limit requires a valid signal timestamp"
+            | "required stop reference or entry price is missing"
+            | "loss streak gate requires streak input that is unavailable"
+            | "event blackout requires context that is unavailable"
+            | "market data timestamp is required but unavailable"
+            | "max notional could not be evaluated: missing entry price"
+            | "max risk per trade could not be evaluated: missing stop distance inputs"
+            | "slippage guard requires estimate that is unavailable"
+            | "stale quote reject requires quote timestamp that is unavailable"
+            | "daily max loss requires PnL input that is unavailable"
+        ))
+        || result["type"] == "time_window_gate"
+            && matches!(result["metrics"]["reason"].as_str(), Some("missingTimestamp" | "invalidTimezone"))
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +164,8 @@ impl Audit {
         let mut settlements = trades.iter();
         let mut journal = Vec::new();
         let mut risk_block_reasons = BTreeMap::new();
+        let mut risk_input_errors = 0;
+        let mut risk_supported = true;
         let mut verified_checks = BTreeMap::new();
         let mut verified_rules = BTreeSet::new();
         let mut verified_blocks = BTreeMap::new();
@@ -272,6 +296,9 @@ impl Audit {
                         "invalid account admission context",
                     )?;
                     last_risk_fill_prefix = filled_entries.len();
+                    risk_input_errors += usize::from(source.risk_decisions.iter().any(missing_risk_input));
+                    risk_supported &= source.risk_decisions.iter().all(|rule| matches!(rule["result"]["decision"].as_str(),
+                        Some("allow" | "allowed" | "block" | "blocked" | "degrade" | "degraded")));
                     proof["riskDecision"] = json!({"allowed":allowed,"rules":source.risk_decisions});
                     proof["riskCheckClock"] = json!({"evaluatedAt":utc_clock(*time),"tradingTimezone":"UTC","journalSequence":sequence});
                     if !allowed {
@@ -281,7 +308,8 @@ impl Audit {
                         match result["type"].as_str() {
                             Some(kind @ ("max_notional" | "max_order_quantity" | "max_symbol_position" | "max_open_positions" | "max_risk_per_trade"
                                 | "feature_predicate_gate" | "reference_stop_distance_band" | "risk_budget_position_sizing"
-                                | "position_limit" | "event_blackout_gate")) => {
+                                | "position_limit" | "event_blackout_gate" | "slippage_guard" | "stale_quote_reject"
+                                | "limit_price_band" | "cooldown_after_order" | "duplicate_order_guard")) => {
                                 let reason = result["reason"].as_str().ok_or_else(|| invalid("missing native risk reason"))?;
                                 *risk_block_reasons.entry((kind.to_owned(), reason.to_owned())).or_insert(0) += 1;
                             }
@@ -783,8 +811,8 @@ impl Audit {
         let account_passed = missing_account_evidence.is_empty() && inconsistent_admissions.is_empty();
         let account_status = if !inconsistent_admissions.is_empty() {"FAIL"} else if account_passed {"PASS"} else {"INSUFFICIENT"};
         let fills_conserved = terminal.is_empty() || source_open.is_some();
-        let status = if account_passed && !fills_conserved { "FAIL" } else { account_status };
-        let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":true,"riskDecisionsSupported":true,
+        let status = if !risk_supported || account_passed && !fills_conserved { "FAIL" } else { account_status };
+        let checks = json!({"completeEventPopulation":true,"uniqueSourceOccurrences":true,"riskSourceCoverage":true,"riskDecisionsSupported":risk_supported,
             "orderSourceCoverage":true,"admissionClassified":true,"tradeSourceCoverage":true,"uniqueTradeEvents":true,"entryIdentityMatches":true,
             "tradeChronology":settled_at_entry.is_empty(),"tradeEconomics":true,"accountRuleEvidence":account_passed,"filledEntryConservation":fills_conserved});
         let summary = json!({"schemaVersion":VERSION,"status":account_status,"scope":SCOPE,"crossRunnerParity":false,
@@ -804,7 +832,8 @@ impl Audit {
             "sourceStreamDigest":source_digest,"countsDigest":digest(&counts),"causalChecksDigest":digest(&checks),
             "accountSummaryDigest":digest(&summary),"coverage":population});
         attestation["receiptDigest"] = json!(digest(&attestation));
-        let reasons = if account_passed && !fills_conserved { vec!["filledEntryConservation".to_owned()] } else { inconsistent_admissions };
+        let mut reasons = if account_passed && !fills_conserved { vec!["filledEntryConservation".to_owned()] } else { inconsistent_admissions };
+        if !risk_supported { reasons.insert(0, "riskDecisionsSupported".to_owned()); }
         let mut causal = json!({"schemaVersion":"simulation-causal-evidence.v3","status":status,"scope":"SHARED_HISTORICAL_REPLAY_STREAM",
             "source":"shared_historical_replay_core","crossRunnerParity":false,"checks":checks,"missing":missing_account_evidence,"reasons":reasons,"issueCounts":{},
             "sourceStreamDigest":source_digest,"sharedReplayProof":replay,"lastObservedBarClose":utc_clock(final_decision),
@@ -818,6 +847,8 @@ impl Audit {
             geometry_rejected,
             portfolio_cancellations,
             risk_block_reasons,
+            risk_input_errors,
+            risk_supported,
             verified_blocks,
             preview_totals,
             orders,
