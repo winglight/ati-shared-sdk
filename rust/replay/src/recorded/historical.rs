@@ -281,7 +281,34 @@ pub(super) fn research_window(request: &Value) -> Result<Option<(DateTime<Utc>, 
     Ok(Some((start, end)))
 }
 
-fn check_envelope(plan: &Plan) -> Result<()> {
+const RESEARCH_COVERAGE_FIELDS: &[&str] = &["researchBarCoveragePolicy", "researchSourceBarCoverage",
+    "researchDatasetRoles", "researchContextHistoryRequirements", "researchContextSourceWindows",
+    "researchContextReadWindows", "researchContextEvaluationStartTime"];
+
+fn check_research_coverage(request: &Value, admission: bool) -> Result<()> {
+    let execution = &request["execution"];
+    let coverage = &execution["researchBarCoveragePolicy"];
+    let refresh = request["refreshResearchSourceCoverage"] == true;
+    if coverage.is_null() {
+        if refresh || RESEARCH_COVERAGE_FIELDS[1..].iter().any(|field| !execution[*field].is_null()) {
+            return Err(invalid("research context requires bar coverage evidence"));
+        }
+        return Ok(());
+    }
+    let exact_policy = json!({"schemaVersion":"research-bar-coverage-policy.v1",
+        "maxMissingBarRatio":0.005, "denominator":"expected_session_bars", "missingBarAction":"skip"});
+    if coverage != &exact_policy {
+        return Err(invalid("unsupported research bar coverage policy"));
+    }
+    if execution["researchSourceBarCoverage"].as_array().is_none_or(Vec::is_empty)
+        || !admission && (refresh || request["marketDataSnapshotLocator"].as_str().is_none_or(str::is_empty))
+    {
+        return Err(invalid("research source bar coverage requires valid prepared references"));
+    }
+    Ok(())
+}
+
+fn check_envelope(plan: &Plan, admission: bool) -> Result<()> {
     if plan.schema_version != PLAN_VERSION
         || plan.run_id.is_empty()
         || plan.run_id.len() > 128
@@ -302,6 +329,7 @@ fn check_envelope(plan: &Plan) -> Result<()> {
         }
     }
     let research_window = research_window(&plan.request)?;
+    check_research_coverage(&plan.request, admission)?;
     let uploaded = plan.request["dataSource"]["type"] == "uploaded_dataset";
     if uploaded && (plan.kind != "backtest" || plan.request["dataSource"]["bars"] != json!([])
         || !plan.request["execution"]["sourceExecutionContract"].is_null()
@@ -344,6 +372,7 @@ fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
     };
     let mut defaults: Value = serde_json::from_str(defaults)?;
     let mut actual = plan.request.clone();
+    let frozen_coverage = !actual["execution"]["researchBarCoveragePolicy"].is_null();
     for value in [&mut defaults, &mut actual] {
         if let Some(context) = value.get_mut("workerContext").and_then(Value::as_object_mut) {
             for key in [
@@ -355,6 +384,15 @@ fn check_request(plan: &Plan, task: Task) -> Result<(f64, f64)> {
             ] {
                 context.remove(key);
             }
+            if frozen_coverage {
+                context.retain(|key, _| !key.starts_with("__cloudResearch"));
+            }
+        }
+        if frozen_coverage {
+            if let Some(execution) = value["execution"].as_object_mut() {
+                for field in RESEARCH_COVERAGE_FIELDS { execution.remove(*field); }
+            }
+            value.as_object_mut().expect("validated Studio request").remove("refreshResearchSourceCoverage");
         }
         if value["marketDataAdjustmentView"] == "raw" {
             value["marketDataAdjustmentView"] = Value::Null;
@@ -621,7 +659,7 @@ fn source_execution(plan: &Plan, admission: bool) -> Result<Option<single_clock:
 #[cfg(unix)]
 pub(crate) fn source_order(mut source: impl Read) -> Result<Vec<(String, String)>> {
     let (mut plan, _) = read_plan::<Plan>(&mut source)?;
-    check_envelope(&plan)?;
+    check_envelope(&plan, false)?;
     take_replay_configuration(&mut plan, ModelReplay::Task, false)?;
     if source_execution(&plan, false)?.is_some() {
         let symbol = plan.request["symbols"][0].as_str().expect("validated source symbol");
@@ -661,7 +699,7 @@ fn has_frozen_model_overlay(request: &Value) -> bool {
 
 fn check_task(mut source: impl Read, mode: ModelReplay) -> Result<()> {
     let (mut plan, _) = read_plan::<Plan>(&mut source)?;
-    check_envelope(&plan)?;
+    check_envelope(&plan, true)?;
     let configuration = take_replay_configuration(&mut plan, mode, true)?;
     let task = Task::parse(&plan.kind)?;
     if let Some(owner) = source_execution(&plan, true)? {
@@ -936,7 +974,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
     let clock = Instant::now();
     let mut source = BufReader::new(source);
     let (mut plan, plan_digest) = read_plan::<Plan>(&mut source)?;
-    check_envelope(&plan)?;
+    check_envelope(&plan, false)?;
     let ReplayConfiguration { mode, original_request: report_request, candidate_context, overlay } =
         take_replay_configuration(&mut plan, mode, false)?;
     let counterfactual = candidate_context.is_some();

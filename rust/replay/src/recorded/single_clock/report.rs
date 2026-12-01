@@ -351,7 +351,13 @@ impl Plan {
             _ => false,
         };
         if !(simulation && exit_engine.is_null()) && (!supported_exit || exit_engine["evaluationFrequency"] != "on_bar_close"
-            || !exit_engine["overrideId"].is_null()) {
+            || !matches!(exit_engine["overrideId"], Value::Null | Value::String(_))) {
+            return Err(invalid("RUST_STUDIO_EXIT_ENGINE_OVERRIDE_UNSUPPORTED"));
+        }
+        let template_exit = &request["taskTemplateSnapshot"]["eeSpec"];
+        if request["overrideTaskTemplateSpecs"] == true && !template_exit.is_null()
+            && (exit_engine["source"] != "spec" || &exit_engine["compiledSpec"] != template_exit)
+        {
             return Err(invalid("RUST_STUDIO_EXIT_ENGINE_OVERRIDE_UNSUPPORTED"));
         }
         let timeframes = &request["timeframes"];
@@ -375,12 +381,7 @@ impl Plan {
                 || stock && matches!(request["marketDataAdjustmentView"].as_str(), Some("qfq_split" | "hfq_split")))
             || request["taskTemplateId"] != "run_template.default" && !prop_template
                 && !(stock && request["taskTemplateId"] == "run_template.alpaca_us_equity_paper")
-            || request["overrideTaskTemplateSpecs"] == true
-            || request["refreshResearchSourceCoverage"] == true
             || !request["unifiedRuntimeShadow"].is_null()
-            || request["workerContext"].as_object().is_some_and(|context| {
-                context.keys().any(|key| key.starts_with("__cloudResearch"))
-            })
             || execution.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(),
                 "initialCash" | "defaultQuantity" | "currency" | "commissionModel" | "feeProfileId" |
                 "slippageModel" | "fillModel" | "allowPyramiding" | "flattenAtEnd" | "maxHoldingBars" |
@@ -390,7 +391,9 @@ impl Plan {
                 "strategyEntryCountLimit" | "strategySessionEntryLimit" | "sameOpenReentry" | "cashSessionHold" | "entryCapacitySpec"
                 | "researchSessionWindows" | "researchBarCoveragePolicy" | "researchQuantity" | "dailyExecutionClock" | "researchObservedBarPolicy"
                 | "sourceExecutionContract" | "sourceExecutionHistoryBinding" | "sourceExecutionFeeOverride" | "sourceScoringContract"
-                | "sourceScoreCalendar" | "sourceSelectionBinding" | "researchDataWindow"
+                | "sourceScoreCalendar" | "sourceSelectionBinding" | "researchDataWindow" | "researchSourceBarCoverage"
+                | "researchDatasetRoles" | "researchContextHistoryRequirements" | "researchContextSourceWindows"
+                | "researchContextReadWindows" | "researchContextEvaluationStartTime"
             ) && !execution[key].is_null()))
             || !matches!(execution["allowPyramiding"], Value::Bool(_) | Value::Null)
             // Ordinary historical admission still checks flat or paired entry eligibility.

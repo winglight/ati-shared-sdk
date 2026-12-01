@@ -515,16 +515,30 @@ def _encode_plan(
     daily_clock=None,
     source_history_receipt: Mapping[str, Any] | None = None,
     uploaded_bars: bytes | None = None,
+    admission: bool = False,
 ) -> bytes:
     data_source = request.get("dataSource") or {}
     execution = request.get("execution") or {}
-    if "researchDataWindow" in execution:
+    prepared_coverage = not admission and execution.get("researchBarCoveragePolicy") is not None
+    if "researchDataWindow" in execution or prepared_coverage:
         from types import SimpleNamespace
 
-        from .market_data.preparation import validate_request_research_data_window
+        from .market_data.preparation import (
+            validate_request_research_bar_coverage,
+            validate_request_research_data_window,
+        )
 
-        validate_request_research_data_window(SimpleNamespace(execution=execution, start_time=start, end_time=end,
-            market_data_snapshot_locator=request.get("marketDataSnapshotLocator")))
+        scoped = SimpleNamespace(execution=SimpleNamespace(**execution), start_time=start, end_time=end,
+                                 timeframe=request.get("timeframe"),
+                                 market_data_snapshot_locator=request.get("marketDataSnapshotLocator"))
+        if "researchDataWindow" in execution:
+            validate_request_research_data_window(scoped)
+        if prepared_coverage:
+            if not scoped.market_data_snapshot_locator:
+                raise ValueError("research source bar coverage requires valid prepared references")
+            symbols = request.get("symbols") or ()
+            datasets = [(symbols[0], scoped.timeframe)] if symbols else None
+            validate_request_research_bar_coverage(scoped, datasets=datasets)
     if data_source.get("type") == "uploaded_dataset":
         request = {**request, "dataSource": {**data_source, "bars": []}}
     payload = {
@@ -671,7 +685,8 @@ async def check_historical_studio(
                         start=start, end=end, execution_start=execution_start,
                         effective_risk_spec=effective_risk_spec, account_configuration=account_configuration,
                         daily_clock=_owned_daily_clock(request,start,end), source_history_receipt=source_history_receipt,
-                        candidate_workflow_hash=candidate_workflow_hash, candidate_source_identity=candidate_source_identity)
+                        candidate_workflow_hash=candidate_workflow_hash, candidate_source_identity=candidate_source_identity,
+                        admission=True)
     process = await asyncio.create_subprocess_exec(
         str(executable), "historical-studio-check", stdin=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
