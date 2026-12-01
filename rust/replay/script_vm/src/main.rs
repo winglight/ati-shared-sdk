@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 
 use rustpython_vm::{
-    AsObject, Interpreter, PyRef, PyResult, VirtualMachine, builtins::{PyCode, PyDict},
+    AsObject, Interpreter, PyRef, PyResult, VirtualMachine, builtins::{PyCode, PyDict, PyList},
     compiler::Mode, function::ArgMapping, py_serde, scope::Scope,
 };
 use serde_json::{Value, json};
@@ -19,6 +19,7 @@ struct Program {
     code: PyRef<PyCode>,
     entry: String,
     config: Value,
+    market_history: PyRef<PyList>,
 }
 
 thread_local! {
@@ -75,16 +76,16 @@ impl Program {
             .filter(|module| module.name.as_str() != "_zoneinfo").collect();
         let interpreter = builder.add_native_modules(&native)
             .add_frozen_modules(rustpython_pylib::FROZEN_STDLIB).build();
-        let (contract, code) = interpreter.enter(|vm| {
+        let (contract, code, market_history) = interpreter.enter(|vm| {
             let scope = vm.new_scope_with_builtins();
             let contract = vm.compile(CONTRACT, Mode::Exec, "<ati-studio-contract>".to_owned())
                 .map_err(|error| error.to_string())?;
             vm.run_code_obj(contract, scope.clone())
                 .map_err(|error| python_error(vm, error))?;
             let code = vm.compile(source, Mode::Exec, "<coded-signal>".to_owned()).map_err(|error| error.to_string())?;
-            Ok::<_, String>((scope.globals, code))
+            Ok::<_, String>((scope.globals, code, vm.ctx.new_list(Vec::new())))
         })?;
-        Ok(Self { interpreter, contract, code, entry, config })
+        Ok(Self { interpreter, contract, code, entry, config, market_history })
     }
 
     fn evaluate(&self, inputs: Value) -> Result<Value, String> {
@@ -103,15 +104,18 @@ impl Program {
             .map_err(|error| vm.new_value_error(error.to_string()));
         let inputs = payload(evaluation["inputs"].take())?;
         let inputs = self.contract.get_item("coded_signal_restore_inputs", vm)?
-            .call((inputs, evaluation["rawBars"].as_bool().unwrap_or_default()), vm)?;
+            .call((inputs, evaluation["rawBars"].as_bool().unwrap_or_default(),
+                evaluation["marketWindow"].as_u64().unwrap_or_default(), self.market_history.clone()), vm)?;
         let latest = self.contract.get_item("coded_signal_feature_latest", vm)?
             .call((inputs.get_item("features", vm).unwrap_or_else(|_| vm.ctx.none()),), vm)?;
         let helpers = self.contract.get_item("coded_signal_helpers", vm)?.call((latest.clone(),), vm)?;
         let entry = globals.get_item(self.entry.as_str(), vm)?;
         let result = entry.call((inputs, payload(self.config.clone())?, helpers), vm)?;
         let wrapped = self.contract.get_item("wrap_coded_signal_result", vm)?.call((result, latest), vm)?;
+        let market_label = payload(evaluation["marketLabel"].take())?;
         let projection = evaluation["projection"].as_str().unwrap_or("$");
-        let rows = self.contract.get_item("coded_signal_rows", vm)?.call((wrapped, vm.ctx.new_str(projection)), vm)?;
+        let rows = self.contract.get_item("coded_signal_rows", vm)?
+            .call((wrapped, vm.ctx.new_str(projection), market_label), vm)?;
         py_serde::serialize(vm, rows.as_object(), serde_json::value::Serializer)
             .map_err(|error| vm.new_value_error(error.to_string()))
     }

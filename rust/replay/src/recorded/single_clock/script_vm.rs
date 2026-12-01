@@ -28,7 +28,7 @@ pub(crate) fn prepare_cache() -> Result<()> {
     let mut vm = ScriptVm::new(&module_path)?;
     let config = json!({"sourceCode": "def generate_signal(inputs, config, helpers):\n    return {'action': 'HOLD'}"});
     vm.compile_program(&config)?;
-    vm.rows(json!({}), "$", false)?;
+    vm.rows(json!({}), "$", false, None)?;
     Ok(())
 }
 
@@ -99,16 +99,19 @@ impl ScriptVm {
         Ok(Self { store, memory, input, compile, evaluate, first_evaluation: true })
     }
 
-    pub(super) fn rows(&mut self, inputs: Value, projection: &str, raw_bars: bool) -> Result<Vec<Value>> {
+    pub(super) fn rows(&mut self, inputs: Value, projection: &str, raw_bars: bool, market_window: Option<(usize, i64)>) -> Result<Vec<Value>> {
+        let (market_window, market_label) = market_window.map_or((0, None), |(size, time)| (size, Some(time)));
         let row_count = inputs.get("bars").or_else(|| inputs.pointer("/features/data/featureRows")).and_then(Value::as_array)
-            .map_or(0, Vec::len);
+            .map_or(0, Vec::len).max(market_window);
         let vector_fuel = (row_count.saturating_sub(2) as u64)
             .saturating_mul(FUEL_PER_VECTOR_ROW).min(MAX_VECTOR_FUEL);
         // The first call may load standard-library modules from the frozen
         // guest. Subsequent single-bar calls retain the smaller fixed budget.
         let budget = if std::mem::take(&mut self.first_evaluation) { FIRST_EVALUATION_FUEL } else { EVALUATION_FUEL };
         let mut response = self.exchange(
-            self.evaluate.clone(), &json!({"inputs": inputs, "projection": projection, "rawBars": raw_bars}),
+            self.evaluate.clone(),
+            &json!({"inputs":inputs,"projection":projection,"rawBars":raw_bars,
+                "marketWindow":market_window,"marketLabel":market_label}),
             budget + vector_fuel, "evaluate",
         )?;
         serde_json::from_value(response["result"].take()).map_err(Into::into)

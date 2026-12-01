@@ -16,7 +16,7 @@ use super::{
         account::{AccountReceipt, utc_clock},
         ledger::{ReportExecution, ReportFacts},
         portfolio::{HardLimits, account_risk::Rules as AccountRules},
-        studio::{EntryRejection, SignalSummary, SingleClockReport, Sources, prop, trace},
+        studio::{EntryRejection, SignalSummary, SingleClockReport, Sources, prop, shadow, trace},
     },
 };
 
@@ -539,6 +539,7 @@ pub(in crate::recorded) struct Capture<'a> {
     pub(super) source_accounting: Option<Value>,
     pub(super) open_entries: Vec<super::super::studio::OpenEntry>,
     pub(super) source_scoring: Option<Value>,
+    backtest_signal_evidence: Option<shadow::BacktestSignalEvidence>,
 }
 
 impl<'a> Capture<'a> {
@@ -566,12 +567,20 @@ impl<'a> Capture<'a> {
             sources: BTreeMap::new(), trades: Vec::new(), signals: SignalSummary::default(),
             trace: Trace { limit: trace_limit, ..Trace::default() }, account: None, prop_path: None,
             research_equity: plan.research_session.as_ref().map(research_session::Book::new), source_accounting:None,
-            open_entries:Vec::new(), source_scoring:None,
+            open_entries:Vec::new(), source_scoring:None, backtest_signal_evidence:None,
         })
     }
 
     pub(super) fn observe(&mut self, bar: Bar, index: usize, step: Events) -> Result<()> {
         self.observe_source(bar, bar, index, step, None, None)
+    }
+
+    #[cfg(feature = "studio-script")]
+    pub(super) fn observe_backtest_shadow_signals(&mut self, signals: &[Value]) -> Result<()> {
+        if self.plan.kind == "backtest" && !self.plan.request["unifiedRuntimeShadow"].is_null() {
+            self.backtest_signal_evidence.get_or_insert_with(shadow::BacktestSignalEvidence::new).record(signals)?;
+        }
+        Ok(())
     }
 
     pub(super) fn source_observations(&mut self, account: Option<AccountReceipt>) {
@@ -697,6 +706,7 @@ impl<'a> Capture<'a> {
                 source_accounting: self.source_accounting,
                 open_entries: self.open_entries,
                 source_scoring: self.source_scoring,
+                backtest_signal_evidence: self.backtest_signal_evidence,
                 entry_rejections: self.entry_rejections,
                 session_entry_cancellations: self.session_entry_cancellations,
             }),

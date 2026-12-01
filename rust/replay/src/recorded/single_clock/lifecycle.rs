@@ -1178,6 +1178,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     days: BTreeMap<i64, (usize, f64)>,
     identity_json: Vec<u8>,
     pub(super) projected_model: bool,
+    backtest_shadow: bool,
     pub(super) execution: Option<ReportExecution>,
     pub(super) report_risk: Option<&'a Value>,
 }
@@ -1582,6 +1583,7 @@ impl<'a> Ledger<'a> {
             days: BTreeMap::new(),
             identity_json: Vec::new(),
             projected_model: false,
+            backtest_shadow: false,
             candidate_entry_atr: false,
             execution: None,
             report_risk: None,
@@ -1593,6 +1595,7 @@ impl<'a> Ledger<'a> {
     }
 
     pub(in crate::recorded) fn bind_policy(&mut self, plan: &'a super::report::Plan) -> Result<()> {
+        self.backtest_shadow = self.run_id.is_some() && !plan.request["unifiedRuntimeShadow"].is_null();
         let exit = &plan.request["exitEngine"]["compiledSpec"];
         self.exit.decision_spec_id = exit["eeSpecId"].as_str().map(str::to_owned);
         let layers = &exit["strategyEESpec"]["layers"];
@@ -3076,14 +3079,18 @@ impl<'a> Ledger<'a> {
             price = if lot.side==Side::Long { price.max(target.order_price) } else { price.min(target.order_price) };
         }
         let gross = (price - lot.entry_price) * quantity * lot.side.direction() * self.terms.point_value;
-        let fee = if let Some(fees) = self.terms.stock_fees {
-            fees.settlement(lot.initial_quantity, quantity, lot.entry_price, price)
+        let (entry_fee, exit_fee) = if let Some(fees) = self.terms.stock_fees {
+            fees.settlement_fees(lot.initial_quantity, quantity, lot.entry_price, price)
         } else if let Some(fee) = self.terms.sized_contract_fee {
-            fee.settlement(lot.initial_quantity, quantity)
-        } else if quantity == lot.initial_quantity { self.terms.round_trip_fee } else {
+            fee.settlement_fees(lot.initial_quantity, quantity)
+        } else if quantity == lot.initial_quantity {
+            (self.terms.round_trip_fee * 0.5, self.terms.round_trip_fee * 0.5)
+        } else {
             let entry_fee = (self.terms.round_trip_fee * 0.5) * quantity / lot.initial_quantity;
-            entry_fee + self.terms.slice_fee_per_contract.ok_or_else(|| invalid("partial exit requires linear contract fees"))? * quantity
+            let exit_fee = self.terms.slice_fee_per_contract.ok_or_else(|| invalid("partial exit requires linear contract fees"))? * quantity;
+            (entry_fee, exit_fee)
         };
+        let fee = entry_fee + exit_fee;
         let net = gross - fee;
         self.cash += net;
         if let Some(fee) = self.prepaid_source_fee {
@@ -3118,7 +3125,7 @@ impl<'a> Ledger<'a> {
             initial_stop: lot.initial_stop, initial_risk: lot.initial_risk, protection,
         });
         output.events.push(json!([kind, time, reason, rule, price, gross, fee, net, lot.order.id, trade["tradeId"], quantity, lot.order.source_key]));
-        if self.run_id.is_none() || self.multilot {
+        if self.run_id.is_none() || self.multilot || self.backtest_shadow {
             let mut timestamp = utc_clock(lot.order.source_time);
             if self.run_id.is_some() && self.daily_clock_owner.is_none() { timestamp = timestamp.replace("+00:00","Z"); }
             trade["entryOrder"] = json!({
@@ -3139,6 +3146,11 @@ impl<'a> Ledger<'a> {
                 trade["entryOrder"]["executionFeedbackRef"] = json!(reference);
             }
         }
+        if self.backtest_shadow {
+            trade["entryCommission"] = json!(entry_fee);
+            trade["exitCommission"] = json!(exit_fee);
+            trade["exitOrder"] = json!({});
+        }
         if self.run_id.is_none() {
             if self.cash_session.is_none() && self.prepaid_source_fee.is_none() {
                 trade["holdingBars"] = json!(holding_bars);
@@ -3148,13 +3160,6 @@ impl<'a> Ledger<'a> {
             trade["mfePoints"] = json!(lot.mfe);
         }
         if self.projected_model {
-            let entry_fee = if let Some(fees) = self.terms.stock_fees {
-                fees.side(lot.initial_quantity, Some(lot.entry_price), false)
-            } else if let Some(fees) = self.terms.sized_contract_fee {
-                fees.side(lot.initial_quantity)
-            } else {
-                self.terms.round_trip_fee * 0.5
-            } * quantity / lot.initial_quantity;
             trade["entryCommission"] = json!(super::super::studio::metrics::round(entry_fee, 6));
             trade["exitCommission"] = json!(super::super::studio::metrics::round(fee - entry_fee, 6));
             if let Some(decision) = lot.model_exit.as_mut().and_then(|model| model.decision.take()) {

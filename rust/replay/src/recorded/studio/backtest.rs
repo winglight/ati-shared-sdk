@@ -21,10 +21,14 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) fn attach_empty_shadow(&mut self, request: &Value, run_id: &str, trades: &[Trade<'_>]) -> Result<()> {
-        let report = json!({"execution":self.fields["execution"],"orders":self.fields["orders"]});
-        let capture = super::shadow::empty_run(request, run_id, &self.fields["generatedAt"], trades,
-            &report, Some(&self.curves.daily_pnl))?;
+    pub(super) fn attach_shadow(&mut self, request: &Value, input: &ReportInput) -> Result<()> {
+        let report = json!({"execution":self.fields["execution"],"orders":self.fields["orders"],"tradeList":self.fields["tradeList"]});
+        let signals = match &input.replay {
+            ReportReplay::SingleClock(replay) => replay.backtest_signal_evidence.as_ref(),
+            _ => None,
+        };
+        let capture = super::shadow::backtest(request, &input.spec.run_id, &self.fields["generatedAt"],
+            &report, &self.curves.daily_pnl, signals)?;
         self.fields.insert("runtimeParityShadow".into(), capture);
         Ok(())
     }

@@ -266,7 +266,9 @@ def coded_signal_helpers(
     }
 
 
-def coded_signal_restore_inputs(inputs: dict[str, Any], raw_bars: bool) -> dict[str, Any]:
+def coded_signal_restore_inputs(
+    inputs: dict[str, Any], raw_bars: bool, market_window: int, market_history: list[dict[str, Any]],
+) -> dict[str, Any]:
     if raw_bars:
         bars = inputs.get("bars")
         if bars is None:
@@ -275,6 +277,11 @@ def coded_signal_restore_inputs(inputs: dict[str, Any], raw_bars: bool) -> dict[
             timestamp = datetime.fromisoformat(bar["timestamp"])
             bar["timestamp"] = timestamp
             bar["time"] = timestamp
+        if market_window:
+            market_history.extend(bars)
+            del market_history[:-market_window]
+            # A script can mutate its own rows without changing subsequent windows.
+            inputs["bars"] = [dict(row) for row in market_history]
     return inputs
 
 
@@ -366,11 +373,30 @@ def normalize_trade_signals(
     return signals
 
 
-def coded_signal_rows(decision: Mapping[str, Any], projection: str) -> list[dict[str, Any]]:
+def coded_signal_rows(
+    decision: Mapping[str, Any], projection: str, market_label: int | None,
+) -> list[dict[str, Any]]:
     payload = decision.get("data") if projection == "$.data" else decision
     data = _unwrap_node_output_data(payload)
     if not isinstance(data, Mapping):
         raise RuntimeError("Trade signal batch requires decision_result.data.")
     action = str(data.get("action") or "HOLD").upper()
     timestamp = _timestamp_to_iso(data.get("timestamp")) or datetime.now(UTC).isoformat()
-    return normalize_trade_signals(_extract_signal_rows(payload), data, action, timestamp)
+    signals = _extract_signal_rows(payload)
+    if market_label is not None and signals:
+        current = datetime.fromtimestamp(market_label, UTC)
+        selected = []
+        for row in signals:
+            # Otherwise preserve the full batch for Studio's normal handling
+            # of alternate clocks and scalar results.
+            clock = row.get("timestamp")
+            if (row.get("barTime") or row.get("bar_time") or row.get("time") or row.get("ts")
+                    or type(clock) is not datetime or clock.tzinfo is None):
+                break
+            if clock == current:
+                selected.append(row)
+        else:
+            if not selected:
+                return []
+            signals = selected
+    return normalize_trade_signals(signals, data, action, timestamp)

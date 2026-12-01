@@ -60,7 +60,12 @@ impl StockFees {
     }
 
     pub(in crate::recorded) fn settlement(self, total: f64, slice: f64, entry: f64, exit: f64) -> f64 {
-        self.side(total, Some(entry), false) * slice / total + self.side(slice, Some(exit), true)
+        let (entry, exit) = self.settlement_fees(total, slice, entry, exit);
+        entry + exit
+    }
+
+    pub(in crate::recorded) fn settlement_fees(self, total: f64, slice: f64, entry: f64, exit: f64) -> (f64, f64) {
+        (self.side(total, Some(entry), false) * slice / total, self.side(slice, Some(exit), true))
     }
 
     pub(super) fn round_trip(self, shares: f64, entry: Option<f64>, exit: Option<f64>) -> f64 {

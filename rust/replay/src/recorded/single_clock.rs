@@ -795,10 +795,10 @@ impl ContractFee {
         raw * self.multiplier
     }
 
-    fn settlement(self, total: f64, slice: f64) -> f64 {
+    fn settlement_fees(self, total: f64, slice: f64) -> (f64, f64) {
         let entry = self.side(total);
-        if total == slice { entry + entry }
-        else { entry * slice / total + self.side(slice) }
+        if total == slice { (entry, entry) }
+        else { (entry * slice / total, self.side(slice)) }
     }
 }
 
@@ -2215,7 +2215,7 @@ impl<'workflow> Program<'workflow> {
                     let checkpoint = self.script_checkpoint(script, rows.last(), &transitions);
                     script.input(rows, 0, true, transitions, checkpoint)
                 };
-                let outcome = runtime.rows(input, script.projection, true)?;
+                let outcome = runtime.rows(input, script.projection, true, None)?;
                 let emitted = !outcome.is_empty();
                 let mut by_clock: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
                 for row in outcome {
@@ -2237,6 +2237,8 @@ impl<'workflow> Program<'workflow> {
         let mut previous_feature = None;
         #[cfg(feature = "studio-script")]
         let mut raw_script_bars = VecDeque::<Value>::new();
+        #[cfg(feature = "studio-script")]
+        let mut raw_script_initialized = false;
         #[cfg(feature = "studio-script")]
         let raw_script_capacity = script.as_ref().filter(|script| script.raw_source())
             .map_or(0, |script| {
@@ -2302,10 +2304,17 @@ impl<'workflow> Program<'workflow> {
                 let candidates = if let Some(signals) = &mut vector_signals {
                     signals.remove(&bar.start).unwrap_or_default()
                 } else if script.raw_source() {
-                    if raw_script_bars.len() == raw_script_capacity { raw_script_bars.pop_front(); }
-                    raw_script_bars.push_back(CodedSignal::market_row(bar, &clock)?);
-                    if bar.start < score_start { continue; }
-                    let candidates = runtime.rows(json!({"bars":raw_script_bars}), script.projection, true)?;
+                    let row = CodedSignal::market_row(bar, &clock)?;
+                    let input = if raw_script_initialized {
+                        json!({"bars":[row]})
+                    } else {
+                        if raw_script_bars.len() == raw_script_capacity { raw_script_bars.pop_front(); }
+                        raw_script_bars.push_back(row);
+                        if bar.start < score_start { continue; }
+                        raw_script_initialized = true;
+                        json!({"bars":std::mem::take(&mut raw_script_bars)})
+                    };
+                    let candidates = runtime.rows(input, script.projection, true, Some((raw_script_capacity, bar.start)))?;
                     CodedSignal::at_timestamp(candidates, bar.start)
                 } else {
                     let (row, transitions) = self.features_at(bar, &clock, index, snapshot.as_ref(), position,
@@ -2327,11 +2336,12 @@ impl<'workflow> Program<'workflow> {
                         let checkpoint = self.script_checkpoint(script, Some(&current), &transitions);
                         let rows = previous.into_iter().chain([current]).collect();
                         let candidates = runtime.rows(script.input(rows, carry, false, transitions, checkpoint),
-                            script.projection, false)?;
+                            script.projection, false, None)?;
                         CodedSignal::at_timestamp(candidates, bar.start)
                     }
                 };
                 if bar.start >= score_start {
+                    capture.observe_backtest_shadow_signals(&candidates)?;
                     let step = ledger.close_coded_bar(bar, open, candidates, self.symbol, last)?;
                     capture.observe_source(bar, bar, scored, step, None, chart_fields)?;
                     scored += 1;

@@ -324,7 +324,7 @@ fn check_envelope(plan: &Plan, admission: bool) -> Result<()> {
     {
         return Err(invalid("RUST_STUDIO_PLAN_INVALID"));
     }
-    studio::shadow::validate_supported(&plan.request, &plan.workflow)?;
+    studio::shadow::validate_supported(&plan.request, &plan.workflow, plan.kind == "simulation")?;
     for (field, epoch) in [("startTime", plan.start), ("endTime", plan.end)] {
         if plan.request[field].as_str().and_then(|value| DateTime::parse_from_rfc3339(value).ok())
             .is_none_or(|value| value.timestamp() != epoch || value.timestamp_subsec_nanos() != 0)
@@ -772,8 +772,14 @@ pub(super) fn task_exit_rules(request: &Value, workflow: &Value) -> Result<Optio
     if exit["source"] == "strategy_signal" {
         let enabled_exit = |rules: &Value| rules.as_array().into_iter().flatten().any(|rule| rule["enabled"] != false);
         let reachable = workflow["nodes"].as_array().into_iter().flatten()
-            .filter(|node| node["type"] == "decision.signal_rule_engine" && node["enabled"] != false)
+            .filter(|node| node["enabled"] != false)
             .any(|node| {
+                if cfg!(feature = "studio-script") && node["type"] == "decision.coded_signal" {
+                    // Script output actions are determined at replay time.
+                    // The compiled historical graph already binds this producer.
+                    return true;
+                }
+                if node["type"] != "decision.signal_rule_engine" { return false; }
                 let config = &node["config"];
                 enabled_exit(&config["exitRules"]) || config["featureSets"].as_array().into_iter().flatten()
                     .any(|group| enabled_exit(&group["exitRules"]))

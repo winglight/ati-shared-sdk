@@ -1,5 +1,7 @@
 //! Canonical runtime parity artifacts from evidence owned by the Studio runner.
 
+#[cfg(feature = "studio-script")]
+use chrono::{DateTime, SecondsFormat};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -7,6 +9,50 @@ use crate::{Result, invalid};
 use super::{ReportInput, Trade};
 
 const LAYERS: [&str; 7] = ["features", "signals", "riskDecisions", "orders", "fills", "positions", "pnl"];
+const SIGNAL_NOTE: &str = "Complete emitted workflow signal trace retained by the runner.";
+
+pub(in crate::recorded) struct BacktestSignalEvidence {
+    #[cfg(feature = "studio-script")]
+    rows: Sha256,
+    #[cfg(feature = "studio-script")]
+    count: usize,
+    missing_risk: bool,
+}
+
+impl BacktestSignalEvidence {
+    #[cfg(feature = "studio-script")]
+    pub(in crate::recorded) fn new() -> Self {
+        Self { rows: Sha256::new_with_prefix(b"["), count: 0, missing_risk: false }
+    }
+
+    #[cfg(feature = "studio-script")]
+    pub(in crate::recorded) fn record(&mut self, signals: &[Value]) -> Result<()> {
+        for signal in signals {
+            if signal["preEntryRisk"].is_object() {
+                return Err(invalid("native Studio shadow requires supported workflow risk evidence"));
+            }
+            self.missing_risk |= matches!(signal["action"].as_str(),
+                Some("BUY" | "SELL" | "LONG" | "SHORT" | "OPEN" | "ENTRY" | "REVERSE"));
+            let canonical = canonical_signal(signal)?;
+            if self.count != 0 { self.rows.update(b","); }
+            self.rows.update(serde_json::to_vec(&canonical)?);
+            self.count += 1;
+        }
+        Ok(())
+    }
+
+    fn layer(&self) -> Result<Value> {
+        #[cfg(feature = "studio-script")]
+        {
+            let mut rows = self.rows.clone();
+            rows.update(b"]");
+            Ok(json!({"layer":"signals","evidenceLevel":"native_trace","note":SIGNAL_NOTE,
+                "itemCount":self.count,"contentHash":format!("{:x}",rows.finalize())}))
+        }
+        #[cfg(not(feature = "studio-script"))]
+        layer("signals", "native_trace", SIGNAL_NOTE, Some(&json!([])))
+    }
+}
 
 fn hash(value: &Value) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
@@ -31,7 +77,7 @@ fn sorted_projection(value: &Value, identity: &str, fields: &[&str]) -> Result<V
     Ok(projected)
 }
 
-pub(in crate::recorded) fn validate_supported(request: &Value, workflow: &Value) -> Result<()> {
+pub(in crate::recorded) fn validate_supported(request: &Value, workflow: &Value, simulation: bool) -> Result<()> {
     let input = &request["unifiedRuntimeShadow"];
     if input.is_null() { return Ok(()); }
     if input["schemaVersion"] != "unified-runtime-shadow-input.v1"
@@ -40,7 +86,8 @@ pub(in crate::recorded) fn validate_supported(request: &Value, workflow: &Value)
                 && !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty())
         }))
         || workflow["nodes"].as_array().is_none_or(|nodes| !nodes.iter().any(|node| {
-            node["enabled"] == true && node["type"] == "decision.agent_signal"
+            node["enabled"] == true && (node["type"] == "decision.agent_signal"
+                || !simulation && cfg!(feature = "studio-script") && node["type"] == "decision.coded_signal")
         }) || nodes.iter().any(|node| {
             node["enabled"] != false && node["type"].as_str().is_some_and(|kind| kind.starts_with("feature."))
         }))
@@ -60,6 +107,32 @@ fn canonical_evidence(value: &Value) -> Value {
         }
         _ => value.clone(),
     }
+}
+
+#[cfg(feature = "studio-script")]
+fn canonical_signal(signal: &Value) -> Result<Value> {
+    let fields = signal.as_object().ok_or_else(|| invalid("invalid Studio runtime parity signal"))?;
+    let mut result = Map::new();
+    for (name, value) in fields {
+        if name.starts_with('_') || matches!(name.as_str(), "experimentId" | "replaySource") { continue; }
+        let value = match name.as_str() {
+            "timestamp" | "eventTime" | "availableAt" | "observedAt" if !value.is_null() => {
+                let clock = value.as_str().ok_or_else(|| invalid("Studio runtime parity requires an aware signal clock"))?;
+                let clock = DateTime::parse_from_rfc3339(clock)?.to_utc();
+                let precision = if clock.timestamp_subsec_micros() == 0 { SecondsFormat::Secs } else { SecondsFormat::Micros };
+                json!(clock.to_rfc3339_opts(precision, true))
+            }
+            "quantity" | "targetQuantity" | "riskAdjustedQuantity" | "price" | "entryPrice" | "stopPrice"
+                | "confidence" | "score" if !value.is_null() => {
+                let numeric = super::super::single_clock::lifecycle::numeric(value)
+                    .ok_or_else(|| invalid("invalid Studio runtime parity signal decimal"))?;
+                canonical_evidence(&json!(numeric))
+            }
+            _ => canonical_evidence(value),
+        };
+        result.insert(name.clone(), value);
+    }
+    Ok(Value::Object(result))
 }
 
 fn layer(name: &str, level: &str, note: &str, payload: Option<&Value>) -> Result<Value> {
@@ -195,45 +268,59 @@ fn failed(error_type: &str, message: &str) -> Value {
         "error":{"code":"UNIFIED_RUNTIME_SHADOW_CAPTURE_FAILED","type":error_type,"message":message}})
 }
 
-pub(super) fn empty_run(request: &Value, run_id: &str, captured_at: &Value, trades: &[Trade<'_>], report: &Value,
-                        equity_daily: Option<&[Value]>) -> Result<Value> {
+pub(super) fn empty_simulation(request: &Value, run_id: &str, captured_at: &Value,
+                              trades: &[Trade<'_>], report: &Value) -> Result<Value> {
     if !trades.is_empty() {
         return Err(invalid("Studio no-signal shadow capture found closed trades"));
     }
     let empty = json!([]);
-    let simulation = equity_daily.is_none();
-    let pnl = if let Some(daily) = equity_daily {
-        let mut execution = report["execution"].clone();
-        // The legacy closed-trade sum uses its integer identity for no trades.
-        execution["commission"] = json!(0);
-        json!({"execution":execution,"dailyPnl":daily,"trades":[]})
-    } else {
-        let mut trade_metrics = report["tradeDiagnostics"]["baseline"].clone();
-        trade_metrics.as_object_mut().ok_or_else(|| invalid("missing Studio runtime shadow trade metrics"))?
-            .remove("drawdownBasis");
-        json!({"tradeMetrics":trade_metrics,"trades":[]})
-    };
-    let levels = if simulation {
-        [("native_trace", "Full baseline signal replay trace retained by the runner.", Some(&empty)),
+    let pnl = json!({"tradeMetrics":report["tradeDiagnostics"]["baseline"],"trades":[]});
+    let levels = [("native_trace", "Full baseline signal replay trace retained by the runner.", Some(&empty)),
          ("missing", "No retained risk events; absence and incomplete evaluator coverage are not conflated.", None),
          ("native_trace", "Full retained baseline simulated-order trace.", Some(&empty)),
          ("native_trace", "Complete entry and exit fill trace derived from the runner's full closed-trade ledger.", Some(&empty)),
          ("projection", "Position lifecycle is projected from the simulation trade ledger.", Some(&empty)),
-         ("native_trace", "Complete closed-trade PnL ledger plus runner aggregate trade metrics.", Some(&pnl))]
-    } else {
-        [("native_trace", "Complete emitted workflow signal trace retained by the runner.", Some(&empty)),
-         ("native_trace", "Complete retained Backtest risk-decision trace.", Some(&empty)),
-         ("aggregate_only", "Report exposes aggregate order counts only.", Some(&report["orders"])),
-         ("projection", "Entry and exit values are projected from completed trade records.", Some(&empty)),
-         ("projection", "Position lifecycle is projected from completed trade records.", Some(&empty)),
-         ("aggregate_only", "Report aggregates and sampled daily PnL plus completed-trade projection.", Some(&pnl))]
-    };
+         ("native_trace", "Complete closed-trade PnL ledger plus runner aggregate trade metrics.", Some(&pnl))];
     let mut layers = vec![layer("features", "native_trace",
         "Complete canonical feature rows/config from completed workflow feature nodes.", Some(&empty))?];
     for (name, (level, note, payload)) in LAYERS.into_iter().skip(1).zip(levels) {
         layers.push(layer(name, level, note, payload)?);
     }
-    capture(request, run_id, captured_at, simulation, layers)
+    capture(request, run_id, captured_at, true, layers)
+}
+
+pub(super) fn backtest(request: &Value, run_id: &str, captured_at: &Value, report: &Value,
+                       daily_pnl: &[Value], signals: Option<&BacktestSignalEvidence>) -> Result<Value> {
+    let empty = json!([]);
+    let signal = signals.map_or_else(|| layer("signals", "native_trace", SIGNAL_NOTE, Some(&empty)), BacktestSignalEvidence::layer)?;
+    let risk = if signals.is_some_and(|signals| signals.missing_risk) {
+        layer("riskDecisions", "missing", "Legacy backtest report does not retain complete risk-decision trace.", None)?
+    } else {
+        layer("riskDecisions", "native_trace", "Complete retained Backtest risk-decision trace.", Some(&empty))?
+    };
+    let trades = json!(report["tradeList"].as_array().ok_or_else(|| invalid("missing Studio shadow trade list"))?
+        .iter().map(|row| {
+            let mut fields = project(row, &["symbol","side","quantity","entryTime","entryPrice","exitTime",
+                "exitPrice","exitReason","grossPnl","commission","pnl","riskTrigger","eeRuleId"]);
+            fields.retain(|_, value| !value.is_null());
+            Value::Object(fields)
+        }).collect::<Vec<_>>());
+    let mut execution = report["execution"].clone();
+    if trades.as_array().is_some_and(Vec::is_empty) {
+        // The legacy sum keeps the integer identity when there are no fees.
+        execution["commission"] = json!(0);
+    }
+    let pnl = json!({"execution":execution,"dailyPnl":daily_pnl,"trades":trades});
+    let layers = vec![
+        layer("features", "native_trace", "Complete canonical feature rows/config from completed workflow feature nodes.", Some(&empty))?,
+        signal,
+        risk,
+        layer("orders", "aggregate_only", "Report exposes aggregate order counts only.", Some(&report["orders"]))?,
+        layer("fills", "projection", "Entry and exit values are projected from completed trade records.", Some(&trades))?,
+        layer("positions", "projection", "Position lifecycle is projected from completed trade records.", Some(&trades))?,
+        layer("pnl", "aggregate_only", "Report aggregates and sampled daily PnL plus completed-trade projection.", Some(&pnl))?,
+    ];
+    capture(request, run_id, captured_at, false, layers)
 }
 
 pub(super) fn empty_simulation_causality(input: &ReportInput, report: &Value) -> Result<Value> {

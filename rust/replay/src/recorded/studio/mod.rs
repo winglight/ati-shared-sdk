@@ -107,6 +107,7 @@ pub(super) struct SingleClockReport {
     pub(super) source_accounting: Option<Value>,
     pub(super) open_entries: Vec<OpenEntry>,
     pub(super) source_scoring: Option<Value>,
+    pub(super) backtest_signal_evidence: Option<shadow::BacktestSignalEvidence>,
     pub(super) entry_rejections: Vec<EntryRejection>,
     pub(super) session_entry_cancellations: Vec<(i64, &'static str)>,
 }
@@ -488,8 +489,8 @@ pub(super) fn build(
             report["executionLedgerEvidence"]["checks"] = report["eventReconciliation"]["checks"].clone();
             report["executionLedgerEvidence"]["missing"] = json!(["incomplete_native_causal_population"]);
             report["executionLedgerEvidence"]["emptyExecution"] = json!(false);
-            report["runtimeParityShadow"] = shadow::empty_run(&request, &input.spec.run_id,
-                &report["generatedAt"], &trades, &report, None)?;
+            report["runtimeParityShadow"] = shadow::empty_simulation(&request, &input.spec.run_id,
+                &report["generatedAt"], &trades, &report)?;
         }
         if input.spec.request.is_some() {
             report["runtimeBaseline"] = simulation::runtime_baseline(&report);
@@ -519,7 +520,7 @@ pub(super) fn build(
         report.fields.insert("executionTrace".into(), trace);
         report.fields.insert("generatedAt".into(), generated_at());
         if !request["unifiedRuntimeShadow"].is_null() {
-            report.attach_empty_shadow(&request, &input.spec.run_id, &trades)?;
+            report.attach_shadow(&request, &input)?;
         }
         if let Some(config) = inline_backtest_analysis {
             let analysis = config.analyze(report.inline_baseline(&input, &data, &trades))?;
