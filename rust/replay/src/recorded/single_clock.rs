@@ -943,7 +943,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let mut trend_guard = None;
     let mut trend_nodes = BTreeSet::new();
     while matches!(graph.node_type(decision),
-        "risk.signal_guardrails" | "risk.volatility_range_gate" | "risk.trend_guardrails")
+        "risk.signal_guardrails" | "risk.volatility_range_gate" | "risk.trend_guardrails" | "risk.runtime_rule")
     {
         let kind = graph.node_type(decision);
         let guard = config(decision, kind)?;
@@ -984,6 +984,16 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 trend_nodes.extend([pack,source]);
             }
             graph.single_input(decision, "decision")?
+        } else if kind == "risk.runtime_rule" {
+            let scalar_order_guard = guard["scope"] == "order" && matches!(guard["type"].as_str(),
+                Some("max_order_quantity" | "max_notional"));
+            if !scalar_order_guard || guard["ruleId"].as_str().is_none_or(str::is_empty)
+                || workflow["workflowConfig"]["evaluationMode"] != "vectorized"
+            {
+                return Err(invalid("unsupported runtime risk node for vectorized historical decisions"));
+            }
+            // These nodes evaluate the latest decision while forwarding the raw vector of historical signals.
+            input(decision, "decision", "$")?
         } else {
             if graph.incoming(decision).len() != 1 {
                 return Err(invalid("historical signal guardrails with snapshot inputs require a native snapshot source"));
@@ -1748,9 +1758,13 @@ impl<'workflow> Program<'workflow> {
     }
 
     pub(super) fn candidate_projection(
-        &mut self, bars: &[Bar], start: i64, ledger: &mut lifecycle::Ledger<'_>, overlay: Value,
+        &mut self, bars: &[Bar], start: i64, ledger: &mut lifecycle::Ledger<'_>, overlay: Value, request: &Value,
     ) -> Result<Value> {
-        let (input, _) = self.candidate_scan(bars, start, ledger)?;
+        let (mut input, _) = self.candidate_scan(bars, start, ledger)?;
+        if request["candidateLedgerCapture"]["clockProfile"] == "RTH_1M_TO_5M_V1" {
+            let calendar = session::CandidateCalendar::from_request(request, self.symbol)?;
+            input.bind_rth_clock(bars, &calendar)?;
+        }
         input.project(overlay, self.symbol)
     }
 

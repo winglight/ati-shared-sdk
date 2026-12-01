@@ -17,24 +17,40 @@ pub(in crate::recorded) fn replay(
 ) -> Result<(Value, Vec<Value>)> {
     let mut scan = program.ledger(workflow, start, plan.mode(), plan.execution, plan.risk_enabled(), exit_override)?;
     scan.bind_policy(plan)?;
-    let (source, atr) = program.candidate_scan(bars, start, &mut scan)?;
-    let mut batches = BTreeMap::<i64, Vec<Value>>::new();
-    let alternate_clock = plan.request["candidateLedgerCapture"]["clockProfile"] == "RTH_1M_TO_5M_V1";
-    let calendar = alternate_clock.then(|| CandidateCalendar::from_request(&plan.request, program.source().0)).transpose()?;
-    let mut signals = Vec::new();
-    for observation in source.observations() {
-        let mut signal = observation.signal;
-        let clock = clock_label(&signal)?;
-        if let Some(calendar) = &calendar && matches!(signal["action"].as_str(), Some("BUY" | "SELL")) {
-            let index = bars.binary_search_by_key(&clock, |bar| bar.start)
-                .map_err(|_| invalid("candidate_clock_native_atr20_bar_missing"))?;
-            signal["atr"] = json!(calendar.validate(bars[index], &signal["metadata"])?);
-        }
-        batches.entry(clock).or_default().push(signal.clone());
-        signals.push(signal);
+    let (mut source, atr) = program.candidate_scan(bars, start, &mut scan)?;
+    if plan.request["candidateLedgerCapture"]["clockProfile"] == "RTH_1M_TO_5M_V1" {
+        let calendar = CandidateCalendar::from_request(&plan.request, program.source().0)?;
+        source.bind_rth_clock(bars, &calendar)?;
     }
+    let signals = source.observations().into_iter().map(|observation| observation.signal).collect::<Vec<_>>();
+    let envelope = capture(program, workflow, plan, bars, start, exit_override,
+        (workflow_hash,source_identity), &signals, Some(&atr))?;
+    Ok((envelope, signals))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::recorded) fn capture(
+    program: &Program<'_>, workflow: &Value, plan: &Plan, bars: &[Bar], start: i64,
+    exit_override: Option<&Value>, (workflow_hash, source_identity): (&str, Option<&Value>), signals: &[Value],
+    observed_atr: Option<&[Option<f64>]>,
+) -> Result<Value> {
+    let mut scan = program.ledger(workflow, start, plan.mode(), plan.execution, plan.risk_enabled(), exit_override)?;
+    scan.bind_policy(plan)?;
+    let computed_atr;
+    let atr = match observed_atr {
+        Some(values) => values,
+        None => {
+            computed_atr = bars.iter().map(|&bar| scan.observe_candidate_atr(bar)).collect::<Vec<_>>();
+            &computed_atr
+        }
+    };
+    let mut batches = BTreeMap::<i64, Vec<Value>>::new();
+    for signal in signals {
+        batches.entry(clock_label(signal)?).or_default().push(signal.clone());
+    }
+    let alternate_clock = plan.request["candidateLedgerCapture"]["clockProfile"] == "RTH_1M_TO_5M_V1";
     let timeframe = program.source().1;
-    let risks = risk_before_candidates(program, workflow, plan, bars, start, &atr, batches, exit_override)?;
+    let risks = risk_before_candidates(program, workflow, plan, bars, start, atr, batches, exit_override)?;
     let mut rows = Vec::with_capacity(risks.len());
     for (source_index, signal, risk_event) in risks {
         let source_bar = bars[source_index];
@@ -47,7 +63,7 @@ pub(in crate::recorded) fn replay(
         let candidate_id = format!("candidate_{}", &hash(&identity)?[..24]);
         let initial_risk = scan.candidate_initial_risk(&signal)
             .ok_or_else(|| invalid("candidate_ledger_capture_initial_risk_unavailable"))?;
-        let settlements = isolated_settlements(program, workflow, plan, bars, &atr, source_index, &signal, exit_override)?;
+        let settlements = isolated_settlements(program, workflow, plan, bars, atr, source_index, &signal, exit_override)?;
         let first = settlements.first().ok_or_else(|| invalid("candidate_ledger_capture_requires_one_closed_counterfactual_trade"))?;
         let quantity: f64 = settlements.iter().map(|trade| trade["quantity"].as_f64().unwrap_or_default()).sum();
         let original = first["entryOrder"]["filledEntryQuantity"].as_f64().unwrap_or_default();
@@ -90,7 +106,7 @@ pub(in crate::recorded) fn replay(
         envelope["sourceIdentity"] = identity.clone();
     }
     envelope["sourceRunHash"] = json!(format!("{:x}", Sha256::digest(canonical_utf8(&envelope)?.as_bytes())));
-    Ok((envelope, signals))
+    Ok(envelope)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -112,6 +112,24 @@ impl ReplayInput {
     pub(in crate::recorded) fn project(self, overlay: Value, symbol: &str) -> Result<Value> {
         Packet {overlay:serde_json::from_value(overlay)?,input_signals:self.observations,primary_symbol:symbol.to_owned()}.project()
     }
+
+    pub(in crate::recorded) fn bind_rth_clock(
+        &mut self, bars: &[super::super::Bar], calendar: &super::super::single_clock::session::CandidateCalendar,
+    ) -> Result<()> {
+        use super::super::account::utc_clock;
+
+        for observation in &mut self.observations {
+            if observation.event_time.is_none() { continue; }
+            let label = super::clock_label(&observation.signal)?;
+            let slot = bars.binary_search_by_key(&label, |bar| bar.start)
+                .map_err(|_| invalid("candidate_clock_native_atr20_bar_missing"))?;
+            let bar = bars[slot];
+            observation.signal["atr"] = json!(calendar.validate(bar, &observation.signal["metadata"])?);
+            observation.event_time = Some(utc_clock(bar.end - 300));
+            observation.decision_time = Some(utc_clock(bar.end));
+        }
+        Ok(())
+    }
 }
 
 impl Packet {

@@ -190,14 +190,14 @@ fn parse_sessions(rows: &Value, symbol: &str) -> Result<Arc<[Session]>> {
     Ok(sessions.into())
 }
 
-pub(super) struct CandidateCalendar(Arc<[Session]>);
+pub(in crate::recorded) struct CandidateCalendar(Arc<[Session]>);
 
 impl CandidateCalendar {
     pub(super) fn from_request(request: &Value, symbol: &str) -> Result<Self> {
         parse_sessions(&request["execution"]["researchSessionWindows"], symbol).map(Self)
     }
 
-    pub(super) fn validate(&self, bar: Bar, candidate: &Value) -> Result<f64> {
+    pub(in crate::recorded) fn validate(&self, bar: Bar, candidate: &Value) -> Result<f64> {
         if candidate["candidateClockProfile"] != "RTH_1M_TO_5M_V1" {
             return Err(invalid("candidate_clock_metadata_profile_mismatch"));
         }

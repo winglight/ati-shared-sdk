@@ -641,7 +641,12 @@ fn check_task(mut source: impl Read, local_model: LocalModel) -> Result<()> {
     check_envelope(&plan)?;
     match local_model {
         LocalModel::Execution => { take_local_overlay(&mut plan)?; }
-        LocalModel::CandidateReport => { take_candidate_capture(&mut plan, true)?; }
+        LocalModel::CandidateReport => {
+            take_candidate_capture(&mut plan, true)?;
+            if plan.request["mlDecisionOverlay"].is_object() {
+                take_local_overlay(&mut plan)?;
+            }
+        }
         _ => {}
     }
     let task = Task::parse(&plan.kind)?;
@@ -785,7 +790,6 @@ fn take_candidate_capture(plan: &mut Plan, admission: bool) -> Result<(String, O
     let source_identity = plan.candidate_source_identity.take();
     let capture = &plan.request["candidateLedgerCapture"];
     let has_binding = plan.request["marketDataSourceBindings"].as_object().is_some_and(|bindings| !bindings.is_empty());
-    let alternate_clock = capture["clockProfile"] == "RTH_1M_TO_5M_V1";
     if plan.kind != "simulation" || capture["enabled"] != true || !matches!(capture["clockProfile"].as_str(),
         Some("PRIMARY_BAR" | "RTH_1M_TO_5M_V1"))
         || plan.daily_clock_owner.is_some() || plan.request["workflowVersion"].is_null()
@@ -794,18 +798,24 @@ fn take_candidate_capture(plan: &mut Plan, admission: bool) -> Result<(String, O
     {
         return Err(invalid("unsupported isolated candidate clock or task"));
     }
-    if alternate_clock {
-        if plan.request["timeframe"] != "1m" {
-            return Err(invalid("candidate_clock_profile_timeframe_mismatch"));
-        }
-        let symbol = plan.request["symbols"][0].as_str().ok_or_else(|| invalid("candidate_clock_requires_bound_source"))?;
-        let binding = &plan.request["marketDataSourceBindings"][format!("{symbol}|1m")];
-        if binding["sourceVersionId"].as_str().is_none_or(str::is_empty) {
-            return Err(invalid("candidate_clock_requires_bound_source"));
-        }
-    }
+    check_rth_candidate_binding(&plan.request)?;
     plan.request["candidateLedgerCapture"]["enabled"] = json!(false);
     Ok((hash, source_identity))
+}
+
+fn check_rth_candidate_binding(request: &Value) -> Result<()> {
+    if request["candidateLedgerCapture"]["clockProfile"] != "RTH_1M_TO_5M_V1" {
+        return Ok(());
+    }
+    if request["timeframe"] != "1m" {
+        return Err(invalid("candidate_clock_profile_timeframe_mismatch"));
+    }
+    let symbol = request["symbols"][0].as_str().ok_or_else(|| invalid("candidate_clock_requires_bound_source"))?;
+    let binding = &request["marketDataSourceBindings"][format!("{symbol}|1m")];
+    if binding["sourceVersionId"].as_str().is_none_or(str::is_empty) {
+        return Err(invalid("candidate_clock_requires_bound_source"));
+    }
+    Ok(())
 }
 
 fn take_local_overlay(plan: &mut Plan) -> Result<Value> {
@@ -815,6 +825,9 @@ fn take_local_overlay(plan: &mut Plan) -> Result<Value> {
     let score = plan.request["mlSignalScoreOverlay"].take();
     let target = plan.request["mlTargetPositionOverlay"].take();
     let candidate = plan.request["mlDecisionOverlay"].take();
+    if candidate.is_object() {
+        check_rth_candidate_binding(&plan.request)?;
+    }
     match (score, target, candidate) {
         (Value::Null, Value::Object(target), Value::Null) => Ok(Value::Object(target)),
         (Value::Object(score), Value::Null, Value::Null) => Ok(Value::Object(score)),
@@ -885,7 +898,8 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
         }
         None
     };
-    let local_ml_replay = matches!(local_model, LocalModel::Projection | LocalModel::Execution);
+    let capture_filtered_candidates = local_model == LocalModel::CandidateReport && plan.request["mlDecisionOverlay"].is_object();
+    let local_ml_replay = matches!(local_model, LocalModel::Projection | LocalModel::Execution) || capture_filtered_candidates;
     let overlay = if local_ml_replay { Some(take_local_overlay(&mut plan)?) } else { None };
     let simulation_order_reference = plan.simulation_order_reference.take();
     let simulation_execution_calibration = plan.simulation_execution_calibration.take();
@@ -928,11 +942,11 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
             let rows = model_primary_bars(buffered_primary, &mut source, width, end, plan.tick_size())?;
             let mut projection = if let Some(overlay) = overlay {
                 if overlay["schemaVersion"].as_str().is_some_and(|schema| schema.starts_with("ml-candidate-decision-overlay.")) {
-                    let projection = program.candidate_projection(&rows, start, &mut ledger, overlay)?;
+                    let projection = program.candidate_projection(&rows, start, &mut ledger, overlay, &plan.request)?;
                     if !report_only || local_model == LocalModel::Projection {
                         studio::write_json(output, "candidate-projection.json", &projection)?;
                     }
-                    if local_model != LocalModel::Execution { return Ok(()); }
+                    if local_model == LocalModel::Projection { return Ok(()); }
                     ledger = program.ledger(&workflow, start, plan.mode(), plan.execution, plan.risk_enabled(),
                         task_exit_rules(&plan.request, &workflow)?.as_ref())?;
                     projection
@@ -951,6 +965,12 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
             let Some(Value::Array(signals)) = projection.get_mut("signals").map(Value::take) else {
                 return Err(invalid("ml_projected_signals_invalid"));
             };
+            if capture_filtered_candidates {
+                let (hash, identity) = candidate_context.as_ref().expect("validated candidate context");
+                let outcomes = single_clock::counterfactual::capture(&program, &workflow, &plan, &rows, start,
+                    task_exit_rules(&plan.request, &workflow)?.as_ref(), (hash, identity.as_ref()), &signals, None)?;
+                studio::write_json(output, "candidate-ledger.json", &outcomes)?;
+            }
             let mut signals = super::ml_projection::ProjectedSignals::new(signals)?;
             let mut input = program.replay_report(&workflow, rows.iter().copied().map(|bar| Ok(bar.into())), ledger, capture,
                 &plan, start, plan_digest, Some(&mut signals))?;
@@ -961,10 +981,10 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, local_model: L
             };
             let orders = super::ml_projection::estimate_orders(
                 &risk_events, &plan.request, &input.spec.run_id, start, end, simulation_execution_calibration.as_ref())?;
-            let final_orders = if counterfactual {
+            let final_orders = if counterfactual && !capture_filtered_candidates {
                 Some(super::ml_projection::retain_final_orders(&orders, &execution_risks, start, end)?)
             } else { None };
-            let diagnostic_risks = if counterfactual { &execution_risks } else { &risk_events };
+            let diagnostic_risks = if final_orders.is_some() { &execution_risks } else { &risk_events };
             let diagnostics = super::ml_projection::diagnostics(
                 &signal_events, diagnostic_risks, &exit_events, final_orders.as_ref().unwrap_or(&orders),
                 &projection["metrics"], &plan.request,

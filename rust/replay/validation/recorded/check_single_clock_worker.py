@@ -308,14 +308,14 @@ async def execute(args, implementation, kind, service, market, packet, locator, 
 
             def _build_risk_events(self, signals, experiment_id, workflow, request):
                 events = super()._build_risk_events(signals, experiment_id, workflow, request)
-                if getattr(args, "verify_ml_execution", False):
+                if experiment_id == "baseline" and getattr(args, "verify_ml_execution", False):
                     path = args.output / "ml-risk-stage.python.json"
                     path.write_text(json.dumps([studio.json_value(event) for event in events], allow_nan=False))
                 return events
 
             async def _build_order_events(self, run_id, signals, request, workflow, experiment_id, **options):
                 events = await super()._build_order_events(run_id, signals, request, workflow, experiment_id, **options)
-                if getattr(args, "verify_ml_execution", False):
+                if experiment_id == "baseline" and getattr(args, "verify_ml_execution", False):
                     stable = [studio.json_value(event) for event in events]
                     for event in stable:
                         normalize_model_order(event)
@@ -451,6 +451,9 @@ async def run_native_ml(args, run_id, workflow, request, market, output, calibra
                if account_evidence_enabled(request) else None)
     candidate_workflow_hash = None
     candidate_source_identity = None
+    if not counterfactual:
+        # This standalone command inspects the projection without persisting the task's candidate ledger.
+        payload["candidateLedgerCapture"]["enabled"] = False
     if counterfactual:
         if request.market_data_source_bindings:
             from cloud_common.bound_market_data_source import bound_source_identity
@@ -557,8 +560,9 @@ async def capture_native_ml_execution(args, run_id, workflow, request, market, c
                          "propFirmMonteCarlo", "propFirmOptimization", "runtimeBaseline", "accountRuleLedger", "causalEvidence")
     for report in (python_report, native_report):
         report["runtimeBaseline"].pop("generatedAt", None)
+    verified_sections = tuple(section for section in verified_sections if section in python_report or section in native_report)
     for section in verified_sections:
-        if difference := first_diff(python_report[section], native_report[section], f"$.{section}"):
+        if difference := first_diff(python_report.get(section), native_report.get(section), f"$.{section}"):
             raise ValueError(f"ML Studio report section differs at {difference}")
     if difference := first_diff(python_report["tradeDiagnostics"]["baseline"], native_report["tradeDiagnostics"]["baseline"]):
         raise ValueError(f"ML Studio trade metrics differ at {difference}")
@@ -1005,7 +1009,10 @@ async def verify(args):
                     packet["request"]["template"]["parameterSweep"]["targetSignalsPerDay"] = args.signal_target
                 if args.capture_candidate_ledger:
                     packet["request"]["workflowVersion"] = 1
-                    packet["request"]["candidateLedgerCapture"] = {"enabled": True, "clockProfile": args.candidate_clock_profile}
+                if args.capture_candidate_ledger or args.candidate_clock_profile != "PRIMARY_BAR":
+                    packet["request"]["candidateLedgerCapture"] = {
+                        "enabled": args.capture_candidate_ledger, "clockProfile": args.candidate_clock_profile,
+                    }
                 if args.simulation_overlay:
                     overlay = json.loads(args.simulation_overlay.read_text())
                     direct_overlays = ({"mlSignalScoreOverlay"}, {"mlTargetPositionOverlay"})
@@ -1118,6 +1125,9 @@ async def verify(args):
                 continue
             if args.local_candidate_worker:
                 proof = compare_candidate_reports(reference, candidate, args.output)
+                if args.local_model_worker:
+                    await capture_native_ml_execution(args, packet["runId"], service.workflow, request, market, None,
+                                                      args.simulation_stress, native_worker=True)
                 if args.simulation_stress:
                     proof.update(compare_simulation_stress(args.output, packet["runId"], model=True))
                 (args.output / "simulation-parity.json").write_text(json.dumps(proof, indent=2) + "\n")
@@ -1253,8 +1263,10 @@ def main():
         parser.error("--cold-local-output requires cold repetitions")
     if args.cold_repeats < 0 or args.cold_repeats and (args.python_only or args.backtest_monte_carlo):
         parser.error("--cold-repeats requires both worker lanes and the baseline report settings")
-    if args.bound_candidate_sources and not args.capture_candidate_ledger:
-        parser.error("--bound-candidate-sources requires --capture-candidate-ledger")
+    if args.bound_candidate_sources and not (args.capture_candidate_ledger or args.simulation_overlay):
+        parser.error("--bound-candidate-sources requires candidate capture or a frozen simulation overlay")
+    if args.candidate_clock_profile != "PRIMARY_BAR" and not args.bound_candidate_sources:
+        parser.error("the RTH candidate clock requires --bound-candidate-sources")
     if args.with_candidate_report and (not args.capture_candidate_ledger or args.freeze_candidate_ledger):
         parser.error("--with-candidate-report requires both candidate ledger computations")
     if args.local_candidate_worker and (not args.capture_candidate_ledger or args.python_only
