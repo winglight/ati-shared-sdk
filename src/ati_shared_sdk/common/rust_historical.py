@@ -654,6 +654,7 @@ def _freeze_coded_indicator_metadata(workflow: Mapping[str, Any]) -> dict[str, A
     ]
     if len(features) != 1 or features[0].get("type") != "feature.indicator_pack":
         return None
+    from .workflow_runtime.computation_replay import computation_replay_context_rows
     from .workflow_runtime.computation_runtime_cache import compile_runtime_computation_plan
 
     feature = features[0]
@@ -662,6 +663,7 @@ def _freeze_coded_indicator_metadata(workflow: Mapping[str, Any]) -> dict[str, A
     return {
         "nodeId": feature["nodeId"],
         "indicatorConfig": config,
+        "replayRetainedRows": computation_replay_context_rows(plan),
         "computationPlan": {
             "sourceVersion": plan.source_version,
             "requiredHistory": plan.required_history.as_dict(),

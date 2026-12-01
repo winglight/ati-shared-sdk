@@ -29,6 +29,13 @@ def formula_replay_history(tree: ast.AST) -> int:
     return history
 
 
+def computation_replay_context_rows(plan: CompiledComputationPlan) -> int:
+    return max(1, max((
+        max(item.required_history.bar_warmup, formula_replay_history(item.formula_tree))
+        for item in plan.computations if item.kind == "formula"
+    ), default=0))
+
+
 def supports_computation_replay(plan: CompiledComputationPlan) -> bool:
     from ..strategy_semantics.indicator_kernels.causal_components import CAUSAL_REPLAY_VERSIONS
     feature_input = plan.source_version == "computation_transform.v1"

@@ -269,19 +269,26 @@ def coded_signal_helpers(
 def coded_signal_restore_inputs(
     inputs: dict[str, Any], raw_bars: bool, market_window: int, market_history: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    if raw_bars:
-        bars = inputs.get("bars")
-        if bars is None:
-            bars = inputs["features"]["artifacts"]["bars"]
+    def restore_clocks(bars: list[dict[str, Any]]) -> None:
         for bar in bars:
             timestamp = datetime.fromisoformat(bar["timestamp"])
             bar["timestamp"] = timestamp
             bar["time"] = timestamp
+
+    if "bars" in inputs:
+        bars = inputs["bars"]
+        restore_clocks(bars)
         if market_window:
             market_history.extend(bars)
             del market_history[:-market_window]
             # A script can mutate its own rows without changing subsequent windows.
             inputs["bars"] = [dict(row) for row in market_history]
+    if raw_bars and "features" in inputs:
+        artifacts = inputs["features"]["artifacts"]
+        if artifacts["bars"] is None:
+            artifacts["bars"] = [dict(row) for row in inputs["bars"]]
+        else:
+            restore_clocks(artifacts["bars"])
     return inputs
 
 

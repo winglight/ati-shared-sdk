@@ -124,6 +124,42 @@ def test_ib_explicit_contract_readonly_no_account_fetch(tmp_path,monkeypatch):
     ib.connectAsync.assert_not_called();ib.reqPositions.assert_not_called()
     ib.placeOrder.assert_not_called();ib.reqOpenOrders.assert_not_called();ib.disconnect.assert_called_once()
 
+def test_ib_download_preserves_cross_midnight_bars_and_rerun_deduplicates(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from zoneinfo import ZoneInfo
+    import ib_async
+    from ati_shared_sdk.common.market_data.storage import HistoricalDataProvider
+
+    ny = ZoneInfo("America/New_York")
+    start = datetime(2026, 12, 6, 20, tzinfo=ny).astimezone(UTC)
+    end = datetime(2026, 12, 7, 21, tzinfo=ny).astimezone(UTC)
+    page_boundary = end - timedelta(days=1)
+    actual_bars = [page_boundary, datetime(2026, 12, 7, 0, tzinfo=ny).astimezone(UTC),
+                   datetime(2026, 12, 7, 3, 54, tzinfo=ny).astimezone(UTC),
+                   datetime(2026, 12, 7, 4, tzinfo=ny).astimezone(UTC),
+                   datetime(2026, 12, 7, 19, 59, tzinfo=ny).astimezone(UTC)]
+    response = [SimpleNamespace(date=timestamp, open=2, high=5, low=1, close=3, volume=8)
+                for timestamp in [start - timedelta(minutes=1), *actual_bars, end]]
+    mapping = tmp_path / "contracts.json"
+    mapping.write_text(json.dumps({"SPY": {"conId": 123, "exchange": "SMART"}}))
+    ib = Mock()
+    ib.client.connectAsync = AsyncMock()
+    ib.qualifyContractsAsync = AsyncMock(side_effect=lambda contract: [contract])
+    ib.reqHistoricalDataAsync = AsyncMock(return_value=response)
+    monkeypatch.setattr(ib_async, "IB", lambda: ib)
+    monkeypatch.setattr(cli.asyncio, "sleep", AsyncMock())
+    params = args(tmp_path, "--provider", "ib", "--ib-contracts", str(mapping), "--execute",
+                  "--start", start.isoformat(), "--end", end.isoformat())
+
+    assert cli.run(params, output=lambda _: None) == 0
+    assert cli.run(params, output=lambda _: None) == 0
+    requests = [call.kwargs for call in ib.reqHistoricalDataAsync.await_args_list]
+    assert [request["endDateTime"] for request in requests] == [end, page_boundary] * 2
+    assert all(request["useRTH"] is False and request["formatDate"] == 2 for request in requests)
+    stored = asyncio.run(HistoricalDataProvider(tmp_path).fetch_bars("SPY", "1m", start=start, end=end))
+    assert [row["timestamp"] for row in stored] == actual_bars
+
+
 def test_fixed_assets():
     from ati_shared_sdk.common.market_data.local_download_help import download_asset
     for filename in ["download_ib.py","download_alpaca.py","download_databento.py","README.zh.md","README.en.md"]:

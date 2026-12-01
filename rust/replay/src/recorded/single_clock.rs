@@ -876,8 +876,10 @@ struct CodedSignal<'a> {
     feature_node_id: &'a str,
     feature_kind: &'a str,
     feature_config: &'a Value,
+    market_config: Option<&'a Value>,
     checkpoint_hash: Option<String>,
     computation_plan: Option<Value>,
+    retained_feature_rows: usize,
 }
 
 #[cfg(feature = "studio-script")]
@@ -897,16 +899,28 @@ impl CodedSignal<'_> {
         Ok(Value::Object(row))
     }
 
-    fn input(&self, rows: Vec<Value>, carry: usize, raw_bars: bool, transitions: Vec<Value>, checkpoint: Option<Value>) -> Value {
+    fn indicator_row(names: &[String], values: &[ScalarValue], bar: Bar, clock: &Clock<'_>) -> Result<Value> {
+        let mut row = Self::feature_row(names, values, bar, clock)?;
+        row["timestamp"] = row["eventTime"].clone();
+        row["end"] = row["availableAt"].clone();
+        if bar.source_flags & CLOSED != 0 { row["isClosed"] = json!(true); }
+        if bar.source_flags & CLOSED_PLAIN != 0 { row["closed"] = json!(true); }
+        Ok(row)
+    }
+
+    fn input(&self, rows: Vec<Value>, carry: usize, retained: usize, raw_bars: bool,
+             transitions: Vec<Value>, checkpoint: Option<Value>) -> Value {
         let latest = rows.last().cloned().unwrap_or_else(|| json!({}));
         let feature_names = latest.as_object().into_iter().flatten().map(|(name, _)| name).collect::<Vec<_>>();
         let is_machine = self.feature_kind == "feature.state_machine";
         let mut meta = json!({"featureNames": feature_names, "indicatorConfig": self.feature_config,
-            "incrementalReplayContextRows": carry, "incrementalReplayRetainedRows": 0,
+            "incrementalReplayContextRows": carry, "incrementalReplayRetainedRows": retained.min(rows.len()),
             "computationPlan": self.computation_plan});
         let mut stats = json!({"rows": rows.len()});
         let mut trace = json!({});
-        let bars = if raw_bars { rows.iter().map(Self::raw_artifact_row).collect() } else { rows.clone() };
+        let bars = if self.shared_market_artifact() { Value::Null }
+            else if raw_bars { Value::Array(rows.iter().map(Self::raw_artifact_row).collect()) }
+            else { Value::Array(rows.clone()) };
         let mut artifacts = json!({"bars": bars});
         if is_machine {
             meta = json!({"featureNames": feature_names, "stateMachineVersion": self.feature_config["version"],
@@ -932,6 +946,18 @@ impl CodedSignal<'_> {
 
     fn raw_source(&self) -> bool {
         self.feature_kind == "source.market_bars"
+    }
+
+    fn shared_market_artifact(&self) -> bool {
+        self.market_config.is_some() && self.feature_kind == "feature.indicator_pack"
+    }
+
+    fn market_window(&self) -> usize {
+        let Some(config) = self.market_config else { return 0; };
+        let configured = lifecycle::numeric(&config["lookbackBars"]).unwrap_or(720.0).max(1.0) as usize;
+        let warmup = self.computation_plan.as_ref()
+            .and_then(|plan| plan["requiredHistory"]["barWarmup"].as_u64()).unwrap_or_default() as usize;
+        configured.saturating_add(warmup).max(720)
     }
 
     fn market_row(bar: Bar, clock: &Clock<'_>) -> Result<Value> {
@@ -1169,6 +1195,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     } else if raw_script { "bars" } else { "features" };
     let mut inputs = BTreeMap::new();
     let mut analysis = None;
+    let mut script_market_input = None;
     if let Some(route) = &routed { inputs.insert(anchor,route.anchor); }
     for edge in graph.incoming(decision).iter().filter(|_| routed.is_none()) {
         if enhanced && edge["toInputKey"] == "analysis" {
@@ -1177,6 +1204,16 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 || analysis.replace(edge["fromNodeId"].as_str().expect("validated analysis node")).is_some()
             {
                 return Err(invalid("unsupported historical EE analysis input"));
+            }
+            continue;
+        }
+        if scripted && !raw_script && edge["toInputKey"] == "bars" {
+            let node = edge["fromNodeId"].as_str().ok_or_else(|| invalid("missing Coded Signal market input"))?;
+            if edge["fromPath"] != "$.data.bars" || !edge["when"].is_null()
+                || !edge["toInputAlias"].is_null() || !edge["toInputHandle"].is_null()
+                || script_market_input.replace(node).is_some()
+            {
+                return Err(invalid("unsupported Coded Signal market input"));
             }
             continue;
         }
@@ -1295,6 +1332,10 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     }
     let source_node = if let Some(source) = market_source { source } else { input(upstream, "bars", "$.data.bars")? };
     let source_config = config(source_node, "source.market_bars")?;
+    if script_market_input.is_some_and(|node| node != source_node) {
+        return Err(invalid("Coded Signal raw bars and features require the same market source"));
+    }
+    extra_edges += usize::from(script_market_input.is_some());
     let (symbol, timeframe) = asof::source_identity(source_config)?;
     let width = timeframe_width(timeframe).expect("validated native market resolution");
     let shared_features = usize::from(stage_nodes.contains(upstream));
@@ -1360,6 +1401,9 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         + inputs.len().saturating_sub(1) + extras.len();
     let evaluation = &workflow["workflowConfig"];
     let stateful = evaluation["stateful"] == true && evaluation["evaluationMode"] == "stateful_bar";
+    if stateful && script_market_input.is_some() && graph.node_type(anchor_node) != "feature.indicator_pack" {
+        return Err(invalid("unsupported stateful Coded Signal with both raw bars and features"));
+    }
     let evaluation_supported = if stateful {
         !matches!(evaluation["runtimeMode"].as_str(), Some("live" | "paper"))
             && !matches!(workflow["executionProfile"]["mode"].as_str(), Some("live" | "paper"))
@@ -1513,6 +1557,8 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
             Ok::<_, Box<dyn std::error::Error>>(CodedSignal {
                 config: decision_config.expect("enabled scripted decision"), projection, feature_kind,
                 feature_node_id: anchor_node, feature_config, checkpoint_hash, computation_plan: None,
+                market_config: (raw_script || script_market_input.is_some()).then_some(source_config),
+                retained_feature_rows: 0,
             })
         }).transpose()?,
     };
@@ -2019,6 +2065,7 @@ impl<'workflow> Program<'workflow> {
                 {
                     return Err(invalid("Coded Signal indicator metadata does not match its feature node"));
                 }
+                script.retained_feature_rows = metadata["replayRetainedRows"].as_u64().unwrap_or_default() as usize;
                 script.computation_plan = Some(metadata["computationPlan"].take());
                 Ok(())
             }
@@ -2194,27 +2241,35 @@ impl<'workflow> Program<'workflow> {
                 buffered.extend(source.by_ref().collect::<Result<Vec<_>>>()?);
                 let mut rows = Vec::with_capacity(buffered.len());
                 let mut transitions = Vec::new();
-                let score_only = script.raw_source() && matches!(plan.mode(), SignalTraceTask::Simulation { .. });
+                let mut market_rows = Vec::new();
+                let simulation = matches!(plan.mode(), SignalTraceTask::Simulation { .. });
+                let score_market_only = simulation && script.raw_source();
                 for (index, frame) in buffered.iter().enumerate() {
                     let bar = frame.bar;
-                    if score_only && bar.start < score_start { continue; }
                     let clock = Clock::new(bar, self.symbol, self.timeframe)?;
-                    if script.raw_source() {
-                        rows.push(CodedSignal::market_row(bar, &clock)?);
-                        continue;
+                    if script.market_config.is_some() && (!score_market_only || bar.start >= score_start) {
+                        market_rows.push(CodedSignal::market_row(bar, &clock)?);
                     }
+                    if script.raw_source() { continue; }
                     let (row, observed) = self.features_at(bar, &clock, index, None, None, script.checkpoint_hash.is_some())?;
                     if !row.is_empty() {
-                        rows.push(CodedSignal::feature_row(&self.names, &row, bar, &clock)?);
+                        let output = if script.feature_kind == "feature.indicator_pack" {
+                            CodedSignal::indicator_row(&self.names, &row, bar, &clock)?
+                        } else { CodedSignal::feature_row(&self.names, &row, bar, &clock)? };
+                        rows.push(output);
                         transitions.extend(observed);
                     }
                 }
-                let input = if script.raw_source() {
-                    json!({"bars":rows})
+                let mut input = if script.raw_source() {
+                    json!({})
                 } else {
                     let checkpoint = self.script_checkpoint(script, rows.last(), &transitions);
-                    script.input(rows, 0, true, transitions, checkpoint)
+                    let retained = if simulation { script.retained_feature_rows } else { 0 };
+                    script.input(rows, 0, retained, true, transitions, checkpoint)
                 };
+                if script.market_config.is_some() {
+                    input["bars"] = json!(market_rows);
+                }
                 let outcome = runtime.rows(input, script.projection, true, None)?;
                 let emitted = !outcome.is_empty();
                 let mut by_clock: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
@@ -2240,11 +2295,9 @@ impl<'workflow> Program<'workflow> {
         #[cfg(feature = "studio-script")]
         let mut raw_script_initialized = false;
         #[cfg(feature = "studio-script")]
-        let raw_script_capacity = script.as_ref().filter(|script| script.raw_source())
-            .map_or(0, |script| {
-                let configured = lifecycle::numeric(&script.feature_config["lookbackBars"]).unwrap_or_default() as usize;
-                configured.max(720)
-            });
+        let raw_script_capacity = script.as_ref().map_or(0, CodedSignal::market_window);
+        #[cfg(feature = "studio-script")]
+        let mut script_feature_bars = VecDeque::<Bar>::new();
         let mut bars = buffered.into_iter().map(Ok).chain(source).enumerate().peekable();
         let preserve_source_ordinal = matches!(plan.mode(), SignalTraceTask::Simulation { .. });
         let mut scored = 0;
@@ -2303,9 +2356,13 @@ impl<'workflow> Program<'workflow> {
             if let Some((script, runtime)) = script.as_ref().zip(script_vm.as_mut()) {
                 let candidates = if let Some(signals) = &mut vector_signals {
                     signals.remove(&bar.start).unwrap_or_default()
-                } else if script.raw_source() {
+                } else if script.market_config.is_some() {
+                    if script.shared_market_artifact() {
+                        if script_feature_bars.len() == raw_script_capacity { script_feature_bars.pop_front(); }
+                        script_feature_bars.push_back(bar);
+                    }
                     let row = CodedSignal::market_row(bar, &clock)?;
-                    let input = if raw_script_initialized {
+                    let mut input = if raw_script_initialized {
                         json!({"bars":[row]})
                     } else {
                         if raw_script_bars.len() == raw_script_capacity { raw_script_bars.pop_front(); }
@@ -2314,6 +2371,22 @@ impl<'workflow> Program<'workflow> {
                         raw_script_initialized = true;
                         json!({"bars":std::mem::take(&mut raw_script_bars)})
                     };
+                    if script.shared_market_artifact() {
+                        // Studio runs the indicator on each bounded raw window when
+                        // a non-prefix consumer also reads that source. Recursive
+                        // indicators must restart at the current window origin.
+                        let mut features = Features::compile(script.feature_config, self.width)?;
+                        features.bind_cash(plan.cash_feature_calendar.as_ref())?;
+                        features.initialize_indicators(script_feature_bars.make_contiguous());
+                        let mut rows = Vec::with_capacity(script_feature_bars.len());
+                        for (index, &bar) in script_feature_bars.iter().enumerate() {
+                            let clock = Clock::new(bar, self.symbol, self.timeframe)?;
+                            let row = features.step(bar, &clock, index)?;
+                            rows.push(CodedSignal::indicator_row(&features.names, &row, bar, &clock)?);
+                        }
+                        self.features.computed_rows += features.computed_rows;
+                        input["features"] = script.input(rows, 0, 0, true, Vec::new(), None)["features"].take();
+                    }
                     let candidates = runtime.rows(input, script.projection, true, Some((raw_script_capacity, bar.start)))?;
                     CodedSignal::at_timestamp(candidates, bar.start)
                 } else {
@@ -2335,7 +2408,7 @@ impl<'workflow> Program<'workflow> {
                         let carry = usize::from(previous.is_some());
                         let checkpoint = self.script_checkpoint(script, Some(&current), &transitions);
                         let rows = previous.into_iter().chain([current]).collect();
-                        let candidates = runtime.rows(script.input(rows, carry, false, transitions, checkpoint),
+                        let candidates = runtime.rows(script.input(rows, carry, 0, false, transitions, checkpoint),
                             script.projection, false, None)?;
                         CodedSignal::at_timestamp(candidates, bar.start)
                     }

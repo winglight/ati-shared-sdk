@@ -253,13 +253,10 @@ class ComputationExecutor:
             # warmup while evaluating a formula on the bounded suffix.
             feature_rows[:replay_offset] = [_copy_runtime_containers(row) for row in prior_rows]
         if replay_state is not None and len(feature_rows) > replay_offset:
-            from .computation_replay import replay_timestamp, formula_replay_history
+            from .computation_replay import computation_replay_context_rows, replay_timestamp
             replay_state["last_time"] = replay_timestamp(rows[-1])
             replay_state["count"] = replay_state.get("count", 0) + len(feature_rows) - replay_offset
-            keep = max(1, max((
-                max(item.required_history.bar_warmup, formula_replay_history(item.formula_tree))
-                for item in plan.computations if item.kind == "formula"
-            ), default=0))
+            keep = computation_replay_context_rows(plan)
             replay_state["previous_rows"] = [dict(row) for row in feature_rows[-keep:]]
             replay_state["previous_source_rows"] = [dict(row) for row in rows[-keep:]]
         return ComputationExecutionResult(
