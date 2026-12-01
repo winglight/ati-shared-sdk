@@ -1987,7 +1987,9 @@ impl<'workflow> Program<'workflow> {
             .and_then(|_| plan.projected_account_requirements());
         let mut exit_preview = lifecycle::ExitPreview::default();
         while let Some((index, source)) = bars.next() {
-            let super::historical::Frame {bar, daily, daily_evidence, ..} = source?;
+            let super::historical::Frame {bar, daily, daily_evidence, chart_fields} = source?;
+            ledger.average_volume = chart_fields.as_ref().and_then(|fields| fields.get("averageVolume"))
+                .and_then(lifecycle::numeric).filter(|volume| *volume > 0.0);
             let last = bars.peek().is_none();
             if bar.start >= score_start && last && needs_position
                 && bar.source_flags & (CLOSED | CLOSED_SNAKE_CASE | CLOSED_PLAIN) == 0
@@ -2020,7 +2022,7 @@ impl<'workflow> Program<'workflow> {
                     }
                     exit_preview.observe(&ledger, bar, &eligible, self.symbol, scored)?;
                     let step = ledger.close_projected_bar(bar, open, eligible, self.symbol, last)?;
-                    capture.observe(bar, scored, step)?;
+                    capture.observe_source(bar, bar, scored, step, None, chart_fields)?;
                     scored += 1;
                 }
                 continue;
@@ -2053,13 +2055,13 @@ impl<'workflow> Program<'workflow> {
             if let Some(clock) = daily {
                 let decision_bar = clock.closing_view(bar);
                 let step = ledger.close_source_bar(decision_bar, bar.start, daily, open, signals, last, lifecycle::WorkflowGuards::default())?;
-                capture.observe_source(decision_bar, bar, scored, step, daily_evidence)?;
+                capture.observe_source(decision_bar, bar, scored, step, daily_evidence, chart_fields)?;
             } else {
                 let gate = self.volatility_gate.as_ref().filter(|_| signals.iter().any(|signal| matches!(signal.action, "BUY" | "SELL")))
                     .and_then(|gate| gate.rejection(scored));
                 let guards = lifecycle::WorkflowGuards { volatility:gate.as_ref(), trend:self.trend_guard.as_ref() };
                 let step = ledger.close_source_bar(bar, bar.start, None, open, signals, last, guards)?;
-                capture.observe(bar, scored, step)?;
+                capture.observe_source(bar, bar, scored, step, None, chart_fields)?;
             }
             scored += 1;
             self.retain_decision_row(&mut history, history_capacity, bar, row, false);

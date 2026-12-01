@@ -85,7 +85,12 @@ pub(crate) fn run(job: &Path, socket: &Path, output: &Path) -> Result<()> {
     let chart_source_count = if is_portfolio && task["studioBacktest"].is_object() {
         task["sources"].as_array().expect("validated portfolio sources").len()
     } else { 0 };
-    let transport = RedisBars::new(socket, sources, ttl_seconds, is_portfolio, chart_source_count)?;
+    let protection_volume = (!is_portfolio
+        && task["workflow"]["runtimeSpecs"]["eeSpec"]["rules"].as_array().into_iter().flatten().any(|rule| {
+            rule["enabled"] != false && rule["semantic"] == "protection.staged"
+        })).then(|| (task["request"]["symbols"][0].as_str().unwrap_or_default().to_owned(),
+                     task["request"]["timeframe"].as_str().unwrap_or_default().to_owned()));
+    let transport = RedisBars::new(socket, sources, ttl_seconds, is_portfolio, chart_source_count, protection_volume)?;
     let source = Cursor::new(framed).chain(transport);
     if is_portfolio { portfolio::run_studio_stream(output, source) }
     else { historical::run_with_trace_limit(output, source, trace_limit) }
@@ -115,7 +120,8 @@ impl Source {
         Ok(())
     }
 
-    fn decode(&self, chunk: &Chunk, payload: Vec<u8>, portfolio: bool, chart: bool) -> Result<Vec<u8>> {
+    fn decode(&self, chunk: &Chunk, payload: Vec<u8>, portfolio: bool, chart: bool,
+              protection_volume: bool) -> Result<Vec<u8>> {
         if format!("{:x}", Sha256::digest(&payload)) != chunk.checksum {
             return Err(invalid("prepared Redis bar payload checksum mismatch"));
         }
@@ -126,6 +132,7 @@ impl Source {
             || schema.fields().iter().any(|field| {
                 !["timestamp", "open", "high", "low", "close", "volume", "revisionAvailableAt", "revision_available_at"]
                     .contains(&field.name().as_str()) && !CLOCK_FIELDS.contains(&field.name().as_str())
+                    && !(protection_volume && field.name() == "averageVolume")
             })
             || schema.fields().iter().map(|field| field.name()).collect::<std::collections::BTreeSet<_>>().len() != schema.fields().len()
         {
@@ -146,8 +153,9 @@ impl Source {
             count += batch.num_rows();
             if count > chunk.rows { return Err(invalid("Redis bar payload row count mismatch")); }
             let columns = Series::new(&batch)?;
-            let extra_fields = if chart { batch.schema_ref().fields().iter().zip(batch.columns())
-                .filter(|(field, _)| !OHLCV_FIELDS.contains(&field.name().as_str()))
+            let extra_fields = if chart || protection_volume { batch.schema_ref().fields().iter().zip(batch.columns())
+                .filter(|(field, _)| chart && !OHLCV_FIELDS.contains(&field.name().as_str())
+                    || protection_volume && field.name() == "averageVolume")
                 .collect::<Vec<_>>() } else { Vec::new() };
             for start in (0..batch.num_rows()).step_by(MAX_BATCH) {
                 let offset = output.len();
@@ -383,12 +391,15 @@ struct RedisBars {
     wire: Cursor<Vec<u8>>,
     portfolio: bool,
     chart_source_count: usize,
+    protection_volume: Option<(String, String)>,
 }
 
 impl RedisBars {
-    fn new(socket: &Path, sources: Vec<Source>, ttl: u64, portfolio: bool, chart_source_count: usize) -> Result<Self> {
+    fn new(socket: &Path, sources: Vec<Source>, ttl: u64, portfolio: bool, chart_source_count: usize,
+           protection_volume: Option<(String, String)>) -> Result<Self> {
         Ok(Self { client: Redis::connect(socket)?, sources: sources.into(), ttl: ttl.to_string(), cursor: 0,
-            group_start: 0, blobs: VecDeque::new(), wire: Cursor::new(Vec::new()), portfolio, chart_source_count })
+            group_start: 0, blobs: VecDeque::new(), wire: Cursor::new(Vec::new()), portfolio, chart_source_count,
+            protection_volume })
     }
 
     fn next_bytes(&mut self) -> Result<Option<Vec<u8>>> {
@@ -405,7 +416,11 @@ impl RedisBars {
                 self.blobs = self.client.get(&source.chunks[self.cursor..until])?;
             }
             let payload = self.blobs.pop_front().expect("complete Redis MGET group");
-            let bytes = source.decode(&source.chunks[self.cursor], payload, self.portfolio, self.chart_source_count > 0)?;
+            let protection_volume = self.protection_volume.as_ref().is_some_and(|(symbol, timeframe)| {
+                source.symbol == *symbol && source.timeframe == *timeframe
+            });
+            let bytes = source.decode(&source.chunks[self.cursor], payload, self.portfolio,
+                                      self.chart_source_count > 0, protection_volume)?;
             self.cursor += 1;
             if self.blobs.is_empty() {
                 self.client.renew(&source.chunks[self.group_start..self.cursor], &self.ttl)?;

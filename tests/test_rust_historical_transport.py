@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalBarColumns
 from ati_shared_sdk.common.market_data.read_semantics import BAR_CONTEXT_SOURCE_FIELDS, BAR_READ_SEMANTICS_VERSION, BAR_TIMING_FIELDS
 from ati_shared_sdk.common.market_data.references import MarketDataReferenceError, StudioMarketDataReferenceReader, encode_reference_locator
-from ati_shared_sdk.common.rust_historical import _encode_columns, _pack_plan, _read_report
+from ati_shared_sdk.common.rust_historical import _encode_columns, _pack_plan, _read_report, _write_series
 
 
 def columns(*labels: datetime, null_price: bool = False) -> HistoricalBarColumns:
@@ -55,6 +55,21 @@ def test_plan_retains_long_context_publication_receipts():
     packed = _pack_plan(plan)
     assert Struct("<I").unpack_from(packed)[0] == len(packed) - 4 > 512 * 1024
     assert json.loads(packed[4:]) == plan
+
+
+@pytest.mark.asyncio
+async def test_protection_transport_preserves_supplied_average_volume():
+    async def rows():
+        yield [{"timestamp": datetime(2025, 1, 1, tzinfo=UTC), "open": 100, "high": 101,
+                "low": 99, "close": 100, "volume": 120, "averageVolume": 90}]
+
+    writer = Mock(drain=AsyncMock())
+    await _write_series(writer, rows(), 60, preserve_close_aliases=True, protection_volume=True)
+    batch, metadata, end = (call.args[0] for call in writer.write.call_args_list)
+    assert batch[-1] == 64
+    assert Struct("<I").unpack_from(metadata)[0] == len(metadata) - 4
+    assert json.loads(metadata[4:]) == {"averageVolume": 90}
+    assert end == b"\0" * 4
 
 
 def test_report_readback_requires_the_requested_identity(tmp_path):

@@ -54,7 +54,7 @@ impl ExitPreview {
             };
             let lot = Lot { entry:bar.start,entry_raw:price,entry_price:price,quantity,initial_quantity:quantity,side,
                 initial_stop:None,initial_risk:None,initial_atr:ledger.current_atr(),stop:None,target:None,watermark:price,
-                trailing_updated_stop:false,triggered_partials:Default::default(),mae:0.0,mfe:0.0,bars:0,order,index,
+                trailing_updated_stop:false,protection:None,triggered_partials:Default::default(),mae:0.0,mfe:0.0,bars:0,order,index,
                 regular_hours:false,model_exit:None };
             let mut position = Position {lot, high:bar.high, low:bar.low, stop_rule:None};
             if position.evaluate(ledger, bar, &sources, &mut self.events)?.is_none() {
@@ -87,6 +87,7 @@ impl Position {
             Some(raw)
         });
         let hard_stop = raw_stop.map(|stop| quantize(stop, tick, side == Side::Short));
+        let previous_protection_stage = lot.protection.as_ref().and_then(|state| state.active);
         let mut explanation = position_facts(lot, bar, self.high, self.low);
         let terminal = ledger.exit.terminal(lot, bar, atr, hard_stop, signals, None, tick);
         let crossed = lot.stop.filter(|stop| (bar.close - stop) * direction <= 0.0);
@@ -111,6 +112,15 @@ impl Position {
                     let ownership = ledger.exit.reverse_rule.as_ref().expect("compiled reverse rule");
                     reversal_facts(&mut explanation, side, ownership);
                     chosen_signal = Some(&signal.row);
+                    "state"
+                }
+                "trend_invalidation" => {
+                    let Some((_, ConditionalExit::TrendInvalidated { trigger, timeframe })) =
+                        ledger.exit.exits.iter().find(|(id, _)| id == rule)
+                    else { return Err(invalid("ml_exit_preview_trend_invalidation_rule_missing")); };
+                    explanation["triggerMode"] = json!(trigger);
+                    explanation["monitorTimeframe"] = json!(timeframe);
+                    explanation["trendInvalidated"] = json!(true);
                     "state"
                 }
                 "time_stop_max_holding" => {
@@ -154,17 +164,28 @@ impl Position {
                 _ => return Err(invalid(format!("ml_exit_preview_rule_not_covered:{reason}"))),
             };
             ("EXIT_POSITION", reason, Some(rule), priority, layer, target)
-        } else if let Some(adjustment) = ledger.exit.protection_adjustment(lot, hard_stop, bar.close, atr, tick) {
+        } else if let Some(adjustment) = ledger.exit.protection_adjustment(lot, hard_stop, bar, atr, ledger.average_volume, tick) {
             let super::ProtectionAdjustment::Stop(stop) = adjustment else {
                 return Err(invalid("ml_exit_preview_target_update_not_covered"));
             };
-            if stop.priority != 60 { return Err(invalid("ml_exit_preview_profit_stop_not_covered")); }
-            add_stop_facts(&mut explanation, raw_stop, Some(stop.price), tick);
+            let layer = if stop.priority == 60 {
+                add_stop_facts(&mut explanation, raw_stop, Some(stop.price), tick);
+                order_type = ledger.exit.stop_order_type.as_deref();
+                "risk"
+            } else if let Some(plan) = ledger.exit.staged.as_ref().filter(|plan| plan.rule == stop.rule) {
+                let state = lot.protection.as_ref().expect("staged adjustment has protection state");
+                add_stop_facts(&mut explanation, state.price, Some(stop.price), tick);
+                let stage = plan.explanation(state, previous_protection_stage);
+                explanation.as_object_mut().expect("position explanation is an object")
+                    .extend(stage.as_object().expect("protection explanation is an object").clone());
+                "profit"
+            } else {
+                return Err(invalid("ml_exit_preview_profit_stop_not_covered"));
+            };
             let (action, _) = adjustment.apply(lot);
             self.stop_rule = Some(stop.rule.to_owned());
-            order_type = ledger.exit.stop_order_type.as_deref();
             let reason = if action == "PLACE_STOP" {"initial_stop"} else {"tighten_stop"};
-            (action, reason, Some(stop.rule), stop.priority, "risk", Some(stop.price))
+            (action, reason, Some(stop.rule), stop.priority, layer, Some(stop.price))
         } else {
             ("NO_ACTION", "no_rule_triggered", None, 0, "none", None)
         };

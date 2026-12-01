@@ -161,6 +161,8 @@ struct Display {
     closes: BTreeMap<usize, [Option<f64>; 4]>,
     daily_window: BTreeMap<i64, Box<single_clock::daily_clock::Evidence>>,
     daily_sampled: BTreeMap<i64, Box<single_clock::daily_clock::Evidence>>,
+    fields_window: BTreeMap<i64, serde_json::Map<String, Value>>,
+    fields_sampled: BTreeMap<i64, serde_json::Map<String, Value>>,
 }
 
 impl Display {
@@ -176,6 +178,8 @@ impl Display {
             closes: BTreeMap::new(),
             daily_window: BTreeMap::new(),
             daily_sampled: BTreeMap::new(),
+            fields_window: BTreeMap::new(),
+            fields_sampled: BTreeMap::new(),
         }
     }
 
@@ -185,18 +189,23 @@ impl Display {
             if let Some(evidence) = self.daily_window.remove(&bar.start) {
                 self.daily_sampled.insert(bar.start, evidence);
             }
+            if let Some(fields) = self.fields_window.remove(&bar.start) {
+                self.fields_sampled.insert(bar.start, fields);
+            }
             self.sampled.push(bar);
         }
         self.window.clear();
         self.daily_window.clear();
+        self.fields_window.clear();
     }
 
     fn observe(&mut self, index: usize, bar: Bar, filled: bool) -> Result<()> {
-        self.observe_with_evidence(index, bar, filled, None)
+        self.observe_with_evidence(index, bar, filled, None, None)
     }
 
     fn observe_with_evidence(&mut self, index: usize, bar: Bar, filled: bool,
-                             evidence: Option<Box<single_clock::daily_clock::Evidence>>) -> Result<()> {
+                             evidence: Option<Box<single_clock::daily_clock::Evidence>>,
+                             fields: Option<Box<serde_json::Map<String, Value>>>) -> Result<()> {
         if self.virtual_windows {
             while self.window_ends.front().is_some_and(|end| bar.start > *end) {
                 self.flush_window();
@@ -209,6 +218,9 @@ impl Display {
         self.window.push(bar);
         if let Some(evidence) = evidence {
             self.daily_window.insert(bar.start, evidence);
+        }
+        if let Some(fields) = fields {
+            self.fields_window.insert(bar.start, *fields);
         }
         if self.virtual_windows {
             return Ok(());

@@ -4,6 +4,7 @@
 pub(in crate::recorded) mod capacity;
 
 mod exit_preview;
+mod main_protection;
 
 pub(super) use exit_preview::ExitPreview;
 
@@ -100,6 +101,7 @@ struct ExitRules {
     target: Option<(String, ProfitTarget)>,
     break_even: Option<BreakEven>,
     trailing: Option<Trailing>,
+    staged: Option<main_protection::Plan>,
     exits: Vec<(String, ConditionalExit)>,
     partials: Vec<PartialLevel>,
     reverse_rule: Option<ReverseRule>,
@@ -197,6 +199,7 @@ enum ConditionalExit {
     Unprofitable(u64),
     LowExcursion { bars: u64, minimum_rr: f64 },
     Giveback { activate_rr: f64, minimum_atr: f64, retained: f64 },
+    TrendInvalidated { trigger: &'static str, timeframe: Option<String> },
 }
 
 impl ConditionalExit {
@@ -213,6 +216,7 @@ impl ConditionalExit {
             }
             Self::Giveback { activate_rr, minimum_atr, retained } if initial_risk.is_some_and(|risk| movement / risk >= *activate_rr)
                 && atr.is_some_and(|atr| mfe >= atr * minimum_atr) && movement <= mfe * retained => Some(("profit_giveback", 20)),
+            Self::TrendInvalidated { .. } => Some(("trend_invalidation", 70)),
             _ => None,
         }
     }
@@ -278,9 +282,11 @@ impl ExitRules {
         base
     }
 
-    fn protection_adjustment<'a>(&'a self, lot: &Lot, hard_stop: Option<f64>, close: f64, atr: Option<f64>, tick: f64)
+    fn protection_adjustment<'a>(&'a self, lot: &mut Lot, hard_stop: Option<f64>, bar: Bar, atr: Option<f64>,
+                                average_volume: Option<f64>, tick: f64)
         -> Option<ProtectionAdjustment<'a>>
     {
+        let close = bar.close;
         let direction = lot.side.direction();
         let up = lot.side == Side::Short;
         let trailing = self.trailing.as_ref().filter(|rule| rule.active(lot)).zip(atr);
@@ -295,7 +301,9 @@ impl ExitRules {
             price: quantize(lot.watermark - direction * atr * rule.multiple, tick, up), priority: 30 });
         let trail_target = trailing.map(|(rule, atr)| (rule.rule.as_str(), close + direction * atr * rule.multiple * rule.risk_ratio))
             .filter(|(_, price)| lot.target.is_none_or(|current| (price - current).abs() > 1e-12));
-        let selected = select_stop(lot, [hard, breakeven, trail_stop].into_iter().flatten());
+        let staged = self.staged.as_ref().and_then(|plan| plan.advance(lot, bar, atr, average_volume)
+            .map(|price| StopAdjustment { rule: &plan.rule, price: quantize(price, tick, up), priority: 30 }));
+        let selected = select_stop(lot, [hard, breakeven, trail_stop, staged].into_iter().flatten());
         if let Some(stop) = selected.filter(|stop| trail_target.is_none() || stop.priority != 30 || !lot.trailing_updated_stop) {
             Some(ProtectionAdjustment::Stop(stop))
         } else {
@@ -1054,6 +1062,7 @@ struct Lot {
     target: Option<f64>,
     watermark: f64,
     trailing_updated_stop: bool,
+    protection: Option<main_protection::State>,
     triggered_partials: BTreeSet<usize>,
     mae: f64,
     mfe: f64,
@@ -1121,6 +1130,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     first_market_close: Option<&'a super::market_close::Policy>,
     atr: Option<RollingTrueRange>,
     atr_period: usize,
+    pub(super) average_volume: Option<f64>,
     candidate_entry_atr: bool,
     candidate_risk_distance: Option<RiskDistance>,
     counts: BTreeMap<i64, u32>,
@@ -1282,6 +1292,7 @@ impl<'a> Ledger<'a> {
         let mut target = None;
         let mut break_even = None;
         let mut trailing = None;
+        let mut staged = None;
         let mut exits = Vec::new();
         let mut partials = Vec::new();
         let mut reverse_rule = None;
@@ -1290,6 +1301,10 @@ impl<'a> Ledger<'a> {
             if rule["enabled"] == false { continue; }
             let id = field(rule, "ruleId")?.to_owned();
             let params = &rule["triggerParams"];
+            let realtime = params["triggerMode"].is_null() || params["triggerMode"] == "realtime_price";
+            let closes_on_primary = params["monitorTimeframe"].is_null() || params["monitorTimeframe"].as_str()
+                .map(|value| value.strip_prefix("bar_").unwrap_or(value))
+                == workflow["executionProfile"]["timeframe"].as_str();
             match (field(rule, "semantic")?, field(rule, "layer")?) {
                 ("source_execution.next_cash_close.v1", "state") if rule["enabled"] == true && keys(params,&[]) => {
                     if cash_session_rule || rules.iter().filter(|rule|rule["enabled"] != false).count() != 1 {
@@ -1298,9 +1313,11 @@ impl<'a> Ledger<'a> {
                     cash_session_rule = true;
                 }
                 ("hard_stop.atr_multiple", "risk") if stop.is_none() && rule["enabled"] == true
-                    && params["mode"] == "atr_multiple"
-                    && (keys(params, &["atrPeriod", "mode", "value"])
-                        || params["unit"] == "atr" && keys(params, &["atrPeriod", "mode", "unit", "value"])) => {
+                    && params["mode"] == "atr_multiple" && realtime
+                    && (params["unit"].is_null() || params["unit"] == "atr")
+                    && params.as_object().is_some_and(|map| map.keys().all(|key| {
+                        matches!(key.as_str(), "atrPeriod" | "mode" | "unit" | "value" | "triggerMode")
+                    })) => {
                     let period = positive_integer(params, "atrPeriod")?;
                     if period > 10_000 {
                         return Err(invalid("single-clock ATR period exceeds retained bar limit"));
@@ -1331,7 +1348,11 @@ impl<'a> Ledger<'a> {
                     stop = Some((id, HardStop::Reference { name: name.to_owned(), offset: tick * offset }));
                 }
                 ("take_profit.rr","profit") if target.is_none() && rule["enabled"]==true
-                    && params["mode"]=="risk_reward" && keys(params,&["mode","rr"]) => {
+                    && params["mode"]=="risk_reward" && realtime
+                    && (params["action"].is_null() || params["action"] == "exit_position")
+                    && params.as_object().is_some_and(|map| map.keys().all(|key| {
+                        matches!(key.as_str(), "mode" | "rr" | "action" | "triggerMode")
+                    })) => {
                     target=Some((id,ProfitTarget::Rr(positive_number(params,"rr")?)));
                 }
                 ("take_profit.reference_price", "profit") if target.is_none() && rule["enabled"] == true
@@ -1365,7 +1386,11 @@ impl<'a> Ledger<'a> {
                     target=Some((id,if kind=="take_profit.fixed_points" {ProfitTarget::Points {long,short}} else {ProfitTarget::Atr {long,short}}));
                 }
                 ("break_even.after_rr", "profit") if break_even.is_none() && rule["enabled"]==true
-                    && params.as_object().is_some_and(|map| map.keys().all(|key| matches!(key.as_str(), "activateAtRR" | "offset" | "offsetTicks"))) => {
+                    && closes_on_primary && (realtime || params["triggerMode"] == "bar_close_confirmed")
+                    && (params["unit"].is_null() || params["unit"] == "points")
+                    && (params["onceOnly"].is_null() || params["onceOnly"].is_boolean())
+                    && params.as_object().is_some_and(|map| map.keys().all(|key| matches!(key.as_str(),
+                        "activateAtRR" | "offset" | "offsetTicks" | "unit" | "onceOnly" | "triggerMode" | "monitorTimeframe"))) => {
                     let offset = optional_finite(params, "offset")? + optional_finite(params, "offsetTicks")? * terms.tick_size;
                     break_even = Some(BreakEven { rule: id, activate: positive_number(params, "activateAtRR")?, offset });
                 }
@@ -1377,6 +1402,21 @@ impl<'a> Ledger<'a> {
                         .ok_or_else(|| invalid("invalid trailing-stop activation RR"))?;
                     trailing = Some(Trailing { rule: id, activate, multiple: positive_number(params, "atrMultiple")?,
                         risk_ratio: positive_number(params, "riskRatio")? });
+                }
+                ("protection.staged", "profit") if staged.is_none() && rule["enabled"] == true => {
+                    staged = Some(main_protection::Plan::compile(id, params)?);
+                }
+                ("trend_invalidation.close_confirmed", "state") if rule["enabled"] == true && closes_on_primary
+                    && (realtime || params["triggerMode"] == "bar_close_confirmed")
+                    && params.as_object().is_some_and(|map| map.keys().all(|key| matches!(key.as_str(),
+                        "triggered" | "invalidated" | "trendValid" | "trend_valid" | "triggerMode" | "monitorTimeframe"))) => {
+                    if params["triggered"] == true || params["invalidated"] == true
+                        || params["trendValid"] == false || params["trend_valid"] == false
+                    {
+                        let trigger = if realtime { "realtime_price" } else { "bar_close_confirmed" };
+                        let timeframe = workflow["executionProfile"]["timeframe"].as_str().map(str::to_owned);
+                        exits.push((id, ConditionalExit::TrendInvalidated { trigger, timeframe }));
+                    }
                 }
                 ("time_stop.max_holding", "risk") if rule["enabled"] == true
                     && params.as_object().is_some_and(|values| !values.is_empty()
@@ -1474,7 +1514,8 @@ impl<'a> Ledger<'a> {
                     _ => None,
                 }
             });
-        let atr = if matches!(stop,Some((_,HardStop::Atr {..}))) || matches!(target,Some((_,ProfitTarget::Atr {..}))) || trailing.is_some()
+        let atr = if matches!(stop,Some((_,HardStop::Atr {..}))) || matches!(target,Some((_,ProfitTarget::Atr {..})))
+            || trailing.is_some() || staged.is_some()
             || exits.iter().any(|(_, rule)| matches!(rule, ConditionalExit::Giveback {..}))
             || risk.iter().any(|rule| matches!(rule, Risk::PerTrade { limit: TradeRiskLimit { distance: RiskDistance::Atr(_), .. }, .. })) {
             Some(RollingTrueRange::new(atr_period))
@@ -1482,7 +1523,7 @@ impl<'a> Ledger<'a> {
             None
         };
         Ok(Self {
-            exit: ExitRules { stop, target, break_even, trailing, exits, partials, reverse_rule,
+            exit: ExitRules { stop, target, break_even, trailing, staged, exits, partials, reverse_rule,
                 decision_spec_id:None, stop_order_type:None, target_order_type:None },
             risk,
             position_risk,
@@ -1500,7 +1541,7 @@ impl<'a> Ledger<'a> {
             existing_quantity:0.0,existing_cost:0.0,reservations:0,
             cash_session: None,
             atr,
-            atr_period, candidate_risk_distance,
+            atr_period, candidate_risk_distance, average_volume: None,
             counts: BTreeMap::new(),
             lot: None,
             pending_entry: None,
@@ -1596,7 +1637,7 @@ impl<'a> Ledger<'a> {
 
         if self.entry_geometry && (!matches!(self.exit.stop, Some((_, HardStop::Reference {..})))
             || !matches!(self.exit.target, Some((_, ProfitTarget::Reference(_))))
-            || self.exit.break_even.is_some() || self.exit.trailing.is_some()
+            || self.exit.break_even.is_some() || self.exit.trailing.is_some() || self.exit.staged.is_some()
             || !self.exit.partials.is_empty() || self.exit.reverse_rule.is_some() || !self.exit.exits.is_empty()) {
             return Err(invalid("strategy_entry_geometry_requires_unique_reference_rules"));
         }
@@ -1984,7 +2025,7 @@ impl<'a> Ledger<'a> {
         self.lot = Some(Lot {
             entry: time, entry_raw: raw, entry_price: price, quantity, initial_quantity: quantity, side,
             initial_stop, initial_risk, initial_atr, stop, target,
-            watermark: price, trailing_updated_stop: trail_selected, triggered_partials: BTreeSet::new(),
+            watermark: price, trailing_updated_stop: trail_selected, protection: None, triggered_partials: BTreeSet::new(),
             mae: 0.0, mfe: 0.0, bars: u64::from(model_at_close), order,
             index: self.scored_bars + usize::from(at_close && !model_at_close),
             regular_hours: regular_hours(Bar { start: time, ..bar }),
@@ -2832,7 +2873,7 @@ impl<'a> Ledger<'a> {
                     lot.initial_risk = risk;
                     lot.initial_stop = stop;
                 }
-                let adjustment = self.exit.protection_adjustment(lot, stop, bar.close, atr, self.terms.tick_size);
+                let adjustment = self.exit.protection_adjustment(lot, stop, bar, atr, self.average_volume, self.terms.tick_size);
                 let mut exit_binding = None;
                 let (action, rule) = if let Some(decision) = self.exit.terminal(lot, bar, atr, stop, sources, adjustment.as_ref(), self.terms.tick_size) {
                     let (action, quantity) = match decision.partial {

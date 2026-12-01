@@ -249,7 +249,7 @@ def _encode_columns(batch: HistoricalBarColumns, width: int, flags: int = 0) -> 
 
 
 async def _write_series(writer, bars, width, *, preserve_close_aliases, named_source=None, columnar_flag=0,
-                        daily_clock=None, chart_start=None):
+                        daily_clock=None, chart_start=None, protection_volume=False):
     previous_hour = None
     offset = 0
     previous_daily = None
@@ -301,10 +301,15 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
                 flags = int(row.get("end") is not None) | (2 * int(row.get("isClosed") is True))
                 if preserve_close_aliases:
                     flags |= (4 * int(row.get("is_closed") is True)) | (8 * int(row.get("closed") is True))
-                if chart_start is not None and label >= chart_start and row.keys() - _CHART_BASE_FIELDS:
+                extras = None
+                if chart_start is not None and label >= chart_start:
+                    extras = {key: value for key, value in row.items() if key not in _CHART_BASE_FIELDS}
+                elif protection_volume and row.get("averageVolume") is not None:
+                    extras = {"averageVolume": row["averageVolume"]}
+                if extras:
                     from pydantic_core import to_json
 
-                    additional_fields = to_json({key: value for key, value in row.items() if key not in _CHART_BASE_FIELDS})
+                    additional_fields = to_json(extras)
                     if len(additional_fields) > _MAX_CHART_FIELDS_BYTES:
                         raise ValueError("RUST_STUDIO_CHART_FIELDS_TOO_LARGE")
                     flags |= 64
@@ -744,6 +749,9 @@ async def run_historical_studio(
     if inline_backtest_analysis is not None and kind != "backtest":
         raise ValueError("RUST_STUDIO_INLINE_ANALYSIS_REQUIRES_BACKTEST_REPORT")
     data_source = request.get("dataSource") or {}
+    exit_rules = (workflow.get("runtimeSpecs") or {}).get("eeSpec") or {}
+    protection_volume = any(rule.get("enabled") is not False and rule.get("semantic") == "protection.staged"
+                            for rule in exit_rules.get("rules", ()))
     uploaded_bars = None
     if data_source.get("type") == "uploaded_dataset":
         uploaded_bars = json.dumps(data_source["bars"], ensure_ascii=False, separators=(",", ":"),
@@ -796,7 +804,8 @@ async def run_historical_studio(
                 identity = (symbol, timeframe)
                 await _write_series(process.stdin, bars, _frame_width(timeframe),
                                     preserve_close_aliases=True, named_source=identity,
-                                    daily_clock=daily_clock if identity == primary else None)
+                                    daily_clock=daily_clock if identity == primary else None,
+                                    protection_volume=protection_volume and identity == primary)
             frames = ()
         elif header == b"READY\n" and request.get("timeframe") == "1m":
             frames = _FRAMES
@@ -809,7 +818,8 @@ async def run_historical_studio(
             raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
         for timeframe, width in frames:
             await _write_series(process.stdin, read_batches(timeframe), width,
-                                preserve_close_aliases=single_frame is not None, daily_clock=daily_clock)
+                                preserve_close_aliases=single_frame is not None, daily_clock=daily_clock,
+                                protection_volume=protection_volume and timeframe == requested_frame)
         if uploaded_bars is not None:
             # Keep original request bytes with the full report without adding
             # them to the bounded execution-plan header.

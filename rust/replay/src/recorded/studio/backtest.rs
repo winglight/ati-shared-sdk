@@ -109,6 +109,8 @@ struct ChartBar {
     closed: Option<bool>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     daily_evidence: Option<Box<super::super::single_clock::daily_clock::Evidence>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    fields: Option<serde_json::Map<String, Value>>,
 }
 
 fn entry_marker(time: i64, side: Side, price: f64) -> Value {
@@ -309,6 +311,7 @@ pub(super) fn build(
                 is_closed: ((closed && local_single_clock) || bar.source_flags & CLOSED_SNAKE_CASE != 0).then_some(true),
                 closed: (bar.source_flags & CLOSED_PLAIN != 0).then_some(true),
                 daily_evidence: display.daily_sampled.get(&bar.start).cloned(),
+                fields: display.fields_sampled.get(&bar.start).cloned(),
             }) };
             chart.push(row);
             buy_and_hold.push(Point { time: utc_clock(bar.start),

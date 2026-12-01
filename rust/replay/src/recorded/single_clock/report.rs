@@ -570,7 +570,7 @@ impl<'a> Capture<'a> {
     }
 
     pub(super) fn observe(&mut self, bar: Bar, index: usize, step: Events) -> Result<()> {
-        self.observe_source(bar, bar, index, step, None)
+        self.observe_source(bar, bar, index, step, None, None)
     }
 
     pub(super) fn source_observations(&mut self, account: Option<AccountReceipt>) {
@@ -578,7 +578,8 @@ impl<'a> Capture<'a> {
     }
 
     pub(super) fn observe_source(&mut self, bar: Bar, chart_bar: Bar, index: usize, step: Events,
-                                 evidence: Option<Box<super::daily_clock::Evidence>>) -> Result<()> {
+                                 evidence: Option<Box<super::daily_clock::Evidence>>,
+                                 fields: Option<Box<serde_json::Map<String, Value>>>) -> Result<()> {
         if let Some(display) = &mut self.display {
             let chart_entry = match self.plan.execution.fill {
                 FillModel::NextOpen => step.filled,
@@ -588,7 +589,7 @@ impl<'a> Capture<'a> {
                     prior == Some(bar.start)
                 }
             };
-            display.observe_with_evidence(index, chart_bar, chart_entry, evidence)?;
+            display.observe_with_evidence(index, chart_bar, chart_entry, evidence, fields)?;
         }
         let (mut buys, mut sells, mut exits, mut unclassified) = (0, 0, 0, 0);
         for row in step.events {

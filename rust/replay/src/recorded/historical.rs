@@ -942,7 +942,7 @@ fn bind_independent_sources(
                     Bars::owned_daily(&mut *source, end, plan.tick_size())
                 } else {
                     Bars::instrument(&mut *source, context_width, end, plan.tick_size())
-                };
+                }.with_chart_fields();
                 let frames = std::iter::from_fn(|| input.next_frame()).collect::<Result<Vec<_>>>()?;
                 let rows = frames.iter().map(|frame| frame.bar).collect::<Arc<[_]>>();
                 program.bind_context((symbol, frame), &rows);
@@ -1098,11 +1098,11 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         let mut input = if let Some(rows) = buffered_primary {
             program.replay_report(&workflow, rows.into_iter().map(Ok), ledger, capture, &plan, start, plan_digest, None)?
         } else if plan.daily_clock_owner.is_some() {
-            let mut bars = Bars::owned_daily(&mut source,end,plan.tick_size());
+            let mut bars = Bars::owned_daily(&mut source,end,plan.tick_size()).with_chart_fields();
             program.replay_report(&workflow, std::iter::from_fn(||bars.next_frame()), ledger, capture, &plan, start, plan_digest, None)?
         } else {
-            let bars = Bars::instrument(&mut source, width, end, plan.tick_size());
-            program.replay_report(&workflow, bars.map(|row|row.map(Into::into)), ledger, capture, &plan, start, plan_digest, None)?
+            let mut bars = Bars::instrument(&mut source, width, end, plan.tick_size()).with_chart_fields();
+            program.replay_report(&workflow, std::iter::from_fn(||bars.next_frame()), ledger, capture, &plan, start, plan_digest, None)?
         };
         input.spec.simulation_order_reference = simulation_order_reference;
         input.spec.simulation_execution_calibration = simulation_execution_calibration;
