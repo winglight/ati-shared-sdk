@@ -19,7 +19,7 @@ use crate::{
     Result, invalid,
 };
 
-use super::{Execution, FillModel, decision::Signal, entry_risk::{self, PositionBudget, Predicate, ReferenceDistance},
+use super::{Execution, FillModel, decision::Signal, entry_risk::{self, EventBlackout, PositionBudget, Predicate, ReferenceDistance},
     next_open::{Clock as NextOpen, Schedule}, session::{Liquidation, Policies}};
 use super::super::{
     Bar, Side,
@@ -462,6 +462,7 @@ enum Risk {
     ProductPosition { rule: String, limit: ProductPositionLimit },
     SymbolPosition { rule: String, maximum: f64 },
     Window { rule: String, windows: TradingWindows },
+    EventBlackout { rule: String, blackout: EventBlackout },
     LossCooldown { rule: String, seconds: f64 },
     PerTrade { rule: String, limit: TradeRiskLimit },
     Predicate { rule: String, predicate: Predicate },
@@ -761,6 +762,7 @@ impl Risk {
                 }
                 ("max_risk_per_trade", "order_intent") => Self::PerTrade { rule: id, limit: TradeRiskLimit::compile(params)? },
                 ("feature_predicate_gate", "strategy_portfolio") => Self::Predicate {rule:id,predicate:Predicate::compile(params)?},
+                ("event_blackout_gate", "strategy_portfolio") => Self::EventBlackout {rule:id,blackout:EventBlackout::compile(params)},
                 ("reference_stop_distance_band", scope @ ("strategy_portfolio" | "order_intent")) =>
                     Self::ReferenceDistance {rule:id,distance:ReferenceDistance::compile(params),order_scope:scope=="order_intent"},
                 ("risk_budget_position_sizing", "order_intent") => Self::PositionBudget {rule:id,budget:PositionBudget::compile(params)},
@@ -1654,6 +1656,7 @@ impl<'a> Ledger<'a> {
             Risk::ProductPosition {rule,limit} => (rule,limit.blocked(signal["symbol"].as_str().unwrap_or_default(),self.terms.quantity)),
             Risk::SymbolPosition {rule,maximum} => (rule,existing.abs()+self.terms.quantity>*maximum),
             Risk::Window { rule, windows } => (rule, !windows.allows(bar.start)),
+            Risk::EventBlackout { rule, blackout } => (rule, blackout.blocks(bar.start, signal)),
             Risk::LossCooldown {rule,seconds} => (rule, !candidate && cooldown_remaining(self.last_realized_loss,bar.start,*seconds)>0.0),
             Risk::Predicate {rule,predicate} => (rule, !predicate.evaluate(&self.entry_risk_context(signal)).allowed),
             Risk::ReferenceDistance {rule,distance,..} => (rule, !distance.evaluate(&self.entry_risk_context(signal)).allowed),
@@ -1721,6 +1724,15 @@ impl<'a> Ledger<'a> {
                 };
                 if kind == "position_limit" {
                     let result = ProductPositionLimit::compile(params).evidence(id,scope,field(signal,"symbol")?,self.terms.quantity);
+                    decisions.push(json!({"ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result}));
+                    if blocked && !candidate { return Ok(decisions); }
+                    continue;
+                }
+                if kind == "event_blackout_gate" {
+                    let result = EventBlackout::compile(params).evidence(id, scope, bar.start, signal);
+                    if blocked != (result["decision"] == "block") {
+                        return Err(invalid("Studio event blackout evidence differs from the risk decision"));
+                    }
                     decisions.push(json!({"ruleId":id,"ruleDigest":format!("{:x}",Sha256::digest(rule.to_string())),"result":result}));
                     if blocked && !candidate { return Ok(decisions); }
                     continue;

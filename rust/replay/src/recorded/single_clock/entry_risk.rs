@@ -1,3 +1,4 @@
+use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 
 use crate::{Result, invalid};
@@ -53,6 +54,105 @@ enum Operand {
 
 fn text<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
     params[key].as_str().filter(|value| !value.is_empty())
+}
+
+pub(super) struct EventBlackout {
+    windows: Vec<BlackoutWindow>,
+    has_windows: bool,
+    require_context: bool,
+}
+
+struct BlackoutWindow {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    label: Value,
+}
+
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    }
+}
+
+fn configured_bool(value: &Value) -> bool {
+    value.as_str().map_or_else(|| truthy(value), |value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    })
+}
+
+fn first_value<'a>(input: &'a Value, keys: &[&str]) -> &'a Value {
+    keys.iter().map(|key| &input[*key]).find(|value| truthy(value)).unwrap_or(&Value::Null)
+}
+
+fn blackout_timestamp(value: &Value) -> Option<DateTime<Utc>> {
+    let value = value.as_str()?;
+    DateTime::parse_from_rfc3339(value).ok().map(|clock| clock.to_utc())
+        .or_else(|| NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").ok().map(|clock| clock.and_utc()))
+        .or_else(|| NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").ok().map(|clock| clock.and_utc()))
+        .or_else(|| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?.and_hms_opt(0, 0, 0).map(|clock| clock.and_utc()))
+}
+
+impl EventBlackout {
+    pub(super) fn compile(params: &Value) -> Self {
+        let mut has_windows = false;
+        let mut windows = Vec::new();
+        let mut record = |window: &Value| {
+            if !window.is_object() { return; }
+            has_windows = true;
+            let start = blackout_timestamp(first_value(window, &["start", "startTime"]));
+            let end = blackout_timestamp(first_value(window, &["end", "endTime"]));
+            if let Some((start, end)) = start.zip(end) {
+                windows.push(BlackoutWindow { start, end, label: first_value(window, &["label", "name"]).clone() });
+            }
+        };
+        if let Some(rows) = first_value(params, &["windows", "blackoutWindows", "blackout_windows"]).as_array() {
+            for row in rows { record(row); }
+        } else if !first_value(params, &["start", "startTime", "end", "endTime"]).is_null() {
+            record(params);
+        }
+        Self { windows, has_windows, require_context: configured_bool(&params["requireContext"]) }
+    }
+
+    fn observed<'a>(&'a self, stamp: i64, signal: &Value) -> (bool, bool, Option<&'a BlackoutWindow>) {
+        let fields = ["eventBlackoutActive", "event_blackout_active", "blackoutActive", "blackout_active"];
+        let active = configured_bool(first_value(signal, &fields));
+        let matched = DateTime::from_timestamp(stamp, 0).and_then(|clock| {
+            self.windows.iter().find(|window| window.start <= clock && clock <= window.end)
+        });
+        let missing = !active && !self.has_windows && !fields.iter().any(|field| signal.get(*field).is_some());
+        (active, missing, matched)
+    }
+
+    pub(super) fn blocks(&self, stamp: i64, signal: &Value) -> bool {
+        let (active, missing, matched) = self.observed(stamp, signal);
+        active || matched.is_some() || missing && self.require_context
+    }
+
+    pub(super) fn evidence(&self, id: &str, scope: &str, stamp: i64, signal: &Value) -> Value {
+        let (active, missing, matched) = self.observed(stamp, signal);
+        let name = first_value(signal, &["eventName", "event_name", "blackoutEvent"])
+            .as_str().map(str::trim).filter(|value| !value.is_empty());
+        let clock = |value: DateTime<Utc>| value.to_rfc3339_opts(
+            if value.timestamp_subsec_micros() == 0 { SecondsFormat::Secs } else { SecondsFormat::Micros }, false);
+        let (decision, reason, metrics) = if missing {
+            let (decision, reason) = if self.require_context {
+                ("block", "event blackout requires context that is unavailable")
+            } else { ("not_evaluated", "event blackout not evaluated: no blackout context or windows") };
+            (decision, reason, json!({"eventBlackoutActive":null,"matchedWindow":null,"eventName":name,
+                                     "requireContext":self.require_context}))
+        } else {
+            let (decision, reason) = if active || matched.is_some() { ("block", "event blackout is active") }
+                else { ("allow", "event blackout gate passed") };
+            (decision, reason, json!({"eventBlackoutActive":active,"eventName":name,
+                "matchedWindow":matched.map(|window| json!({"start":clock(window.start),"end":clock(window.end),"label":window.label}))}))
+        };
+        json!({"ruleId":id,"type":"event_blackout_gate","scope":scope,"decision":decision,"reason":reason,"metrics":metrics})
+    }
 }
 
 impl Predicate {

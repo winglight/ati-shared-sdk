@@ -280,7 +280,8 @@ impl Audit {
                         let result = &decision["result"];
                         match result["type"].as_str() {
                             Some(kind @ ("max_notional" | "max_order_quantity" | "max_symbol_position" | "max_open_positions" | "max_risk_per_trade"
-                                | "feature_predicate_gate" | "reference_stop_distance_band" | "risk_budget_position_sizing" | "position_limit")) => {
+                                | "feature_predicate_gate" | "reference_stop_distance_band" | "risk_budget_position_sizing"
+                                | "position_limit" | "event_blackout_gate")) => {
                                 let reason = result["reason"].as_str().ok_or_else(|| invalid("missing native risk reason"))?;
                                 *risk_block_reasons.entry((kind.to_owned(), reason.to_owned())).or_insert(0) += 1;
                             }
