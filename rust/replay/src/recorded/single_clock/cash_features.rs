@@ -23,27 +23,6 @@ impl Calendar {
         let (open,close)=self.0[index];
         (minute<close).then_some((index,open,close))
     }
-
-    pub(super) fn retain_prior_poc_bars(
-        &self, bars: impl Iterator<Item = Result<Bar>>, limit: usize,
-    ) -> Result<Arc<[Bar]>> {
-        let mut retained = Vec::new();
-        let mut previous_outside = false;
-        for bar in bars {
-            let bar = bar?;
-            let outside = self.session(bar.start).is_none();
-            // The first observed outside-session close publishes null. Later
-            // outside rows leave both that value and the session state intact.
-            if !outside || !previous_outside {
-                if retained.len() == limit {
-                    return Err(invalid("RUST_STUDIO_SOURCE_LIMIT"));
-                }
-                retained.push(bar);
-            }
-            previous_outside = outside;
-        }
-        Ok(retained.into())
-    }
 }
 
 pub(super) struct Kernel {
@@ -103,10 +82,6 @@ impl Kernel {
         let calendar = calendar.ok_or_else(||invalid("missing frozen US cash feature calendar"))?;
         self.calendar=Some(calendar.clone());
         Ok(())
-    }
-
-    pub(super) fn is_prior_poc(&self) -> bool {
-        matches!(self.state, State::Poc { .. })
     }
 
     pub(super) fn append(&mut self, bar: Bar, values: &mut Vec<ScalarValue>) -> Result<()> {

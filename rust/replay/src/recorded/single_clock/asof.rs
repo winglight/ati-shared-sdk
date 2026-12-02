@@ -190,18 +190,6 @@ impl<'a> Join<'a> {
         self.context.iter().map(|item| item.source)
     }
 
-    pub(super) fn can_compact_prior_poc_source(&self, source: Source<'_>) -> bool {
-        self.context.iter().filter(|item| item.source == source).all(|item| {
-            let features = &item.features;
-            features.indicators.is_empty()
-                && features.formulas.is_empty()
-                && item.columns.iter().all(|&(_, slot)| slot == RAW_FIELDS.len())
-                && matches!(features.computations.as_slice(),
-                    [super::Computation { kernel: super::FeatureComputation::Cash(kernel), condition: None }]
-                    if kernel.is_prior_poc())
-        })
-    }
-
     pub(super) fn bind_source(&mut self, source: Source<'_>, rows: &Arc<[Bar]>) {
         for context in self.context.iter_mut().filter(|item| item.source == source) {
             context.features.initialize_indicators(rows);
@@ -245,58 +233,44 @@ mod tests {
     }
 
     #[test]
-    fn compact_prior_poc_preserves_closed_asof_across_sessions_and_gaps() {
+    fn prior_poc_asof_preserves_the_session_boundaries_and_gaps() {
         let calendar = super::super::cash_features::Calendar::compile(vec![
             (120, 300), (600, 720), (900, 1080), (1320, 1500),
         ]).unwrap();
-        // The second session is short. The third is missing an interior minute,
-        // so the fourth must not carry the older session's POC forward.
+        // The second session closes early. The third is missing an interior minute.
         let rows: Arc<[_]> = [
             (0, 99.0), (60, 99.0), (120, 100.0), (180, 100.0), (240, 100.0),
             (300, 98.0), (360, 98.0), (600, 110.0), (660, 110.0), (720, 98.0), (780, 98.0),
             (900, 120.0), (1020, 120.0), (1080, 98.0), (1140, 98.0), (1320, 130.0),
         ].map(|(start, close)| bar(start, 60, close)).into();
-        let compact = calendar.retain_prior_poc_bars(rows.iter().copied().map(Ok), 12).unwrap();
-        assert_eq!(compact.len(), 12);
-        assert!(calendar.retain_prior_poc_bars(rows.iter().copied().map(Ok), 11).is_err());
         let source = ("MNQ", "1m");
         let primary_names = RAW_FIELDS.map(str::to_owned);
-        let bind = |outputs: &[&str], exact| {
-            let inputs: serde_json::Map<_, _> = ["open", "high", "low", "close", "volume"].into_iter()
-                .map(|key| (key.to_owned(), json!({"type":"series","ref":format!("bar.{key}")}))).collect();
+        let inputs: serde_json::Map<_, _> = ["open", "high", "low", "close", "volume"].into_iter()
+            .map(|key| (key.to_owned(), json!({"type":"series","ref":format!("bar.{key}")}))).collect();
+        for exact in [true, false] {
             let features = Features::compile(&json!({"version":"indicator_pack.v3","computations":[{
                 "id":"previous","kind":"indicator",
                 "implementation":{"name":"us_cash_prior_session_poc","version":"1.0.0"},
                 "inputs":inputs,"outputs":{"poc":"previous"},"parameters":{},"condition":{"type":"always"}
             }]}), 60).unwrap();
             let config = serde_json::from_value(json!({"version":"feature_asof_join.v1",
-                "partitionBy":["symbol"],"allowExactMatches":exact,"outputFeatures":outputs})).unwrap();
-            Definition { config, context: vec![ContextDefinition { symbol: source.0,
-                timeframe: source.1, features }] }.bind(("MNQ", "5m"), &primary_names).unwrap()
-        };
-        assert!(!bind(&["1m.previous", "1m.close"], true).1.can_compact_prior_poc_source(source));
-        for exact in [true, false] {
-            let (names, mut full) = bind(&["1m.previous"], exact);
-            let (_, mut reduced) = bind(&["1m.previous"], exact);
-            assert!(reduced.can_compact_prior_poc_source(source));
-            full.bind_cash(Some(&calendar)).unwrap();
-            reduced.bind_cash(Some(&calendar)).unwrap();
-            full.bind_source(source, &rows);
-            reduced.bind_source(source, &compact);
-            let slot = names.iter().position(|name| name == "1m.previous").unwrap();
+                "partitionBy":["symbol"],"allowExactMatches":exact,"prefixByTimeframe":false,
+                "outputFeatures":["previous"]})).unwrap();
+            let (names, mut join) = Definition { config,
+                context: vec![ContextDefinition { symbol: source.0, timeframe: source.1, features }],
+            }.bind(("MNQ", "5m"), &primary_names).unwrap();
+            join.bind_cash(Some(&calendar)).unwrap();
+            join.bind_source(source, &rows);
+            let slot = names.iter().position(|name| name == "previous").unwrap();
             let input = vec![ScalarValue::Null; primary_names.len()];
-            for close in (60..=1440).step_by(30) {
-                let decision = bar(close - 60, 60, 100.0);
-                let a = serde_json::to_value(&full.step(&input, decision).unwrap()[slot]).unwrap();
-                let b = serde_json::to_value(&reduced.step(&input, decision).unwrap()[slot]).unwrap();
-                assert_eq!(a, b, "decision closes at {close}, exact={exact}");
-                match close {
-                    690 => assert_eq!(b, json!(100.0)),
-                    810 => assert!(b.is_null()),
-                    990 => assert_eq!(b, json!(110.0)),
-                    1410 => assert!(b.is_null()),
-                    _ => {}
-                }
+            for (close, expected) in [
+                (600, None), (660, exact.then_some(100.0)), (690, Some(100.0)),
+                (780, (!exact).then_some(100.0)), (810, None), (990, Some(110.0)),
+                (1410, None),
+            ] {
+                let decision = bar(close - 300, 300, 100.0);
+                let value = serde_json::to_value(&join.step(&input, decision).unwrap()[slot]).unwrap();
+                assert_eq!(value, json!(expected), "decision closes at {close}, exact={exact}");
             }
         }
     }

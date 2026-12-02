@@ -910,7 +910,8 @@ fn read_stream(source: impl Read) -> Result<Value> {
     let rows = plan.sources.iter().map(|source| {
         let width = source.width();
         let latest_open = plan.end.checked_sub(width).ok_or_else(|| invalid("invalid portfolio window"))?;
-        let bars = Bars::instrument(&mut wire, width, latest_open, source.tick_size);
+        let bars = Bars::instrument(&mut wire, width, latest_open, source.tick_size)
+            .with_identity((&source.symbol, &source.timeframe));
         if plan.studio_backtest.is_none() {
             return bars.collect::<Result<Vec<_>>>();
         }
@@ -928,7 +929,8 @@ fn read_stream(source: impl Read) -> Result<Value> {
     }).collect::<Result<Vec<_>>>()?;
     let contexts = plan.context_sources.iter().map(|source| {
         let width = timeframe_width(&source.timeframe).expect("validated context timeframe");
-        let values = Bars::context(&mut wire, width, plan.end - 1).collect::<Result<Vec<_>>>()?;
+        let values = Bars::context(&mut wire, width, plan.end - 1)
+            .with_identity((&source.symbol, &source.timeframe)).collect::<Result<Vec<_>>>()?;
         Ok(((source.symbol.as_str(), source.timeframe.as_str()), Arc::from(values)))
     }).collect::<Result<BTreeMap<_, _>>>()?;
     if wire.read(&mut [0])? != 0 {

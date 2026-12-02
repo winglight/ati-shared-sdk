@@ -22,10 +22,7 @@ pub const PLAN_VERSION: &str = "ati-studio-historical-plan.v2";
 // Match the SDK transport cap, including per-bar context publication receipts.
 const MAX_PLAN_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_BATCH: usize = 8192;
-pub(super) const MAX_ROWS: usize = 2_000_000;
-// A dedicated minute POC context is consumed one batch at a time; its
-// retained bars are still subject to MAX_ROWS.
-const MAX_STREAMED_PRIOR_POC_ROWS: usize = MAX_ROWS * 5;
+pub(super) const MAX_ROWS: usize = 3_000_000;
 pub(super) const BAR_BYTES: usize = 53;
 const GRAPH: &str = "82317208905ea353bf111bced44ff2e40c0221feb62ccc8a5e0e7224c1e714c0";
 const PRESENTATION_FIELDS: &[&str] = &[
@@ -468,7 +465,7 @@ pub(super) struct Bars<'a, R> {
     upper: i64,
     previous: Option<i64>,
     count: usize,
-    row_limit: usize,
+    identity: Option<String>,
     batch: Vec<u8>,
     index: usize,
     complete: bool,
@@ -503,7 +500,7 @@ impl Frame {
 impl<'a, R: Read> Bars<'a, R> {
     fn new(source: &'a mut R, step: i64, upper: i64) -> Self {
         Self {
-            source, step, upper, previous: None, count: 0, row_limit: MAX_ROWS, batch: Vec::new(), index: 0,
+            source, step, upper, previous: None, count: 0, identity: None, batch: Vec::new(), index: 0,
             complete: false, preserve_close_aliases: false, tick_size: 0.25,owned_daily:false,expected_open:None,
             preserve_chart_fields: false,
         }
@@ -522,8 +519,9 @@ impl<'a, R: Read> Bars<'a, R> {
         Self { tick_size: 0.0, preserve_close_aliases: true, ..Self::new(source, step, upper) }
     }
 
-    fn prior_poc_context(source: &'a mut R, upper: i64) -> Self {
-        Self { row_limit: MAX_STREAMED_PRIOR_POC_ROWS, ..Self::context(source, 60, upper) }
+    pub(super) fn with_identity(mut self, (symbol, timeframe): (&str, &str)) -> Self {
+        self.identity = Some(format!("{symbol}/{timeframe}"));
+        self
     }
 
     fn owned_daily(source:&'a mut R,upper:i64,tick_size:f64)->Self {
@@ -540,8 +538,16 @@ impl<'a, R: Read> Bars<'a, R> {
                 }
                 return Ok(None);
             }
-            if rows > MAX_BATCH || self.count + rows > self.row_limit {
+            if rows > MAX_BATCH {
                 return Err(invalid("RUST_STUDIO_SOURCE_LIMIT"));
+            }
+            let observed = self.count + rows;
+            if observed > MAX_ROWS {
+                let fallback = format!("{}s", self.step);
+                let source = self.identity.as_deref().unwrap_or(&fallback);
+                return Err(invalid(format!(
+                    "RUST_STUDIO_SOURCE_LIMIT: source={source}, rowsAtLeast={observed}, limit={MAX_ROWS}"
+                )));
             }
             self.batch.resize(rows * item_bytes, 0);
             self.source.read_exact(&mut self.batch)?;
@@ -989,18 +995,15 @@ fn bind_independent_sources(
                     Bars::owned_daily(&mut *source, end, plan.tick_size())
                 } else {
                     Bars::instrument(&mut *source, context_width, end, plan.tick_size())
-                }.with_chart_fields();
+                }.with_identity(primary).with_chart_fields();
                 let frames = std::iter::from_fn(|| input.next_frame()).collect::<Result<Vec<_>>>()?;
                 let rows = frames.iter().map(|frame| frame.bar).collect::<Arc<[_]>>();
                 program.bind_context((symbol, frame), &rows);
                 buffered_primary = Some(frames);
             } else {
                 let upper = program.context_end((symbol, frame), end);
-                let rows = if program.can_compact_prior_poc_source((symbol, frame)) {
-                    plan.retain_prior_poc_bars(Bars::prior_poc_context(&mut *source, upper), MAX_ROWS)?
-                } else {
-                    Bars::context(&mut *source, context_width, upper).collect::<Result<Arc<[_]>>>()?
-                };
+                let rows = Bars::context(&mut *source, context_width, upper)
+                    .with_identity((symbol, frame)).collect::<Result<Arc<[_]>>>()?;
                 program.bind_context((symbol, frame), &rows);
             }
         }
@@ -1011,12 +1014,12 @@ fn bind_independent_sources(
 }
 
 fn model_primary_frames(
-    buffered: Option<Vec<Frame>>, source: &mut impl Read, width: i64, end: i64, tick: f64,
+    buffered: Option<Vec<Frame>>, source: &mut impl Read, primary: (&str, &str), width: i64, end: i64, tick: f64,
 ) -> Result<Vec<Frame>> {
     let frames = if let Some(frames) = buffered {
         frames
     } else {
-        let mut bars = Bars::instrument(&mut *source, width, end, tick).with_chart_fields();
+        let mut bars = Bars::instrument(&mut *source, width, end, tick).with_identity(primary).with_chart_fields();
         std::iter::from_fn(|| bars.next_frame()).collect::<Result<_>>()?
     };
     if source.read(&mut [0])? != 0 { return Err(invalid("RUST_STUDIO_TRAILING_INPUT")); }
@@ -1053,10 +1056,11 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         let start = plan.start;
         let width = single_clock_width(&plan.request).expect("validated source timeframe");
         let (_, end, report_only, workflow, terms) = prepare_single_clock(plan, width, false)?;
+        let symbol = terms.request["symbols"][0].as_str().expect("validated source symbol");
         let timeframe = terms.request["timeframe"].as_str().expect("validated source timeframe");
         let capture = single_clock::report::Capture::new(output, &terms, start, end, report_only, trace_limit)?;
         ready(format!("READY {timeframe}\n").as_bytes())?;
-        let bars = Bars::instrument(&mut source, width, end, terms.tick_size());
+        let bars = Bars::instrument(&mut source, width, end, terms.tick_size()).with_identity((symbol, timeframe));
         let mut input = owner.replay(workflow, bars, &terms, capture, start, plan_digest)?;
         input.spec.simulation_order_reference = simulation_order_reference;
         input.spec.simulation_execution_calibration = simulation_execution_calibration;
@@ -1078,7 +1082,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         let buffered_primary = bind_independent_sources(&mut program, &plan, end, &mut source)?;
         let empty_simulation_shadow = matches!(task, Task::Simulation) && !plan.request["unifiedRuntimeShadow"].is_null();
         if counterfactual || overlay.is_some() || empty_simulation_shadow {
-            let frames = model_primary_frames(buffered_primary, &mut source, width, end, plan.tick_size())?;
+            let frames = model_primary_frames(buffered_primary, &mut source, primary, width, end, plan.tick_size())?;
             let rows: Vec<_> = frames.iter().map(|frame| frame.bar).collect();
             let mut projection = if let Some(overlay) = overlay {
                 if overlay["schemaVersion"].as_str().is_some_and(|schema| schema.starts_with("ml-candidate-decision-overlay.")) {
@@ -1160,10 +1164,10 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         let mut input = if let Some(rows) = buffered_primary {
             program.replay_report(&workflow, rows.into_iter().map(Ok), ledger, capture, &plan, start, plan_digest, None)?
         } else if plan.daily_clock_owner.is_some() {
-            let mut bars = Bars::owned_daily(&mut source,end,plan.tick_size()).with_chart_fields();
+            let mut bars = Bars::owned_daily(&mut source,end,plan.tick_size()).with_identity(primary).with_chart_fields();
             program.replay_report(&workflow, std::iter::from_fn(||bars.next_frame()), ledger, capture, &plan, start, plan_digest, None)?
         } else {
-            let mut bars = Bars::instrument(&mut source, width, end, plan.tick_size()).with_chart_fields();
+            let mut bars = Bars::instrument(&mut source, width, end, plan.tick_size()).with_identity(primary).with_chart_fields();
             program.replay_report(&workflow, std::iter::from_fn(||bars.next_frame()), ledger, capture, &plan, start, plan_digest, None)?
         };
         input.spec.simulation_order_reference = simulation_order_reference;
@@ -1203,12 +1207,12 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         _ => return Err(invalid("RUST_STUDIO_CHART_PLAN_INVALID")),
     };
     ready(b"READY\n")?;
-    let trend = trend_features(Bars::new(&mut source, 900, plan.end), params.indicators.ema)?;
+    let trend = trend_features(Bars::new(&mut source, 900, plan.end).with_identity(("MNQ", "15m")), params.indicators.ema)?;
     fs::create_dir(output)?;
     let evidence = output.join("rust-features");
     fs::create_dir(&evidence)?;
     let signals = record_features(
-        &evidence, Bars::new(&mut source, 300, plan.end), &trend,
+        &evidence, Bars::new(&mut source, 300, plan.end).with_identity(("MNQ", "5m")), &trend,
         params.indicators, Some(&params.conditions), !plan.report_only,
     )?;
     let input = replay_bars(
@@ -1224,7 +1228,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
             trace_limit,
             manifest_digest: plan_digest, workflow: plan.workflow,
         },
-        Bars::new(&mut source, 60, plan.end),
+        Bars::new(&mut source, 60, plan.end).with_identity(("MNQ", "1m")),
         &signals, None, stride, true, display, params.exits,
     )?;
     if source.read(&mut [0])? != 0 {
@@ -1333,12 +1337,13 @@ mod tests {
     }
 
     #[test]
-    fn prior_poc_context_validates_over_two_million_raw_rows_under_retained_limit() {
+    fn minute_context_preserves_all_rows_to_its_three_million_limit() {
         struct MinuteWire {
             next: usize,
             count: usize,
             batch: std::io::Cursor<Vec<u8>>,
         }
+
         impl Read for MinuteWire {
             fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
                 if self.batch.position() as usize == self.batch.get_ref().len() {
@@ -1355,28 +1360,28 @@ mod tests {
                 self.batch.read(out)
             }
         }
-        let mut request: Value = serde_json::from_str(include_str!("studio/contracts/backtest-request.json")).unwrap();
-        request["risk"]["mode"] = json!("disabled");
-        request["risk"]["enabled"] = json!(false);
-        let upper = 2_125_960 * 60;
-        let plan: Plan = serde_json::from_value(json!({"schemaVersion":PLAN_VERSION,"kind":"backtest",
-            "runId":"prior-poc-test","start":0,"end":upper,"workflow":{},"request":request,
-            "reportOnly":true,"cashFeatureCalendar":[[60,180]]})).unwrap();
-        let (_, _, _, _, report) = prepare_single_clock(plan, 60, true).unwrap();
-        let wire = || MinuteWire { next:0, count:2_125_960, batch:std::io::Cursor::new(Vec::new()) };
-        let mut full = wire();
-        let ordinary = Bars::context(&mut full, 60, upper).last().unwrap().err().unwrap();
-        assert_eq!(ordinary.to_string(), "RUST_STUDIO_SOURCE_LIMIT");
-        let mut compact = wire();
-        let retained = report.retain_prior_poc_bars(Bars::prior_poc_context(&mut compact, upper), 4).unwrap();
-        assert_eq!(retained.iter().map(|bar| bar.start).collect::<Vec<_>>(), [0,60,120,180]);
-        assert_eq!(compact.next, compact.count);
 
-        let mut malformed = Vec::new();
-        for time in [0, 60, 120, 180, 240, 240] { frame(&mut malformed, time); }
-        let mut input = malformed.as_slice();
-        let invalid = report.retain_prior_poc_bars(Bars::prior_poc_context(&mut input, upper), 4);
-        assert_eq!(invalid.err().unwrap().to_string(), "RUST_STUDIO_BAR_INVALID");
+        let wire = |count| MinuteWire { next: 0, count, batch: std::io::Cursor::new(Vec::new()) };
+        let upper = 3_000_001 * 60;
+        let mut accepted = wire(3_000_000);
+        let rows = Bars::context(&mut accepted, 60, upper).with_identity(("MNQ", "1m"))
+            .collect::<Result<Arc<[_]>>>().unwrap();
+        assert_eq!(rows.len(), 3_000_000);
+        assert_eq!(rows[2_125_959].start, 2_125_959 * 60);
+        assert_eq!(rows.last().unwrap().end, 3_000_000 * 60);
+        drop(rows);
+
+        let mut excess = wire(3_000_001);
+        let error = Bars::context(&mut excess, 60, upper).with_identity(("MNQ", "1m"))
+            .find_map(Result::err).unwrap();
+        assert_eq!(error.to_string(),
+            "RUST_STUDIO_SOURCE_LIMIT: source=MNQ/1m, rowsAtLeast=3000001, limit=3000000");
+
+        let header = ((MAX_BATCH + 1) as u32).to_le_bytes();
+        let mut oversized_batch = header.as_slice();
+        let error = Bars::context(&mut oversized_batch, 60, upper)
+            .find_map(Result::err).unwrap();
+        assert_eq!(error.to_string(), "RUST_STUDIO_SOURCE_LIMIT");
     }
 
     #[test]
