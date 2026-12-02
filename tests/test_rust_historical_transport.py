@@ -56,6 +56,22 @@ def test_plan_projects_legacy_inclusive_window_without_mutating_frozen_request()
     assert plan["request"] == request
 
 
+@pytest.mark.parametrize(("timeframe", "start_text", "end_text"), [
+    ("5m", "2019-05-06T00:00:00Z", "2025-05-22T23:59:59.999999Z"),
+    ("1m", "2020-01-01T00:00:00-05:00", "2026-10-05T23:59:59.999999Z"),
+])
+def test_audit_retry_encodes_frozen_subsecond_end_without_widening_coverage(timeframe, start_text, end_text):
+    start = datetime.fromisoformat(start_text)
+    end = datetime.fromisoformat(end_text)
+    request = {"symbols": ["MNQ"], "timeframe": timeframe, "startTime": start_text, "endTime": end_text}
+    packed = _encode_plan(kind="backtest", run_id="retry", workflow={}, request=request, start=start, end=end,
+                          admission=True)
+    plan = json.loads(packed[4:])
+    assert plan["start"] == int(start.timestamp())
+    assert plan["end"] == int(end.timestamp())
+    assert plan["request"] == request
+
+
 def test_plan_retains_long_context_publication_receipts():
     start = datetime(2025, 1, 1, tzinfo=UTC)
     observations = [

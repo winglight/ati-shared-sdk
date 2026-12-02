@@ -1238,6 +1238,34 @@ mod tests {
     }
 
     #[test]
+    fn prepared_futures_audit_retains_source_and_cost_stress_metadata() {
+        let mut request: Value = serde_json::from_str(include_str!("studio/contracts/backtest-request.json")).unwrap();
+        request["timeframe"] = json!("5m");
+        request["timeframes"] = json!(["5m"]);
+        request["risk"]["enabled"] = json!(false);
+        request["risk"]["mode"] = json!("disabled");
+        request["marketDataAdjustmentView"] = json!("qfq_split");
+        request["execution"]["executionContractHash"] = json!("a".repeat(64));
+        request["execution"]["executionProfileId"] = json!("execution_profile.default.v1");
+        request["execution"]["fillProfileId"] = json!("fill_profile.next_bar_open.v1");
+        let prepare = |request: &Value| {
+            let plan: Plan = serde_json::from_value(json!({"schemaVersion": PLAN_VERSION,
+                "kind": "backtest", "runId": "admission", "start": 0, "end": 300,
+                "workflow": {}, "request": request, "reportOnly": false})).unwrap();
+            prepare_single_clock(plan, 300, true).map(|(_, _, _, _, report)| report)
+        };
+        assert_eq!(prepare(&request).expect("baseline preparation").request, request);
+        request["execution"]["costStressProfileName"] = json!("base");
+        assert_eq!(prepare(&request).expect("cost-stress preparation").request, request);
+
+        request["execution"]["unexpectedFillOverride"] = json!(true);
+        assert!(prepare(&request).is_err());
+        request["execution"].as_object_mut().unwrap().remove("unexpectedFillOverride");
+        request["execution"]["costStressProfileName"] = json!({"ticks": 0});
+        assert!(prepare(&request).is_err());
+    }
+
+    #[test]
     fn frozen_research_window_checks_evaluation_times_in_utc() {
         let mut request = json!({"startTime":"2026-01-05T14:30:00Z", "endTime":"2026-01-05T21:00:00Z",
             "execution":{"researchDataWindow":{"startTime":"2026-01-05T09:25:00-05:00", "endTime":"2026-01-05T16:00:00-05:00"}}});

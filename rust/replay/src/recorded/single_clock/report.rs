@@ -373,12 +373,24 @@ impl Plan {
             && execution["entryCapacitySpec"].is_null();
         let valid_symbols = request["symbols"] == json!([symbol]) || prepared && request["symbols"].as_array()
             .is_some_and(|symbols| symbols.iter().all(|value| value.as_str().is_some_and(|s| !s.trim().is_empty())));
+        let adjustment_view = &request["marketDataAdjustmentView"];
+        // Prepared Studio sources apply split factors only to equities and ETFs.
+        // Keep the requested view in the report identity, including for legacy Futures Audits.
+        let prepared_market_source = prepared && request["dataSource"]["type"] == "market_data_service";
+        let valid_adjustment = adjustment_view.is_null() || adjustment_view == "raw"
+            || (prepared_market_source || stock) && matches!(adjustment_view.as_str(), Some("qfq_split" | "hfq_split"));
+        // These fields identify frozen inputs and cost-stress trials. Replay uses
+        // the validated commission, fill and slippage parameters themselves.
+        let valid_audit_metadata = ["executionProfileId", "fillProfileId", "costStressProfileName"]
+            .iter().all(|key| execution[*key].is_null()
+                || execution[*key].as_str().is_some_and(|value| !value.trim().is_empty()))
+            && (execution["executionContractHash"].is_null()
+                || execution["executionContractHash"].as_str().is_some_and(|value|
+                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())));
         if plan.schema != "ati-local-single-clock-studio.v1" || plan.run_id.is_empty()
-            || !valid_symbols || !valid_frames
+            || !valid_symbols || !valid_frames || !valid_adjustment || !valid_audit_metadata
             || !execution["flattenAtEnd"].is_null() && !execution["flattenAtEnd"].is_boolean()
             || !(execution["currency"].is_null() || execution["currency"] == "USD")
-            || !(request["marketDataAdjustmentView"].is_null() || request["marketDataAdjustmentView"] == "raw"
-                || stock && matches!(request["marketDataAdjustmentView"].as_str(), Some("qfq_split" | "hfq_split")))
             || request["taskTemplateId"] != "run_template.default" && !prop_template
                 && !(stock && request["taskTemplateId"] == "run_template.alpaca_us_equity_paper")
             || execution.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(),
@@ -394,6 +406,8 @@ impl Plan {
                 | "researchDatasetRoles" | "researchContextHistoryRequirements" | "researchContextSourceWindows"
                 | "researchContextReadWindows" | "researchContextEvaluationStartTime"
             ) && !execution[key].is_null()
+                && !(prepared && matches!(key.as_str(), "executionContractHash" | "executionProfileId"
+                    | "fillProfileId" | "costStressProfileName"))
                 && (request["unifiedRuntimeShadow"].is_null()
                     || !matches!(key.as_str(), "costProfileId" | "fillProfileId" | "executionProfileId"))))
             || !matches!(execution["allowPyramiding"], Value::Bool(_) | Value::Null)
