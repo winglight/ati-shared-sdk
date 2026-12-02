@@ -639,6 +639,7 @@ class HistoricalMarketDataPipeline:
         history_requirements: Mapping[tuple[str, str], HistoryRequirement] | None = None,
         allow_leading_warmup: bool = False,
         rust_input: bool = False,
+        prior_cash_poc_source: tuple[str, str] | None = None,
     ) -> str:
         historical_model = request_historical_bar_model(request)
         resolved_evidence = request_historical_source_evidence(request)
@@ -793,6 +794,21 @@ class HistoricalMarketDataPipeline:
                 # The explicit bounded prefix supplies the compiled warmup for this
                 # dataset. The scoring source starts at the immutable score boundary.
                 normalized_starts[dataset] = request.start_time
+        if prior_cash_poc_source is not None:
+            if (not rust_input or getattr(request, "market_data_pinned_read", False)
+                    or research_data_window is not None or input_session_contract is not None
+                    or source_bindings or context_rows or warmup_bindings or tail_plan
+                    or is_historical_bar_model(historical_model) or daily_contract is not None
+                    or getattr(request.execution, "researchSessionWindows", None) is not None
+                    or source_coverage is None
+                    or len(unique) != 2 or prior_cash_poc_source != (unique[0][0], "1m")
+                    or unique[1] != prior_cash_poc_source):
+                prior_cash_poc_source = None
+            else:
+                # A certified dedicated minute graph needs a complete prior cash
+                # session. Other datasets keep their compiled history requirements.
+                normalized_requirements.pop(prior_cash_poc_source, None)
+                record_selection_time = True
         key = (
             *((("legacyCatalogSourcePin", json.dumps(legacy_catalog_pin, sort_keys=True)),) if legacy_catalog_pin is not None else ()),
             *((("sourceIdentityPolicy", json.dumps(source_policy, sort_keys=True)),) if source_policy is not None else ()),
@@ -808,6 +824,7 @@ class HistoricalMarketDataPipeline:
             bool(require_complete_coverage),
             request.start_time,
             allow_leading_warmup,
+            prior_cash_poc_source,
             tuple(sorted(normalized_requirements.items())),
             adjustment_view or "qfq_split",
             include_regime_source,
@@ -854,6 +871,7 @@ class HistoricalMarketDataPipeline:
                         **({"daily_clock_owner_ref":daily_clock_owner_ref} if daily_clock_owner_ref is not None else {}),
                         input_session_contract=input_session_contract,
                         allow_leading_warmup=allow_leading_warmup,
+                        prior_cash_poc_source=prior_cash_poc_source,
                         registered_start_limits=registered_starts,
                         warmup_request=request if warmup_bindings else None,
                         warmup_main_sources=bound_sources,
@@ -1038,6 +1056,7 @@ class HistoricalMarketDataPipeline:
         microstructure_adapter: Mapping[str, Any] | None = None,
         daily_clock_owner_ref: str | None = None,
         allow_leading_warmup: bool = False,
+        prior_cash_poc_source: tuple[str, str] | None = None,
         registered_start_limits: Mapping[tuple[str, str], datetime] | None = None,
         input_session_contract: Mapping[str, Any] | None = None,
         historical_bar_model: Mapping[str, Any] | None = None,
@@ -1116,7 +1135,7 @@ class HistoricalMarketDataPipeline:
                 _validate_research_data_manifest(manifest, research_data_window)
             from ati_shared_sdk.common.market_data.input_sessions import bind_prepared_input_contract, filter_prepared_source_bars
             manifest = bind_prepared_input_contract(input_session_contract, manifest)
-            if not history_requirements and not context_rows:
+            if not history_requirements and not context_rows and prior_cash_poc_source is None:
                 if allow_leading_warmup:
                     return await self._freeze_ready_primary_start(manifest, datasets[0],
                         start=required_coverage_start, end=min(ends[datasets[0]], required_coverage_end),
@@ -1194,6 +1213,37 @@ class HistoricalMarketDataPipeline:
                         if old is None or required / max(available, 1) > old[0] / max(old[1], 1):
                             insufficient[dataset] = (required, available)
             if not insufficient:
+                if prior_cash_poc_source is not None:
+                    from .prior_session_poc import prior_session_poc_boundary
+
+                    minute_key = "|".join(prior_cash_poc_source)
+                    source_start = (manifest.get("sourceCoverageStartTimes") or {}).get(minute_key)
+                    poc_starts = dict(starts)
+                    if source_start is not None:
+                        poc_starts[prior_cash_poc_source] = max(starts[prior_cash_poc_source],
+                            _history_bar_timestamp({"timestamp": source_start}))
+                    ready = await prior_session_poc_boundary(
+                        self._cache_reader, locator, primary=datasets[0], minute=prior_cash_poc_source,
+                        starts=poc_starts, ends=ends, start=required_coverage_start, end=required_coverage_end,
+                        primary_requirement=history_requirements.get(datasets[0], HistoryRequirement()),
+                    )
+                    if ready is None:
+                        raise HistoricalWarmupNeverReady("prior_cash_poc_warmup_unavailable")
+                    boundary, prior_close = ready
+                    skipped = boundary > required_coverage_start
+                    manifest["historyPreparation"] = {
+                        "version": HISTORY_EXECUTION_VERSION,
+                        "requestedStartTime": required_coverage_start.isoformat(),
+                        "evaluationStartTime": boundary.isoformat(),
+                        "executionStartTime": boundary.isoformat(),
+                        "warmupSkippedInterval": {"startTime": required_coverage_start.isoformat(),
+                            "endTime": boundary.isoformat(), "endExclusive": True} if skipped else None,
+                        **({"warmupReason": "waiting_for_complete_prior_cash_session"}
+                           if skipped and prior_close > required_coverage_start else {}),
+                        "priorCashSessionClose": prior_close.isoformat(),
+                        "attempts": attempts, "coverage": reports,
+                    }
+                    return manifest
                 if allow_leading_warmup:
                     return await self._freeze_ready_primary_start(manifest, datasets[0],
                         start=required_coverage_start, end=min(ends[datasets[0]], required_coverage_end),

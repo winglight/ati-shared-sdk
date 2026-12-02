@@ -142,10 +142,15 @@ def first_ready_history_index(
 
 def execution_start(request: Any) -> datetime:
     """Keep the requested window immutable, including private replay chunks."""
+    return _execution_start(request, _history_preparation(request))
+
+
+def _history_preparation(request: Any) -> Mapping:
     locator = getattr(request, "market_data_snapshot_locator", None)
-    if not locator:
-        return request.start_time
-    preparation = decode_reference_locator(locator).get("historyPreparation", {})
+    return decode_reference_locator(locator).get("historyPreparation", {}) if locator else {}
+
+
+def _execution_start(request: Any, preparation: Mapping) -> datetime:
     value = preparation.get("executionStartTime")
     if value is None:
         return request.start_time
@@ -159,7 +164,9 @@ def execution_start(request: Any) -> datetime:
 
 
 def execution_window(request: Any) -> dict[str, Any]:
-    start = execution_start(request)
+    preparation = _history_preparation(request)
+    start = _execution_start(request, preparation)
+    reason = preparation.get("warmupReason")
     return {
         "startTime": start.isoformat(), "endTime": request.end_time.isoformat(),
         "requestedStartTime": request.start_time.isoformat(),
@@ -167,6 +174,8 @@ def execution_window(request: Any) -> dict[str, Any]:
         "warmupSkippedInterval": ({"startTime": request.start_time.isoformat(),
                                     "endTime": start.isoformat(), "endExclusive": True}
                                    if start > request.start_time else None),
+        **({"warmupReason": reason}
+           if start > request.start_time and reason == "waiting_for_complete_prior_cash_session" else {}),
     }
 
 

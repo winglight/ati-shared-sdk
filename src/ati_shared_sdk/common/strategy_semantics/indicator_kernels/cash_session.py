@@ -35,6 +35,14 @@ def _schedule(year):
     return schedule
 
 
+def cash_session_windows(start, end):
+    """Yield exchange cash windows touching the requested time interval."""
+    for year in range(start.astimezone(NEW_YORK).year, end.astimezone(NEW_YORK).year + 1):
+        for opened, closed, _ in _schedule(year).values():
+            if start < closed and opened <= end:
+                yield opened, closed
+
+
 @lru_cache(maxsize=2048)
 def next_cash_close_after_session(day):
     """Return the next actual cash close for an exchange session date."""
