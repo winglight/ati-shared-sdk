@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Result, formula::{Scalar, ScalarFormula}, invalid};
@@ -205,6 +206,7 @@ pub(super) struct Machines {
     parameters: Vec<ScalarValue>,
     windows: WindowProgram,
     exports: Vec<(String, ScalarFormula)>,
+    partition_by_timeframe: bool,
     market_clock: bool,
     pub(super) position_context: bool,
     input_slots: BTreeSet<usize>,
@@ -222,7 +224,8 @@ impl Machines {
             ("assignments", "simultaneous"),
             ("nullConditionPolicy", "false"),
         ];
-        if version != "feature_state_machine.v1" || partition_by != ["symbol"]
+        let partition_by_timeframe = partition_by == ["symbol", "timeframe"];
+        if version != "feature_state_machine.v1" || !(partition_by == ["symbol"] || partition_by_timeframe)
             || order_by != "timestamp" || evaluation.len() != expected.len()
             || expected.iter().any(|(key, value)| evaluation.get(*key).map(String::as_str) != Some(*value))
         {
@@ -318,7 +321,15 @@ impl Machines {
         }).collect::<Result<_>>()?;
         input_slots.extend(exports.iter().flat_map(|(_, formula)| formula.input_dependencies())
             .filter(|&slot| slot < features.len()));
-        Ok(Self { machines: programs, parameters: parameters.into_values().collect(), windows, exports, market_clock, position_context, input_slots })
+        Ok(Self { machines: programs, parameters: parameters.into_values().collect(), windows, exports,
+            partition_by_timeframe, market_clock, position_context, input_slots })
+    }
+
+    // A native program already owns one fixed symbol and decision timeframe.
+    // The second partition key changes evidence identity, not the input clock.
+    fn partition_key<'a>(partition_by_timeframe: bool, symbol: &'a str, timeframe: &str) -> Cow<'a, str> {
+        if partition_by_timeframe { Cow::Owned(format!("{symbol}|{timeframe}")) }
+        else { Cow::Borrowed(symbol) }
     }
 
     pub(super) fn input_slots(&self) -> &BTreeSet<usize> { &self.input_slots }
@@ -365,7 +376,11 @@ impl Machines {
             checkpoint["marketClockScope"] = json!({"symbol":latest["symbol"],"timeframe":latest["timeframe"],
                 "version":"bar_clock.v1","timezone":"America/New_York"});
         }
-        json!({latest["symbol"].as_str().expect("state partition symbol"): checkpoint})
+        let symbol = latest["symbol"].as_str().expect("state partition symbol");
+        let timeframe = if self.partition_by_timeframe {
+            latest["timeframe"].as_str().expect("state partition timeframe")
+        } else { "" };
+        json!({Self::partition_key(self.partition_by_timeframe, symbol, timeframe): checkpoint})
     }
 
     pub(super) fn step(
@@ -415,7 +430,8 @@ impl Machines {
                 transitioned = true;
                 if record_transitions {
                     trace.push(serde_json::json!({
-                        "partitionKey": clock.symbol, "timestamp": clock.timestamp, "barIndex": index,
+                        "partitionKey": Self::partition_key(self.partition_by_timeframe, clock.symbol, clock.timeframe),
+                        "timestamp": clock.timestamp, "barIndex": index,
                         "machineId": machine.id, "transitionId": transition.id,
                         "from": machine.state, "to": transition.to, "sequence": machine.sequence,
                     }));
@@ -453,7 +469,7 @@ mod tests {
     #[test]
     fn state_machine_windows_evaluate_holiday_predicates_before_transitions() {
         let mut config = json!({
-            "version":"feature_state_machine.v1", "partitionBy":["symbol"], "orderBy":"timestamp",
+            "version":"feature_state_machine.v1", "partitionBy":["symbol","timeframe"], "orderBy":"timestamp",
             "evaluation":{"trigger":"bar_close", "transitionPolicy":"first_match",
                 "assignments":"simultaneous", "nullConditionPolicy":"false"},
             "marketClockContext":{"version":"bar_clock.v1","timezone":"America/New_York"},
@@ -481,7 +497,20 @@ mod tests {
             let trace = machine.step(&mut row, bar, &clock, index, None, true).unwrap();
             assert_eq!(serde_json::to_value(&row[7..]).unwrap(), json!([!closure, closure, armed]));
             assert_eq!(trace.len(), usize::from(armed));
+            if armed {
+                assert_eq!(trace[0]["partitionKey"], "MNQ|5m");
+                #[cfg(feature = "studio-script")]
+                {
+                    let latest = json!({"symbol":"MNQ","timeframe":"5m","timestamp":stamp,"barIndex":index});
+                    let checkpoint = machine.script_checkpoint(&latest, "fixture", &trace);
+                    assert!(checkpoint.get("MNQ").is_none());
+                    assert_eq!(checkpoint["MNQ|5m"]["machines"]["opening"]["state"], "armed");
+                }
+            }
         }
+        config["partitionBy"] = json!(["timeframe"]);
+        assert!(Machines::compile("ib", &config, &["close".to_owned()]).is_err());
+        config["partitionBy"] = json!(["symbol", "timeframe"]);
         config["windows"]["closed2025"] = json!("not canTrade");
         let error = Machines::compile("ib", &config, &["close".to_owned()]).err().unwrap().to_string();
         assert!(error.contains("DEPENDENCY_CYCLE"), "{error}");
