@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Result, formula::ScalarFormula, invalid};
+use crate::{Result, formula::{Scalar, ScalarFormula}, invalid};
 
 use super::{Bar, Clock, ScalarValue, field_slot, lifecycle::PositionSnapshot, super::account};
 
@@ -21,10 +21,94 @@ struct Config {
     evaluation: BTreeMap<String, String>,
     #[serde(default)]
     parameters: BTreeMap<String, ScalarValue>,
+    windows: Option<BTreeMap<String, WindowDefinition>>,
     machines: Vec<Definition>,
     exports: BTreeMap<String, String>,
     market_clock_context: Option<Value>,
     execution_position_context: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WindowDefinition {
+    Expression(String),
+    Object { expression: String },
+}
+
+struct WindowProgram {
+    names: Vec<String>,
+    evaluation_order: Vec<(usize, ScalarFormula)>,
+}
+
+impl WindowProgram {
+    fn compile(
+        node_id: &str, definitions: BTreeMap<String, WindowDefinition>, columns: &[&str],
+        parameter_names: &[String],
+    ) -> Result<Self> {
+        let names: Vec<_> = definitions.keys().cloned().collect();
+        let mut inputs = columns.to_vec();
+        inputs.extend(names.iter().chain(parameter_names).map(String::as_str));
+        let first_window = columns.len();
+        let end_windows = first_window + names.len();
+        let mut pending = BTreeMap::new();
+        for (slot, (name, definition)) in definitions.into_iter().enumerate() {
+            if columns.contains(&name.as_str()) || MARKET_FIELDS.contains(&name.as_str())
+                || name == "parameters" || name.starts_with("parameters.")
+            {
+                return Err(window_error(node_id, &name, "FIELD_COLLISION"));
+            }
+            let expression = match definition {
+                WindowDefinition::Expression(expression) | WindowDefinition::Object { expression } => expression,
+            };
+            let formula = compile_expression(&expression, &inputs)
+                .map_err(|_| window_error(node_id, &name, "UNSUPPORTED_EXPRESSION"))?;
+            let dependencies = formula.input_dependencies().into_iter()
+                .filter(|input| (first_window..end_windows).contains(input))
+                .map(|input| input - first_window).collect::<BTreeSet<_>>();
+            pending.insert(slot, (formula, dependencies));
+        }
+        let mut evaluation_order = Vec::with_capacity(names.len());
+        while let Some((&first, _)) = pending.first_key_value() {
+            let ready: Vec<_> = pending.iter()
+                .filter(|(_, (_, deps))| deps.iter().all(|dep| !pending.contains_key(dep)))
+                .map(|(&slot, _)| slot).collect();
+            if ready.is_empty() {
+                return Err(window_error(node_id, &names[first], "DEPENDENCY_CYCLE"));
+            }
+            for slot in ready {
+                let (formula, _) = pending.remove(&slot).expect("ready window slot");
+                evaluation_order.push((slot, formula));
+            }
+        }
+        Ok(Self { names, evaluation_order })
+    }
+
+    fn evaluate(&self, row: &mut Vec<ScalarValue>, parameters: &[ScalarValue]) -> Result<()> {
+        if self.names.is_empty() {
+            return Ok(());
+        }
+        let first_window = row.len();
+        row.resize(first_window + self.names.len(), ScalarValue::Null);
+        for (slot, formula) in &self.evaluation_order {
+            let value = formula.evaluate_with_history(|input, age| {
+                if age != 0 {
+                    Scalar::Null
+                } else if input < row.len() {
+                    row[input].as_scalar()
+                } else {
+                    parameters[input - row.len()].as_scalar()
+                }
+            })?;
+            row[first_window + slot] = ScalarValue::from(value);
+        }
+        Ok(())
+    }
+}
+
+fn window_error(node_id: &str, name: &str, reason: &str) -> Box<dyn std::error::Error> {
+    invalid(format!("STATE_MACHINE_WINDOW_INVALID: {}", serde_json::json!({
+        "nodeId": node_id, "fieldPath": format!("/config/windows/{}", pointer_segment(name)), "reason": reason,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -119,6 +203,7 @@ impl Machine {
 pub(super) struct Machines {
     machines: Vec<Machine>,
     parameters: Vec<ScalarValue>,
+    windows: WindowProgram,
     exports: Vec<(String, ScalarFormula)>,
     market_clock: bool,
     pub(super) position_context: bool,
@@ -129,7 +214,7 @@ impl Machines {
     pub(super) fn compile(node_id: &str, config: &Value, features: &[String]) -> Result<Self> {
         let Config {
             version, partition_by, order_by, evaluation, parameters, machines, exports, market_clock_context,
-            execution_position_context,
+            execution_position_context, windows,
         } = serde_json::from_value(config.clone())?;
         let expected = [
             ("trigger", "bar_close"),
@@ -160,6 +245,10 @@ impl Machines {
         }
         let mut ids = BTreeSet::new();
         let parameter_names: Vec<_> = parameters.keys().map(|name| format!("parameters.{name}")).collect();
+        let upstream_names: Vec<_> = features.iter().map(String::as_str)
+            .chain(MARKET_FIELDS.into_iter().filter(|_| market_clock))
+            .chain(POSITION_FIELDS.into_iter().filter(|_| position_context)).collect();
+        let windows = WindowProgram::compile(node_id, windows.unwrap_or_default(), &upstream_names, &parameter_names)?;
         let mut machine_fields = Vec::new();
         for machine in &machines {
             if !ids.insert(machine.id.as_str()) || machine.id.is_empty() || machine.initial_state.is_empty() || !machine.stores.is_empty() {
@@ -168,12 +257,12 @@ impl Machines {
             machine_fields.extend(["state","stateAgeBars","sequence"].map(|field| format!("machine.{}.{field}",machine.id)));
             machine_fields.extend(machine.variables.keys().map(|name| format!("machine.{}.variables.{name}", machine.id)));
         }
-        let global_names: Vec<_> = features.iter().map(String::as_str)
-            .chain(MARKET_FIELDS.into_iter().filter(|_| market_clock))
-            .chain(POSITION_FIELDS.into_iter().filter(|_| position_context))
-            .chain(parameter_names.iter().chain(&machine_fields).map(String::as_str)).collect();
+        let global_names: Vec<_> = upstream_names.into_iter()
+            .chain(windows.names.iter().chain(&parameter_names).chain(&machine_fields).map(String::as_str)).collect();
         let mut programs = Vec::new();
-        let mut input_slots = BTreeSet::new();
+        let mut input_slots: BTreeSet<_> = windows.evaluation_order.iter()
+            .flat_map(|(_, formula)| formula.input_dependencies())
+            .filter(|&slot| slot < features.len()).collect();
         for (machine_index, machine) in machines.into_iter().enumerate() {
             let mut transition_ids = BTreeSet::new();
             let fields: Vec<_> = machine.variables.keys().map(String::as_str).collect();
@@ -229,7 +318,7 @@ impl Machines {
         }).collect::<Result<_>>()?;
         input_slots.extend(exports.iter().flat_map(|(_, formula)| formula.input_dependencies())
             .filter(|&slot| slot < features.len()));
-        Ok(Self { machines: programs, parameters: parameters.into_values().collect(), exports, market_clock, position_context, input_slots })
+        Ok(Self { machines: programs, parameters: parameters.into_values().collect(), windows, exports, market_clock, position_context, input_slots })
     }
 
     pub(super) fn input_slots(&self) -> &BTreeSet<usize> { &self.input_slots }
@@ -237,6 +326,7 @@ impl Machines {
     pub(super) fn context_fields(&self) -> impl Iterator<Item = &str> {
         MARKET_FIELDS.into_iter().filter(|_| self.market_clock)
             .chain(POSITION_FIELDS.into_iter().filter(|_| self.position_context))
+            .chain(self.windows.names.iter().map(String::as_str))
     }
 
     pub(super) fn export_names(&self) -> impl Iterator<Item = &str> {
@@ -302,6 +392,7 @@ impl Machines {
                 ScalarValue::Number(bar.start as f64), ScalarValue::Number(bar.end as f64),
             ]);
         }
+        self.windows.evaluate(features, &self.parameters)?;
         let before: Vec<_> = self.machines.iter().flat_map(Machine::context).collect();
         for machine in &mut self.machines {
             let inputs: Vec<_> = machine.variables.iter().chain(features.iter()).chain(&self.parameters)
@@ -358,6 +449,46 @@ fn compile_expression(source: &str, inputs: &[&str]) -> Result<ScalarFormula> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn state_machine_windows_evaluate_holiday_predicates_before_transitions() {
+        let mut config = json!({
+            "version":"feature_state_machine.v1", "partitionBy":["symbol"], "orderBy":"timestamp",
+            "evaluation":{"trigger":"bar_close", "transitionPolicy":"first_match",
+                "assignments":"simultaneous", "nullConditionPolicy":"false"},
+            "marketClockContext":{"version":"bar_clock.v1","timezone":"America/New_York"},
+            "windows":{
+                "canTrade":{"expression":"not closed2025 and close > parameters.minimum"},
+                "closed2025":{"expression":"marketLocalDate == '2025-01-09' or marketLocalDate == '2025-11-27'"}
+            },
+            "parameters":{"minimum":100},
+            "machines":[{"id":"opening", "initialState":"idle", "transitions":[
+                {"id":"open", "from":"idle", "to":"armed", "when":"canTrade"}
+            ]}],
+            "exports":{"armed":"machine.opening.state == 'armed'"}
+        });
+        let mut machine = Machines::compile("ib", &config, &["close".to_owned()]).unwrap();
+        assert_eq!(machine.input_slots(), &BTreeSet::from([0]));
+        for (index, (stamp, closure, armed)) in [
+            ("2025-01-09T14:35:00Z", true, false),
+            ("2025-01-10T14:35:00Z", false, true),
+        ].into_iter().enumerate() {
+            let end = chrono::DateTime::parse_from_rfc3339(stamp).unwrap().timestamp();
+            let bar = Bar { start: end - 300, end, open: 101., high: 101., low: 101.,
+                close: 101., ny_close_second: 9 * 3600 + 35 * 60, volume: 1., source_flags: 0 };
+            let clock = Clock::new(bar, "MNQ", "5m").unwrap();
+            let mut row = vec![ScalarValue::Number(101.0)];
+            let trace = machine.step(&mut row, bar, &clock, index, None, true).unwrap();
+            assert_eq!(serde_json::to_value(&row[7..]).unwrap(), json!([!closure, closure, armed]));
+            assert_eq!(trace.len(), usize::from(armed));
+        }
+        config["windows"]["closed2025"] = json!("not canTrade");
+        let error = Machines::compile("ib", &config, &["close".to_owned()]).err().unwrap().to_string();
+        assert!(error.contains("DEPENDENCY_CYCLE"), "{error}");
+        config["windows"]["closed2025"] = json!("shift(close, 1) > 100");
+        let error = Machines::compile("ib", &config, &["close".to_owned()]).err().unwrap().to_string();
+        assert!(error.contains("UNSUPPORTED_EXPRESSION"), "{error}");
+    }
 
     #[test]
     fn state_machine_reads_legacy_scalar_variable_declarations() {
