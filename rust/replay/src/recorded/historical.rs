@@ -23,6 +23,9 @@ pub const PLAN_VERSION: &str = "ati-studio-historical-plan.v2";
 const MAX_PLAN_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_BATCH: usize = 8192;
 pub(super) const MAX_ROWS: usize = 2_000_000;
+// A dedicated minute POC context is consumed one batch at a time; its
+// retained bars are still subject to MAX_ROWS.
+const MAX_STREAMED_PRIOR_POC_ROWS: usize = MAX_ROWS * 5;
 pub(super) const BAR_BYTES: usize = 53;
 const GRAPH: &str = "82317208905ea353bf111bced44ff2e40c0221feb62ccc8a5e0e7224c1e714c0";
 const PRESENTATION_FIELDS: &[&str] = &[
@@ -465,6 +468,7 @@ pub(super) struct Bars<'a, R> {
     upper: i64,
     previous: Option<i64>,
     count: usize,
+    row_limit: usize,
     batch: Vec<u8>,
     index: usize,
     complete: bool,
@@ -499,7 +503,7 @@ impl Frame {
 impl<'a, R: Read> Bars<'a, R> {
     fn new(source: &'a mut R, step: i64, upper: i64) -> Self {
         Self {
-            source, step, upper, previous: None, count: 0, batch: Vec::new(), index: 0,
+            source, step, upper, previous: None, count: 0, row_limit: MAX_ROWS, batch: Vec::new(), index: 0,
             complete: false, preserve_close_aliases: false, tick_size: 0.25,owned_daily:false,expected_open:None,
             preserve_chart_fields: false,
         }
@@ -518,6 +522,10 @@ impl<'a, R: Read> Bars<'a, R> {
         Self { tick_size: 0.0, preserve_close_aliases: true, ..Self::new(source, step, upper) }
     }
 
+    fn prior_poc_context(source: &'a mut R, upper: i64) -> Self {
+        Self { row_limit: MAX_STREAMED_PRIOR_POC_ROWS, ..Self::context(source, 60, upper) }
+    }
+
     fn owned_daily(source:&'a mut R,upper:i64,tick_size:f64)->Self {
         Self {owned_daily:true,..Self::instrument(source,86_400,upper,tick_size)}
     }
@@ -532,7 +540,7 @@ impl<'a, R: Read> Bars<'a, R> {
                 }
                 return Ok(None);
             }
-            if rows > MAX_BATCH || self.count + rows > MAX_ROWS {
+            if rows > MAX_BATCH || self.count + rows > self.row_limit {
                 return Err(invalid("RUST_STUDIO_SOURCE_LIMIT"));
             }
             self.batch.resize(rows * item_bytes, 0);
@@ -988,7 +996,11 @@ fn bind_independent_sources(
                 buffered_primary = Some(frames);
             } else {
                 let upper = program.context_end((symbol, frame), end);
-                let rows = Bars::context(&mut *source, context_width, upper).collect::<Result<Arc<[_]>>>()?;
+                let rows = if program.can_compact_prior_poc_source((symbol, frame)) {
+                    plan.retain_prior_poc_bars(Bars::prior_poc_context(&mut *source, upper), MAX_ROWS)?
+                } else {
+                    Bars::context(&mut *source, context_width, upper).collect::<Result<Arc<[_]>>>()?
+                };
                 program.bind_context((symbol, frame), &rows);
             }
         }
@@ -1308,12 +1320,63 @@ mod tests {
 
     fn frame(bytes: &mut Vec<u8>, time: i64) {
         bytes.extend_from_slice(&1u32.to_le_bytes());
+        bar_bytes(bytes, time);
+    }
+
+    fn bar_bytes(bytes: &mut Vec<u8>, time: i64) {
         bytes.extend_from_slice(&time.to_le_bytes());
         bytes.extend_from_slice(&34_500i32.to_le_bytes());
         for value in [100.0f64, 101.0, 99.0, 100.25, 20.0] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.push(EXPLICIT_END | CLOSED);
+    }
+
+    #[test]
+    fn prior_poc_context_validates_over_two_million_raw_rows_under_retained_limit() {
+        struct MinuteWire {
+            next: usize,
+            count: usize,
+            batch: std::io::Cursor<Vec<u8>>,
+        }
+        impl Read for MinuteWire {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.batch.position() as usize == self.batch.get_ref().len() {
+                    let count = (self.count - self.next).min(MAX_BATCH);
+                    self.batch.set_position(0);
+                    let bytes = self.batch.get_mut();
+                    bytes.clear();
+                    bytes.extend_from_slice(&(count as u32).to_le_bytes());
+                    for index in self.next..self.next + count {
+                        bar_bytes(bytes, index as i64 * 60);
+                    }
+                    self.next += count;
+                }
+                self.batch.read(out)
+            }
+        }
+        let mut request: Value = serde_json::from_str(include_str!("studio/contracts/backtest-request.json")).unwrap();
+        request["risk"]["mode"] = json!("disabled");
+        request["risk"]["enabled"] = json!(false);
+        let upper = 2_125_960 * 60;
+        let plan: Plan = serde_json::from_value(json!({"schemaVersion":PLAN_VERSION,"kind":"backtest",
+            "runId":"prior-poc-test","start":0,"end":upper,"workflow":{},"request":request,
+            "reportOnly":true,"cashFeatureCalendar":[[60,180]]})).unwrap();
+        let (_, _, _, _, report) = prepare_single_clock(plan, 60, true).unwrap();
+        let wire = || MinuteWire { next:0, count:2_125_960, batch:std::io::Cursor::new(Vec::new()) };
+        let mut full = wire();
+        let ordinary = Bars::context(&mut full, 60, upper).last().unwrap().err().unwrap();
+        assert_eq!(ordinary.to_string(), "RUST_STUDIO_SOURCE_LIMIT");
+        let mut compact = wire();
+        let retained = report.retain_prior_poc_bars(Bars::prior_poc_context(&mut compact, upper), 4).unwrap();
+        assert_eq!(retained.iter().map(|bar| bar.start).collect::<Vec<_>>(), [0,60,120,180]);
+        assert_eq!(compact.next, compact.count);
+
+        let mut malformed = Vec::new();
+        for time in [0, 60, 120, 180, 240, 240] { frame(&mut malformed, time); }
+        let mut input = malformed.as_slice();
+        let invalid = report.retain_prior_poc_bars(Bars::prior_poc_context(&mut input, upper), 4);
+        assert_eq!(invalid.err().unwrap().to_string(), "RUST_STUDIO_BAR_INVALID");
     }
 
     #[test]

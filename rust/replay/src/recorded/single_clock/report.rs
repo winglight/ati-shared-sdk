@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap, fs::File, io::{BufWriter, Write}, path::Path,
+    collections::BTreeMap, fs::File, io::{BufWriter, Write}, path::Path, sync::Arc,
 };
 
 use chrono::DateTime;
@@ -504,6 +504,14 @@ impl Plan {
     }
 
     pub(in crate::recorded) fn tick_size(&self) -> f64 { self.execution.tick_size }
+
+    pub(in crate::recorded) fn retain_prior_poc_bars(
+        &self, bars: impl Iterator<Item = Result<Bar>>, limit: usize,
+    ) -> Result<Arc<[Bar]>> {
+        self.cash_feature_calendar.as_ref()
+            .ok_or_else(|| invalid("missing frozen US cash feature calendar"))?
+            .retain_prior_poc_bars(bars, limit)
+    }
 
     pub(in crate::recorded) fn risk_enabled(&self) -> bool {
         self.kind == "simulation" || self.request["risk"]["enabled"] == true

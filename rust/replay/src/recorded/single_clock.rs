@@ -2007,6 +2007,18 @@ impl<'workflow> Program<'workflow> {
         sources
     }
 
+    pub(super) fn can_compact_prior_poc_source(&self, key: asof::Source<'_>) -> bool {
+        key.1 == "1m"
+            && self.trend_guard.iter().flat_map(trend_guard::Guard::sources).all(|source| source != key)
+            && self.steps.iter().all(|step| match step {
+                FeatureStep::AsOf(join) => join.can_compact_prior_poc_source(key),
+                FeatureStep::MultiAssetAlign(join) => join.sources().all(|source| source != key),
+                FeatureStep::MarketRegime(classifier) => classifier.sources().all(|source| source != key),
+                FeatureStep::VolumeProfile(profile) => profile.source() != Some(key),
+                _ => true,
+            })
+    }
+
     pub(super) fn context_end(&self, key: asof::Source<'_>, final_label: i64) -> i64 {
         let uses_distribution = self.steps.iter().any(|step| matches!(step,
             FeatureStep::VolumeProfile(profile) if profile.source() == Some(key)));
