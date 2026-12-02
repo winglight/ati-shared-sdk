@@ -7,6 +7,17 @@ from collections.abc import Mapping
 from typing import Any
 
 
+def numeric_trend_direction(value: Any) -> str | None:
+    """Decode the signed trend states emitted by TrendTracker."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    if value in (1, 2):
+        return "long"
+    if value in (-1, -2):
+        return "short"
+    return None
+
+
 def market_regime_filter_enabled(config: Mapping[str, Any]) -> bool:
     """Legacy Trend Guardrails switch for higher-timeframe entry alignment.
 

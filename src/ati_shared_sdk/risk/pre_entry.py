@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Mapping, Sequence
 
 from ati_shared_sdk.common.risk_semantics import MtfAlignmentResult, evaluate_mtf_alignment, market_regime_filter_enabled
+from ati_shared_sdk.common.risk_semantics.pre_entry import numeric_trend_direction
 
 DEFAULT_SCORE_WEIGHTS: dict[str, float] = {
     "trend_alignment": 0.30,
@@ -105,8 +106,9 @@ def _resolve_action_from_decision(decision: Mapping[str, Any]) -> str | None:
 
 
 def _resolve_bias(latest: Mapping[str, Any]) -> str | None:
-    explicit = _normalize_side(
-        latest.get("trend")
+    trend = latest.get("trend")
+    explicit = numeric_trend_direction(trend) or _normalize_side(
+        trend
         or latest.get("trendBias")
         or latest.get("bias")
         or latest.get("direction")

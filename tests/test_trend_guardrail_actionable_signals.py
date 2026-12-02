@@ -5,6 +5,51 @@ from copy import deepcopy
 import pytest
 
 from ati_shared_sdk.common.workflow_runtime.workflow_engine import StrategyStudioWorkflowEngine
+from ati_shared_sdk.risk.pre_entry import evaluate_pre_entry_trend_risk
+
+
+@pytest.mark.parametrize(('action', 'bias', 'trend'), [
+    ('BUY', 'long', 1), ('BUY', 'long', 2),
+    ('SELL', 'short', -1), ('SELL', 'short', -2),
+])
+@pytest.mark.parametrize('alignment', ['aligned', 'primary_conflict', 'higher_conflict'])
+def test_numeric_trendtracker_direction_reaches_the_runtime_batch(action, bias, trend, alignment):
+    opposite_bias = {'long': 'short', 'short': 'long'}[bias]
+    primary_bias = opposite_bias if alignment == 'primary_conflict' else bias
+    entry = dict(action=action, side=action, trend=-trend if alignment == 'primary_conflict' else trend, symbol='MNQ',
+                 timestamp='2026-12-01T15:55:00Z', price=27445.75, hma=27285.31, adx=23.49)
+    decision = {'data': entry, 'runtimeSignals': [entry], 'latestSignal': entry}
+    second_bias = opposite_bias if alignment == 'higher_conflict' else bias
+    confirming = [{'data': {'latest': {'direction': side}}} for side in (bias, second_bias)]
+    config = {'requireMtfAlignment': True, 'blockOnMissingHtf': True,
+              'allowThreshold': 0.7, 'degradeThreshold': 0.5}
+    expected = 'allow' if alignment == 'aligned' else 'block'
+
+    async def run():
+        engine = StrategyStudioWorkflowEngine()
+        guarded = await engine.debug_node(
+            node_type='risk.trend_guardrails', runtime_mode='live', config=config,
+            resolved_inputs={'decision': decision, 'featuresList': confirming},
+        )
+        assert guarded.status == 'completed', guarded.error
+        risk = guarded.output['data']['preEntryRisk']
+        assert risk['diagnostics']['primaryBias'] == primary_bias
+        assert risk['decision'] == expected
+        batch = await engine.debug_node(
+            node_type='execution.trade_signal_batch', runtime_mode='live',
+            resolved_inputs={'decision': guarded.output['data']},
+        )
+        assert batch.status == 'completed', batch.error
+        assert [signal['action'] for signal in batch.output['runtimeSignals']] == (
+            [action] if alignment == 'aligned' else []
+        )
+
+    asyncio.run(run())
+    public = evaluate_pre_entry_trend_risk(
+        decision=decision, features={'latest': entry}, trend_features=confirming, config=config,
+    )
+    assert public.diagnostics['primaryBias'] == primary_bias
+    assert public.decision == expected
 
 
 @pytest.mark.parametrize('mode', ['live', 'paper', 'realtime', 'research', 'replay'])
