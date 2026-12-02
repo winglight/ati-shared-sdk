@@ -48,9 +48,11 @@ class OptionServiceHttpClient:
         return OptionDomainError(error["code"], error["message"], status=status,
             next_action=error.get("next_action") if isinstance(error.get("next_action"), str) else None)
 
-    async def _response(self, path, target, body=None, *, expected_status=200, query_params=None, timeout=None):
+    async def _response(self, path, target, body=None, *, expected_status=200, query_params=None, timeout=None, accept=None):
         path = await self._path(path)
         headers = {"Authorization": "Bearer " + self._token, "Content-Type": "application/json"}
+        if accept is not None:
+            headers["Accept"] = accept
         try:
             if body is not None:
                 response = await self._client.post(path, content=canonical_bytes(body), headers=headers, timeout=self._timeout if timeout is None else timeout, follow_redirects=False)

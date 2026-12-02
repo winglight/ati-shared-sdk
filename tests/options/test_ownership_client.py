@@ -109,3 +109,27 @@ def test_order_identity_transport_retains_exact_scope_and_rejects_foreign_echo()
             with pytest.raises(OptionDomainError, match='ORDER_IDENTITY_RESPONSE_INVALID'):
                 await client.order_identity(query)
     asyncio.run(scenario())
+
+
+def test_research_history_accepts_an_older_orders_peer_on_the_same_request():
+    from ati_shared_sdk.common.options.protection import ProtectionOrdersQuery
+    from ati_shared_sdk.common.options.research_evidence import RESEARCH_GROUP_HISTORY_MEDIA_TYPE
+
+    async def scenario():
+        query = ProtectionOrdersQuery(context=TARGET, protection_session_id='session', basket_id='basket',
+                                      round_id='round', plan_hash='a'*64)
+        ownership = dict(query=query.model_dump(mode='json'), ownership=EVIDENCE.model_dump(mode='json'),
+                         financial_sequence=0, raw_sequence=0, groups=[], lots=[])
+        evidence = dict(protection=dict(ownership, checkpoint=digest(ownership)), fills=[], fee_revisions=[])
+        calls = []
+        def handle(request):
+            calls.append(request.headers['accept'])
+            assert request.url.path == '/internal/options/v1/order-groups/research-snapshot'
+            assert request.content == canonical_bytes(query.model_dump(mode='json'))
+            return httpx.Response(200, content=canonical_bytes(dict(evidence, checkpoint=digest(evidence))))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url='http://orders') as http:
+            client = OptionOrdersClient('http://orders', service_token='o'*32, client=http)
+            assert not (await client.research_snapshot(query, include_group_history=True)).group_history
+            assert not (await client.research_snapshot(query)).group_history
+        assert calls == [RESEARCH_GROUP_HISTORY_MEDIA_TYPE, '*/*']
+    asyncio.run(scenario())

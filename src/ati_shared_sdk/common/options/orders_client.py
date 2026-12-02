@@ -61,11 +61,12 @@ class OptionOrdersClient(OptionServiceHttpClient):
             raise OptionDomainError('DELIVERY_PAGE_INVALID','Orders returned a malformed delivery page.',status=502) from exc
         return result
 
-    async def research_snapshot(self, query):
-        from .research_evidence import ResearchRoundEvidence
+    async def research_snapshot(self, query, *, include_group_history=False):
+        from .research_evidence import RESEARCH_GROUP_HISTORY_MEDIA_TYPE, ResearchRoundEvidence
         query = ProtectionOrdersQuery.model_validate(query.model_dump(mode="json"))
         result = ResearchRoundEvidence.model_validate(await self._response(
-            "/internal/options/v1/order-groups/research-snapshot", query.context, query.model_dump(mode="json")))
+            "/internal/options/v1/order-groups/research-snapshot", query.context, query.model_dump(mode="json"),
+            **({"accept":RESEARCH_GROUP_HISTORY_MEDIA_TYPE} if include_group_history else {})))
         require(result.protection.query == query, "RESEARCH_EVIDENCE_CHANGED", "Orders returned another research round.")
         return result
 

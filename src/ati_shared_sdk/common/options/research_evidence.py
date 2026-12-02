@@ -3,7 +3,7 @@
 from pydantic import Field, model_validator, model_serializer
 
 from .account_evidence import EvidenceModel, Hash, Identifier
-from .canonical import digest
+from .canonical import digest, utc_datetime
 from .errors import require
 from .execution_identity import option_execution_key
 from .models import FeeRevision, Fill
@@ -12,6 +12,9 @@ from .ownership import owned_lot_id
 from .protection import ProtectionOrdersEvidence
 from .delivery_lots import OwnedDeliveryLot
 from .round_cashflows import RoundLifecycleEffect, DeliveryExitFacts
+
+
+RESEARCH_GROUP_HISTORY_MEDIA_TYPE = 'application/vnd.ati.options.research-with-group-history+json'
 
 
 class ExternalOptionClose(EvidenceModel):
@@ -24,6 +27,22 @@ class ExternalOptionClose(EvidenceModel):
     execution: LegExecutionFact
 
 
+class ResearchGroupHistory(EvidenceModel):
+    group_id: Identifier
+    created_at: str
+    terminal_at: str | None = None
+    unsent_reason: Identifier | None = None
+
+    @model_validator(mode="after")
+    def clocks(self):
+        utc_datetime(self.created_at)
+        if self.terminal_at is not None:
+            utc_datetime(self.terminal_at)
+        require(self.unsent_reason is None or self.terminal_at is not None,
+                "RESEARCH_GROUP_HISTORY_INVALID", "An unsent cancellation needs its original timestamp.")
+        return self
+
+
 class ResearchRoundEvidence(EvidenceModel):
     protection: ProtectionOrdersEvidence
     fills: list[Fill] = Field(max_length=10000)
@@ -32,12 +51,13 @@ class ResearchRoundEvidence(EvidenceModel):
     delivery_lots: list[OwnedDeliveryLot] = Field(default_factory=list, max_length=10000)
     delivery_exits: list[DeliveryExitFacts] = Field(default_factory=list, max_length=10000)
     external_closes: list[ExternalOptionClose] = Field(default_factory=list, max_length=10000)
+    group_history: list[ResearchGroupHistory] = Field(default_factory=list, max_length=10000)
     checkpoint: Hash
 
     @model_serializer(mode='wrap')
     def retain_existing_wire(self, handler):
         value = handler(self)
-        for key in ('lifecycle_effects', 'delivery_lots', 'delivery_exits', 'external_closes'):
+        for key in ('lifecycle_effects', 'delivery_lots', 'delivery_exits', 'external_closes', 'group_history'):
             if not value[key]:
                 value.pop(key)
         return value
@@ -47,6 +67,9 @@ class ResearchRoundEvidence(EvidenceModel):
         body = self.model_dump(mode="json", exclude={"checkpoint"})
         require(self.checkpoint == digest(body), "RESEARCH_EVIDENCE_CHANGED", "Research evidence differs from its checkpoint.")
         groups = {item.order_group.order_group_id: item.order_group for item in self.protection.groups}
+        history_ids = {item.group_id for item in self.group_history}
+        require(len(history_ids) == len(self.group_history) and history_ids <= groups.keys(),
+                "RESEARCH_GROUP_HISTORY_INVALID", "History belongs to the exact retained order groups.")
         identities = set()
         for fill in self.fills:
             group = groups.get(fill.order_group_id)
