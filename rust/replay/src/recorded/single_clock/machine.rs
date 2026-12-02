@@ -32,10 +32,17 @@ struct Config {
 struct Definition {
     id: String,
     initial_state: String,
-    variables: BTreeMap<String, Variable>,
+    variables: BTreeMap<String, VariableDeclaration>,
     #[serde(default)]
     stores: BTreeMap<String, Value>,
     transitions: Vec<TransitionDefinition>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum VariableDeclaration {
+    Typed(Variable),
+    Shorthand(ScalarValue),
 }
 
 #[derive(Deserialize)]
@@ -44,6 +51,22 @@ struct Variable {
     #[serde(rename = "type")]
     kind: String,
     initial: ScalarValue,
+}
+
+impl VariableDeclaration {
+    fn initial(&self) -> Result<ScalarValue> {
+        let value = match self {
+            Self::Typed(variable) if matches!((&variable.initial, variable.kind.as_str()),
+                (ScalarValue::Null, "number" | "boolean" | "string")
+                | (ScalarValue::Number(_), "number")
+                | (ScalarValue::Bool(_), "boolean")
+                | (ScalarValue::Text(_), "string")) => &variable.initial,
+            Self::Shorthand(value @ (ScalarValue::Null | ScalarValue::Number(_)
+                | ScalarValue::Bool(_) | ScalarValue::Text(_))) => value,
+            _ => return Err(invalid("unsupported state machine variable type or initial value")),
+        };
+        Ok(value.clone())
+    }
 }
 
 #[derive(Deserialize)]
@@ -157,18 +180,7 @@ impl Machines {
             let fields: Vec<_> = machine.variables.keys().map(String::as_str).collect();
             let mut local_names = fields.clone();
             local_names.extend(global_names.iter().copied());
-            let mut variables = Vec::new();
-            for variable in machine.variables.values() {
-                if !matches!((&variable.initial, variable.kind.as_str()),
-                    (ScalarValue::Null, "number" | "boolean" | "string")
-                    | (ScalarValue::Number(_), "number")
-                    | (ScalarValue::Bool(_), "boolean")
-                    | (ScalarValue::Text(_), "string"))
-                {
-                    return Err(invalid("unsupported state machine variable type or initial value"));
-                }
-                variables.push(variable.initial.clone());
-            }
+            let variables = machine.variables.values().map(VariableDeclaration::initial).collect::<Result<_>>()?;
             let mut definitions = machine.transitions;
             definitions.sort_by_key(|transition| std::cmp::Reverse(transition.priority));
             let mut transitions = Vec::new();
@@ -199,7 +211,8 @@ impl Machines {
             }
             #[cfg(feature = "studio-script")]
             let variable_names = machine.variables.keys().map(|name| {
-                let initial = &raw_variables[name]["initial"];
+                let declaration = &raw_variables[name];
+                let initial = if declaration.is_object() { &declaration["initial"] } else { declaration };
                 (name.clone(), initial.is_i64() || initial.is_u64())
             }).collect();
             programs.push(Machine { id: machine.id, state: machine.initial_state, variables, transitions, sequence: 0, age:0,
@@ -338,4 +351,31 @@ fn compile_expression(source: &str, inputs: &[&str]) -> Result<ScalarFormula> {
         return Err(invalid("unsupported state machine expression"));
     }
     Ok(formula)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn state_machine_reads_legacy_scalar_variable_declarations() {
+        let mut config = json!({
+            "version":"feature_state_machine.v1", "partitionBy":["symbol"], "orderBy":"timestamp",
+            "evaluation":{"trigger":"bar_close", "transitionPolicy":"first_match",
+                "assignments":"simultaneous", "nullConditionPolicy":"false"},
+            "machines":[{"id":"poc", "initialState":"idle", "transitions":[],
+                "variables":{"priorPoc":null, "armed":false, "entries":2,
+                    "typed":{"type":"string", "initial":"ready"}}}],
+            "exports":{}
+        });
+        let compiled = Machines::compile(&config, &[]).unwrap();
+        let variables = &compiled.machines[0].variables;
+        assert_eq!(serde_json::to_value(variables).unwrap(), json!([false, 2.0, null, "ready"]));
+        #[cfg(feature = "studio-script")]
+        assert_eq!(compiled.machines[0].variable_names[1], ("entries".to_owned(), true));
+
+        config["machines"][0]["variables"]["typed"] = json!({"type":"number", "initial":"bad"});
+        assert!(Machines::compile(&config, &[]).is_err());
+    }
 }
