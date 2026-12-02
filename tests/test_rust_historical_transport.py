@@ -2,6 +2,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import json
 from struct import Struct
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pyarrow as pa
@@ -11,7 +12,7 @@ from pydantic import BaseModel, Field
 from ati_shared_sdk.common.market_data.historical_bar_columns import HistoricalBarColumns
 from ati_shared_sdk.common.market_data.read_semantics import BAR_CONTEXT_SOURCE_FIELDS, BAR_READ_SEMANTICS_VERSION, BAR_TIMING_FIELDS
 from ati_shared_sdk.common.market_data.references import MarketDataReferenceError, StudioMarketDataReferenceReader, encode_reference_locator
-from ati_shared_sdk.common.rust_historical import _encode_columns, _encode_plan, _pack_plan, _read_report, _write_series
+from ati_shared_sdk.common.rust_historical import _encode_columns, _encode_plan, _pack_plan, _read_report, _write_series, run_historical_studio
 
 
 def columns(*labels: datetime, null_price: bool = False) -> HistoricalBarColumns:
@@ -85,6 +86,40 @@ def test_plan_retains_long_context_publication_receipts():
     packed = _pack_plan(plan)
     assert Struct("<I").unpack_from(packed)[0] == len(packed) - 4 > 512 * 1024
     assert json.loads(packed[4:]) == plan
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("closed", "stderr", "return_code", "error_type", "message"), [
+    (True, b"RUST_STUDIO_BAR_INVALID\n", 1, ValueError, "RUST_STUDIO_BAR_INVALID"),
+    (True, b"", -9, ValueError, "RUST_STUDIO_PROCESS_FAILED: exitCode=-9"),
+    (False, b"", 1, RuntimeError, "the handler is closed"),
+])
+async def test_native_transport_preserves_child_failure_when_uvloop_pipe_closes(
+    monkeypatch, tmp_path, closed, stderr, return_code, error_type, message,
+):
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+
+    async def bars(_timeframe):
+        yield columns(start)
+
+    writer = Mock(drain=AsyncMock(), is_closing=Mock(return_value=closed))
+    writer.write.side_effect = [None, RuntimeError("the handler is closed")]
+    process = SimpleNamespace(
+        stdin=writer,
+        stdout=Mock(readline=AsyncMock(return_value=b"READY 5m\n")),
+        stderr=Mock(read=AsyncMock(return_value=stderr)),
+        wait=AsyncMock(return_value=return_code),
+        returncode=return_code,
+    )
+    monkeypatch.setattr("asyncio.create_subprocess_exec", AsyncMock(return_value=process))
+
+    with pytest.raises(error_type, match=message):
+        await run_historical_studio(
+            tmp_path / "native", tmp_path / "report", kind="backtest", run_id="transport-test",
+            workflow={}, request={"symbols": ["MNQ"], "timeframe": "5m"},
+            start=start, end=start + timedelta(days=1), read_batches=bars,
+        )
+    process.wait.assert_awaited()
 
 
 @pytest.mark.asyncio

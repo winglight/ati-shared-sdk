@@ -278,6 +278,16 @@ def _encode_columns(batch: HistoricalBarColumns, width: int, flags: int = 0) -> 
     return _LENGTH.pack(len(batch)) + packet.tobytes()
 
 
+def _write_native_input(writer: asyncio.StreamWriter, payload: bytes | bytearray) -> None:
+    try:
+        writer.write(payload)
+    except RuntimeError as error:
+        # uvloop can discover a closed subprocess pipe before drain() runs.
+        if not writer.is_closing():
+            raise
+        raise BrokenPipeError("Native replay input pipe is closed") from error
+
+
 async def _write_series(writer, bars, width, *, preserve_close_aliases, named_source=None, columnar_flag=0,
                         daily_clock=None, chart_start=None, protection_volume=False):
     previous_hour = None
@@ -291,7 +301,7 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
             if isinstance(batch, HistoricalBarColumns):
                 if daily_clock is not None:
                     raise ValueError("daily_clock_receipt_columns_required")
-                writer.write(_encode_columns(batch, width, columnar_flag))
+                _write_native_input(writer, _encode_columns(batch, width, columnar_flag))
                 await writer.drain()
                 continue
             packet = bytearray(_LENGTH.size + len(batch) * item_size)
@@ -349,12 +359,12 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
                     packet, start, label, seconds,
                     row["open"], row["high"], row["low"], row["close"], row["volume"], flags,
                 )
-            writer.write(packet)
+            _write_native_input(writer, packet)
             if evidence_rows:
                 # Optional row evidence follows the fixed-width batch.
-                writer.write(evidence_rows)
+                _write_native_input(writer, evidence_rows)
             await writer.drain()
-    writer.write(_LENGTH.pack(0))
+    _write_native_input(writer, _LENGTH.pack(0))
     await writer.drain()
 
 
@@ -844,7 +854,7 @@ async def run_historical_studio(
     stderr = asyncio.create_task(process.stderr.read())
     header = b""
     try:
-        process.stdin.write(plan)
+        _write_native_input(process.stdin, plan)
         await process.stdin.drain()
         header = await process.stdout.readline()
         arrow = None
@@ -853,7 +863,7 @@ async def run_historical_studio(
             if not header.startswith(prefix):
                 if not header or header.startswith(b"CPU_SECONDS "):
                     await process.wait()
-                    raise _failure(await stderr)
+                    raise _failure(await stderr, process.returncode)
                 raise ValueError("RUST_STUDIO_UNEXPECTED_ARROW_RECEIPT")
             order = _named_sources(header, prefix, (request["symbols"][0], request["timeframe"]))
             arrow = prepare_arrow(order)
@@ -863,7 +873,7 @@ async def run_historical_studio(
                 if arrow.redis_socket is not None:
                     descriptor["redisSocket"] = str(arrow.redis_socket)
                     descriptor["ttlSeconds"] = arrow.ttl_seconds
-            process.stdin.write(_pack_plan(descriptor))
+            _write_native_input(process.stdin, _pack_plan(descriptor))
             await process.stdin.drain()
             header = await process.stdout.readline()
         requested_frame = request.get("timeframe")
@@ -874,8 +884,8 @@ async def run_historical_studio(
             if arrow.redis_socket is None:
                 async with aclosing(arrow.payloads()) as chunks:
                     async for payload in chunks:
-                        process.stdin.write(_LENGTH.pack(len(payload)))
-                        process.stdin.write(payload)
+                        _write_native_input(process.stdin, _LENGTH.pack(len(payload)))
+                        _write_native_input(process.stdin, payload)
                         await process.stdin.drain()
             frames = ()
         elif header.startswith(named_prefix):
@@ -900,7 +910,7 @@ async def run_historical_studio(
             frames = (single_frame,)
         elif not header or header.startswith(b"CPU_SECONDS "):
             await process.wait()
-            raise _failure(await stderr)
+            raise _failure(await stderr, process.returncode)
         else:
             raise ValueError("RUST_STUDIO_UNEXPECTED_READY_RECEIPT")
         for timeframe, width in frames:
@@ -911,11 +921,11 @@ async def run_historical_studio(
             # Keep original request bytes with the full report without adding
             # them to the bounded execution-plan header.
             for offset in range(0, len(uploaded_bars), 64 * 1024):
-                process.stdin.write(uploaded_bars[offset:offset + 64 * 1024])
+                _write_native_input(process.stdin, uploaded_bars[offset:offset + 64 * 1024])
                 await process.stdin.drain()
         process.stdin.close()
         if await process.wait() != 0:
-            raise _failure(await stderr)
+            raise _failure(await stderr, process.returncode)
         if arrow is not None and arrow.redis_socket is None:
             await arrow.renew()
         report = await asyncio.to_thread(_read_report, output, run_id, report_decoder)
@@ -958,7 +968,7 @@ async def run_historical_studio(
         return report
     except (BrokenPipeError, ConnectionResetError) as error:
         await process.wait()
-        raise _failure(await stderr) from error
+        raise _failure(await stderr, process.returncode) from error
     finally:
         process.stdin.close()
         cpu_at_interrupt = 0.0
@@ -997,12 +1007,12 @@ async def run_prepared_portfolio(
     )
     stderr = asyncio.create_task(process.stderr.read())
     try:
-        process.stdin.write(packet)
+        _write_native_input(process.stdin, packet)
         await process.stdin.drain()
         header = await process.stdout.readline()
         if not header or header.startswith(b"CPU_SECONDS "):
             await process.wait()
-            raise _failure(await stderr)
+            raise _failure(await stderr, process.returncode)
         if json.loads(header) != {"schema": PREPARED_PORTFOLIO_PLAN_VERSION, "sources": [list(pair) for pair in pairs]}:
             raise ValueError("RUST_PORTFOLIO_SOURCE_RECEIPT_MISMATCH")
         chart_start = plan["start"] if plan.get("studioBacktest") is not None else None
@@ -1012,14 +1022,14 @@ async def run_prepared_portfolio(
                                 chart_start=chart_start if (symbol, timeframe) in traded else None)
         process.stdin.close()
         if await process.wait() != 0:
-            raise _failure(await stderr)
+            raise _failure(await stderr, process.returncode)
         report = await asyncio.to_thread(_decode_portfolio_report, output)
         if report["schema"] != "ati-prepared-shared-account-report.v1" or report["symbols"] != [symbol for symbol, _ in traded]:
             raise ValueError("RUST_PORTFOLIO_REPORT_IDENTITY_MISMATCH")
         return report
     except (BrokenPipeError, ConnectionResetError) as error:
         await process.wait()
-        raise _failure(await stderr) from error
+        raise _failure(await stderr, process.returncode) from error
     finally:
         process.stdin.close()
         sampled = 0.0
@@ -1054,9 +1064,10 @@ def _running_cpu_seconds(pid: int) -> float:
         return 0.0
 
 
-def _failure(stderr: bytes) -> ValueError:
+def _failure(stderr: bytes, return_code: int | None = None) -> ValueError:
     detail = stderr.decode(errors="replace").strip()[:512]
-    return ValueError(detail or "RUST_STUDIO_PROCESS_FAILED")
+    fallback = "RUST_STUDIO_PROCESS_FAILED" if return_code is None else f"RUST_STUDIO_PROCESS_FAILED: exitCode={return_code}"
+    return ValueError(detail or fallback)
 
 
 def _decode_portfolio_report(output: Path) -> dict[str, Any]:
