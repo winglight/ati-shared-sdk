@@ -136,7 +136,7 @@ impl<'a> Definition<'a> {
         let branches = self.branches.into_iter().map(|branch| {
             let mut names = fields.to_vec();
             let machine = branch.machine.map(|(node,config)| -> Result<_> {
-                let machine = Machines::compile(config,&names)?;
+                let machine = Machines::compile(node,config,&names)?;
                 names.extend(machine.context_fields().map(str::to_owned));
                 let first_export = names.len();
                 names.extend(machine.export_names().map(str::to_owned));

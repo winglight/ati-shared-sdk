@@ -1518,7 +1518,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     for stage in stages.into_iter().rev() {
         steps.push(match stage {
             FeatureStage::Machine(id, config) => {
-                let machine = Machines::compile(config, &names)?;
+                let machine = Machines::compile(id, config, &names)?;
                 if let Some(FeatureStep::Feedback(projection)) = steps.last() {
                     warmup = steps.len() == 1 && projection.supports_warmup(machine.input_slots());
                 }

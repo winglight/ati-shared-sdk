@@ -32,40 +32,41 @@ struct Config {
 struct Definition {
     id: String,
     initial_state: String,
-    variables: BTreeMap<String, VariableDeclaration>,
+    #[serde(default)]
+    variables: BTreeMap<String, Value>,
     #[serde(default)]
     stores: BTreeMap<String, Value>,
     transitions: Vec<TransitionDefinition>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum VariableDeclaration {
-    Typed(Variable),
-    Shorthand(ScalarValue),
+fn pointer_segment(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Variable {
-    #[serde(rename = "type")]
-    kind: String,
-    initial: ScalarValue,
-}
-
-impl VariableDeclaration {
-    fn initial(&self) -> Result<ScalarValue> {
-        let value = match self {
-            Self::Typed(variable) if matches!((&variable.initial, variable.kind.as_str()),
-                (ScalarValue::Null, "number" | "boolean" | "string")
-                | (ScalarValue::Number(_), "number")
-                | (ScalarValue::Bool(_), "boolean")
-                | (ScalarValue::Text(_), "string")) => &variable.initial,
-            Self::Shorthand(value @ (ScalarValue::Null | ScalarValue::Number(_)
-                | ScalarValue::Bool(_) | ScalarValue::Text(_))) => value,
-            _ => return Err(invalid("unsupported state machine variable type or initial value")),
-        };
-        Ok(value.clone())
+fn variable_initial(node_id: &str, machine_index: usize, name: &str, declaration: &Value) -> Result<ScalarValue> {
+    let error = |suffix: &str, reason: &str| invalid(format!("STATE_MACHINE_VARIABLE_INVALID: {}", serde_json::json!({
+        "nodeId": node_id,
+        "fieldPath": format!("/config/machines/{machine_index}/variables/{}{suffix}", pointer_segment(name)),
+        "reason": reason,
+    })));
+    let (initial, kind, suffix) = if let Some(fields) = declaration.as_object() {
+        if let Some(field) = fields.keys().find(|field| !matches!(field.as_str(), "type" | "initial")) {
+            return Err(error(&format!("/{}", pointer_segment(field)), "UNKNOWN_FIELD"));
+        }
+        let kind = fields.get("type").ok_or_else(|| error("/type", "REQUIRED"))?;
+        let kind = kind.as_str().filter(|kind| matches!(*kind, "number" | "boolean" | "string"))
+            .ok_or_else(|| error("/type", "INVALID_TYPE"))?;
+        (fields.get("initial").unwrap_or(&Value::Null), Some(kind), "/initial")
+    } else {
+        (declaration, None, "")
+    };
+    match (initial, kind) {
+        (Value::Null, _) => Ok(ScalarValue::Null),
+        (Value::Number(value), None | Some("number")) => value.as_f64().map(ScalarValue::Number)
+            .ok_or_else(|| error(suffix, "INVALID_INITIAL")),
+        (Value::Bool(value), None | Some("boolean")) => Ok(ScalarValue::Bool(*value)),
+        (Value::String(value), None | Some("string")) => Ok(ScalarValue::Text(value.clone())),
+        _ => Err(error(suffix, "INVALID_INITIAL")),
     }
 }
 
@@ -125,7 +126,7 @@ pub(super) struct Machines {
 }
 
 impl Machines {
-    pub(super) fn compile(config: &Value, features: &[String]) -> Result<Self> {
+    pub(super) fn compile(node_id: &str, config: &Value, features: &[String]) -> Result<Self> {
         let Config {
             version, partition_by, order_by, evaluation, parameters, machines, exports, market_clock_context,
             execution_position_context,
@@ -173,14 +174,14 @@ impl Machines {
             .chain(parameter_names.iter().chain(&machine_fields).map(String::as_str)).collect();
         let mut programs = Vec::new();
         let mut input_slots = BTreeSet::new();
-        for machine in machines {
-            #[cfg(feature = "studio-script")]
-            let raw_variables = &config["machines"][programs.len()]["variables"];
+        for (machine_index, machine) in machines.into_iter().enumerate() {
             let mut transition_ids = BTreeSet::new();
             let fields: Vec<_> = machine.variables.keys().map(String::as_str).collect();
             let mut local_names = fields.clone();
             local_names.extend(global_names.iter().copied());
-            let variables = machine.variables.values().map(VariableDeclaration::initial).collect::<Result<_>>()?;
+            let variables = machine.variables.iter()
+                .map(|(name, declaration)| variable_initial(node_id, machine_index, name, declaration))
+                .collect::<Result<_>>()?;
             let mut definitions = machine.transitions;
             definitions.sort_by_key(|transition| std::cmp::Reverse(transition.priority));
             let mut transitions = Vec::new();
@@ -210,8 +211,7 @@ impl Machines {
                 transitions.push(Transition { id: transition.id.clone(), from, to: transition.to.clone(), when, assignments });
             }
             #[cfg(feature = "studio-script")]
-            let variable_names = machine.variables.keys().map(|name| {
-                let declaration = &raw_variables[name];
+            let variable_names = machine.variables.iter().map(|(name, declaration)| {
                 let initial = if declaration.is_object() { &declaration["initial"] } else { declaration };
                 (name.clone(), initial.is_i64() || initial.is_u64())
             }).collect();
@@ -364,18 +364,32 @@ mod tests {
             "version":"feature_state_machine.v1", "partitionBy":["symbol"], "orderBy":"timestamp",
             "evaluation":{"trigger":"bar_close", "transitionPolicy":"first_match",
                 "assignments":"simultaneous", "nullConditionPolicy":"false"},
-            "machines":[{"id":"poc", "initialState":"idle", "transitions":[],
-                "variables":{"priorPoc":null, "armed":false, "entries":2,
-                    "typed":{"type":"string", "initial":"ready"}}}],
+            "machines":[{"id":"reclaim", "initialState":"idle", "transitions":[],
+                "variables":{"exitBar":null, "frozenStop":null, "frozenTarget":null, "signalBar":null,
+                    "armed":false, "entries":2, "optional":{"type":"number"},
+                    "typed":{"type":"string", "initial":"ready"}}},
+                {"id":"no_variables", "initialState":"idle", "transitions":[]}],
             "exports":{}
         });
-        let compiled = Machines::compile(&config, &[]).unwrap();
+        let compiled = Machines::compile("daily_lifecycle", &config, &[]).unwrap();
         let variables = &compiled.machines[0].variables;
-        assert_eq!(serde_json::to_value(variables).unwrap(), json!([false, 2.0, null, "ready"]));
+        assert_eq!(serde_json::to_value(variables).unwrap(), json!([false, 2.0, null, null, null, null, null, "ready"]));
+        assert!(compiled.machines[1].variables.is_empty());
         #[cfg(feature = "studio-script")]
         assert_eq!(compiled.machines[0].variable_names[1], ("entries".to_owned(), true));
 
-        config["machines"][0]["variables"]["typed"] = json!({"type":"number", "initial":"bad"});
-        assert!(Machines::compile(&config, &[]).is_err());
+        for (declaration, suffix, reason) in [
+            (json!({"initial":null}), "/type", "REQUIRED"),
+            (json!({"type":null}), "/type", "INVALID_TYPE"),
+            (json!({"type":"number", "initial":"bad"}), "/initial", "INVALID_INITIAL"),
+            (json!({"type":"number", "unexpected":true}), "/unexpected", "UNKNOWN_FIELD"),
+            (json!([]), "", "INVALID_INITIAL"),
+        ] {
+            config["machines"][0]["variables"]["typed~/value"] = declaration;
+            let failure = Machines::compile("daily_lifecycle", &config, &[]).err().unwrap().to_string();
+            let diagnostic: Value = serde_json::from_str(failure.strip_prefix("STATE_MACHINE_VARIABLE_INVALID: ").unwrap()).unwrap();
+            assert_eq!(diagnostic, json!({"nodeId":"daily_lifecycle", "reason":reason,
+                "fieldPath":format!("/config/machines/0/variables/typed~0~1value{suffix}")}));
+        }
     }
 }
