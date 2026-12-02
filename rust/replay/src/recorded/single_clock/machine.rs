@@ -197,6 +197,7 @@ impl Machines {
                 let assignments: Vec<_> = transition.set.iter().map(|(name, source)| {
                     let source = match source {
                         Value::String(value) => value.clone(),
+                        Value::Null => "None".into(),
                         Value::Bool(true) => "True".into(),
                         Value::Bool(false) => "False".into(),
                         Value::Number(number) => number.to_string(),
@@ -364,7 +365,9 @@ mod tests {
             "version":"feature_state_machine.v1", "partitionBy":["symbol"], "orderBy":"timestamp",
             "evaluation":{"trigger":"bar_close", "transitionPolicy":"first_match",
                 "assignments":"simultaneous", "nullConditionPolicy":"false"},
-            "machines":[{"id":"reclaim", "initialState":"idle", "transitions":[],
+            "machines":[{"id":"reclaim", "initialState":"idle",
+                "transitions":[{"id":"reset_for_new_day", "from":"idle", "to":"idle", "when":"True",
+                    "set":{"exitBar":null, "frozenStop":null, "frozenTarget":null, "signalBar":null}}],
                 "variables":{"exitBar":null, "frozenStop":null, "frozenTarget":null, "signalBar":null,
                     "armed":false, "entries":2, "optional":{"type":"number"},
                     "typed":{"type":"string", "initial":"ready"}}},
@@ -374,6 +377,11 @@ mod tests {
         let compiled = Machines::compile("daily_lifecycle", &config, &[]).unwrap();
         let variables = &compiled.machines[0].variables;
         assert_eq!(serde_json::to_value(variables).unwrap(), json!([false, 2.0, null, null, null, null, null, "ready"]));
+        let resets = &compiled.machines[0].transitions[0].assignments;
+        assert_eq!(resets.len(), 4);
+        assert!(resets.iter().all(|(_, assignment)| {
+            matches!(assignment.evaluate_with_history(|_, _| unreachable!()), Ok(crate::formula::Scalar::Null))
+        }));
         assert!(compiled.machines[1].variables.is_empty());
         #[cfg(feature = "studio-script")]
         assert_eq!(compiled.machines[0].variable_names[1], ("entries".to_owned(), true));

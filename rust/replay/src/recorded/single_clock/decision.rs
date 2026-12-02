@@ -15,10 +15,10 @@ struct Config {
     direction: String,
     #[serde(default)]
     alignment: Alignment,
-    unknown_policy: String,
+    unknown_policy: Option<String>,
     entry_execution_gate: Option<String>,
     require_causal_availability: Option<bool>,
-    feature_set_combine: BTreeMap<String, Combine>,
+    feature_set_combine: Option<BTreeMap<String, Combine>>,
     feature_sets: Vec<RuleGroup>,
     #[serde(default)]
     parameters: BTreeMap<String, Value>,
@@ -475,13 +475,16 @@ impl DecisionRules {
             return Self::compile_legacy(config, layouts, runtime);
         }
         let config: Config = serde_json::from_value(config.clone())?;
+        let unknown_policy = config.unknown_policy.as_deref()
+            .filter(|value| !value.is_empty()).unwrap_or("no_signal");
+        let feature_set_combine = config.feature_set_combine.unwrap_or_default();
         if config.version != "signal_rule_engine.dsl.v3" || config.alignment.mode != "exact"
-            || config.alignment.on_missing != "unknown" || config.unknown_policy != "no_signal"
+            || config.alignment.on_missing != "unknown" || !unknown_policy.trim().eq_ignore_ascii_case("no_signal")
             || !layouts.contains_key(&config.anchor_input)
             || config.feature_sets.iter().flat_map(RuleGroup::aliases).collect::<BTreeSet<_>>()
                 != layouts.keys().map(String::as_str).collect()
             || config.require_causal_availability == Some(true) && !causal_availability
-            || config.feature_set_combine.iter().any(|(key, combine)| !matches!(key.as_str(), "entry" | "exit") || matches!(combine, Combine::NOfAll))
+            || feature_set_combine.iter().any(|(key, combine)| !matches!(key.as_str(), "entry" | "exit") || matches!(combine, Combine::NOfAll))
         {
             return Err(invalid("unsupported single-clock signal rule configuration"));
         }
@@ -536,8 +539,8 @@ impl DecisionRules {
         }
         Ok(Self {
             flat_gate, entry, exit, groups, sides,
-            entry_combine:config.feature_set_combine.get("entry").copied().unwrap_or(Combine::All),
-            exit_combine:config.feature_set_combine.get("exit").copied().unwrap_or(Combine::Any),
+            entry_combine:feature_set_combine.get("entry").copied().unwrap_or(Combine::All),
+            exit_combine:feature_set_combine.get("exit").copied().unwrap_or(Combine::Any),
             merges,features_width,replay_source:"signal_rule_engine_dsl_v3",legacy:false,
         })
     }
@@ -606,5 +609,37 @@ impl DecisionRules {
             }
         }
         signals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn v3_signal_rules_use_frozen_workflow_defaults() {
+        let layouts = BTreeMap::from([("features".to_owned(), vec!["ready".to_owned()])]);
+        let mut config = json!({
+            "version": "signal_rule_engine.dsl.v3",
+            "anchorInput": "features",
+            "direction": "long_only",
+            "featureSets": [{
+                "inputAlias": "features", "entryCombine": "all", "exitCombine": "any",
+                "entryRules": [], "exitRules": []
+            }]
+        });
+        let rules = DecisionRules::compile(&config, &layouts, false, false, &Value::Null).unwrap();
+        assert!(matches!(rules.entry_combine, Combine::All));
+        assert!(matches!(rules.exit_combine, Combine::Any));
+
+        config["unknownPolicy"] = Value::Null;
+        config["featureSetCombine"] = json!({"entry": "any", "exit": "all"});
+        let rules = DecisionRules::compile(&config, &layouts, false, false, &Value::Null).unwrap();
+        assert!(matches!(rules.entry_combine, Combine::Any));
+        assert!(matches!(rules.exit_combine, Combine::All));
+
+        config["unknownPolicy"] = json!("unsupported");
+        assert!(DecisionRules::compile(&config, &layouts, false, false, &Value::Null).is_err());
     }
 }

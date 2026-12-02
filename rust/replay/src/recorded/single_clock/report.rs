@@ -408,6 +408,8 @@ impl Plan {
             ) && !execution[key].is_null()
                 && !(prepared && matches!(key.as_str(), "executionContractHash" | "executionProfileId"
                     | "fillProfileId" | "costStressProfileName"))
+                && !(prepared_market_source && key == "sourceIdentityObservation"
+                    && execution[key]["schemaVersion"] == "original-audit-source-observation.v1")
                 && (request["unifiedRuntimeShadow"].is_null()
                     || !matches!(key.as_str(), "costProfileId" | "fillProfileId" | "executionProfileId"))))
             || !matches!(execution["allowPyramiding"], Value::Bool(_) | Value::Null)
