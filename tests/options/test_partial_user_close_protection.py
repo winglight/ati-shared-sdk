@@ -1,0 +1,107 @@
+from datetime import timedelta
+from decimal import Decimal
+
+import pytest
+
+from ati_shared_sdk.common.options.canonical import decimal_string, digest, utc_datetime, utc_string
+from ati_shared_sdk.common.options.market import OptionMarketEvidence
+from ati_shared_sdk.common.options.models import OptionExitPolicy
+from ati_shared_sdk.common.options.protection import evaluate_protection, partial_user_close_pending
+from tests.options.test_zero_net_close_boundary import scenario
+
+
+def pending_exit(*, trail=False):
+    now, details = scenario(single=True)
+    leg = details.spec.legs[0].leg_id
+    raw = details.spec.exit_policy.model_dump(mode="json")
+    raw.update(take_profit_value="2.15", trailing_enabled=trail,
+        trailing_activation_profit="0.10" if trail else None, trailing_distance="0.20" if trail else None,
+        rule=dict(mode="trailLeg" if trail else "any", keep_take_profit=True,
+            underlying_direction=None, underlying_stop=None,
+            leg_prices=[dict(leg_id=leg, entry="1.8", stop="1.40", take_profit="2.15")]))
+    details.exit_policy_override = OptionExitPolicy.model_validate(raw)
+    details.close_reason, details.requested_groups = "USER", 1
+    details.leg_stops, details.leg_targets = {leg: "1.62"}, {}
+    details.health_reasons, details.trailing_active = [], trail
+    details.effective_due_at = details.underlying_stop = None
+    return now, details
+
+
+def bbo(details, now, bid):
+    raw = details.market_evidence.model_dump(mode="json", exclude={"snapshot_hash"})
+    raw.update(observed_at=utc_string(now), expires_at=utc_string(now + timedelta(seconds=3)))
+    raw["quotes"][0].update(bid=decimal_string(Decimal(bid)), ask=decimal_string(Decimal(bid) + Decimal("0.01")),
+        as_of=utc_string(now), received_at=utc_string(now))
+    return OptionMarketEvidence(**raw, snapshot_hash=digest(raw))
+
+
+@pytest.mark.parametrize(("bid", "expected"), [("1.56", "STOP"), ("2.16", "TAKE_PROFIT")])
+def test_partial_user_close_leaves_remaining_owned_group_protected(bid, expected):
+    now, details = pending_exit()
+    assert partial_user_close_pending(details)
+    decision, value, _, reasons = evaluate_protection(details, bbo(details, now, bid), now=now)
+    assert (decision.action, decision.reason, Decimal(value), reasons) == ("CLOSE", expected, Decimal(bid), [])
+
+
+def test_trail_advances_while_partial_user_close_waits_and_protects_its_remainder():
+    now, details = pending_exit(trail=True)
+    leg = details.spec.legs[0].leg_id
+    decision, *_ = evaluate_protection(details, bbo(details, now, "1.95"), now=now)
+    assert decision.reason == "MANUAL_CLOSE" and decision.state.leg_stops[leg] == Decimal("1.75")
+    details.leg_stops[leg] = str(decision.state.leg_stops[leg])
+    later = now + timedelta(seconds=1)
+    decision, *_ = evaluate_protection(details, bbo(details, later, "1.72"), now=later)
+    assert decision.reason == "STOP" and decision.state.leg_stops[leg] == Decimal("1.75")
+
+
+@pytest.mark.parametrize("remaining,requested", [(2, None), (2, 2), (1, 1)])
+def test_user_close_for_all_currently_owned_groups_keeps_manual_priority(remaining, requested):
+    now, details = pending_exit()
+    details.requested_groups = requested
+    held = details.session.actual_legs[0].model_copy(update={"signed_contracts": remaining})
+    details.session = details.session.model_copy(update={"actual_legs": [held]})
+    assert not partial_user_close_pending(details)
+    decision, *_ = evaluate_protection(details, bbo(details, now, "1.56"), now=now)
+    assert decision.reason == "MANUAL_CLOSE"
+
+
+def test_partial_quantity_uses_matched_groups_and_leaves_residual_review_in_place():
+    _, details = scenario()
+    long, short = details.spec.legs
+    details.spec = details.spec.model_copy(update={"legs": [long.model_copy(update={"ratio": 2}), short]})
+    owned_long, owned_short = details.session.actual_legs
+    owned_long = owned_long.model_copy(update={"signed_contracts": 4})
+    details.session = details.session.model_copy(update={"actual_legs": [owned_long, owned_short]})
+    details.close_reason, details.requested_groups, details.health_reasons = "USER", 1, []
+    assert partial_user_close_pending(details)
+    details.health_reasons = ["DELIVERY_REVIEW"]
+    assert not partial_user_close_pending(details)
+    details.health_reasons = []
+    extra_long = owned_long.model_copy(update={"signed_contracts": 5})
+    details.session = details.session.model_copy(update={"actual_legs": [extra_long, owned_short]})
+    assert not partial_user_close_pending(details)
+
+
+def test_missing_or_stale_quotes_preserve_original_manual_close_and_stop():
+    now, details = pending_exit(trail=True)
+    for market in (None, bbo(details, now - timedelta(seconds=4), "1.56")):
+        decision, value, _, reasons = evaluate_protection(details, market, now=now)
+        assert (decision.action, decision.reason, value) == ("CLOSE", "MANUAL_CLOSE", None)
+        assert decision.state.leg_stops == {details.spec.legs[0].leg_id: Decimal("1.62")}
+        assert "MARKET_DATA_UNAVAILABLE" in reasons
+
+
+def test_time_and_emergency_supersede_partial_manual_close_even_without_prices():
+    now, details = pending_exit()
+    assert evaluate_protection(details, None, now=utc_datetime(details.spec.exit_policy.due_at))[0].reason == "DUE_AT"
+    assert evaluate_protection(details, None, now=now, global_halt=True)[0].reason == "GLOBAL_HALT"
+
+
+def test_selected_leg_user_close_keeps_its_own_evaluation_and_quote_requirements():
+    now, details = pending_exit()
+    details.selected_leg_ids = [details.spec.legs[0].leg_id]
+    details.managed_leg_exits = True
+    assert not partial_user_close_pending(details)
+    assert evaluate_protection(details, None, now=now)[0].action == "RECONCILE"
+    assert evaluate_protection(details, bbo(details, now, "1.80"), now=now)[0].reason == "MANUAL_CLOSE"
+    assert evaluate_protection(details, bbo(details, now, "1.56"), now=now)[0].reason == "STOP"

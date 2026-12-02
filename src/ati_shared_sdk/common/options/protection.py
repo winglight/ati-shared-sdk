@@ -15,7 +15,7 @@ from .canonical import decimal_string, decimal_value, digest, utc_datetime
 from .contract import content_hash
 from .economics import split_inventory
 from .economics import quote_value, signed_net
-from .exit_evaluator import ExitState, evaluate_exit
+from .exit_evaluator import ExitDecision, ExitState, evaluate_exit
 from .underlying_market import UnderlyingSnapshot
 from .market import OptionMarketEvidence
 from .schedule import within_entry_window
@@ -571,6 +571,18 @@ def opening_premium(spec, orders):
         return decimal_string(signed_net(spec.legs, prices))
 
 
+def partial_user_close_pending(details, *, inventory=None):
+    """Does a pending USER quantity leave whole owned groups under protection?"""
+    if (details.close_reason != "USER" or not details.active_close_intent_id
+            or details.requested_groups is None or getattr(details, "selected_leg_ids", None)
+            or getattr(details, "managed_leg_exits", False) or "DELIVERY_REVIEW" in details.health_reasons):
+        return False
+    if inventory is None:
+        inventory = split_inventory(details.spec.legs,
+            {leg.leg_id: leg.signed_contracts for leg in details.session.actual_legs})
+    return not inventory.residual and 0 < details.requested_groups < inventory.matched_groups
+
+
 def evaluate_protection(details, market, *, now, global_halt=False, underlying=None, observation_only=False):
     spec, state = details.spec, details.session
     trail_mode = getattr(details, 'trail_mode', None)
@@ -605,7 +617,8 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         value = None
         reasons.append('OWNERSHIP_REVIEW_REQUIRED')
     premium = opening_premium(spec, details.orders_evidence)
-    residual = bool(split_inventory(spec.legs, {leg.leg_id: leg.signed_contracts for leg in state.actual_legs}).residual) and not getattr(details,'managed_leg_exits',False)
+    inventory = split_inventory(spec.legs, {leg.leg_id: leg.signed_contracts for leg in state.actual_legs})
+    residual = bool(inventory.residual) and not getattr(details,'managed_leg_exits',False)
     residual |= "DELIVERY_REVIEW" in details.health_reasons
     if not any(leg.signed_contracts for leg in state.actual_legs):
         value = None
@@ -641,7 +654,7 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
     # Intentional leg reductions retain live per-leg guards; original net cash
     # thresholds cannot be applied to a different remaining structure.
     if getattr(details,'managed_leg_exits',False):
-        from .exit_evaluator import ExitDecision, evaluate_rule
+        from .exit_evaluator import evaluate_rule
         live={leg.leg_id for leg in state.actual_legs if leg.signed_contracts}
         if global_halt or now>=utc_datetime(policy.due_at) or details.close_reason=='USER' and not getattr(details,'selected_leg_ids',None):
             return ExitDecision('CLOSE','GLOBAL_HALT' if global_halt else 'DUE_AT' if now>=utc_datetime(policy.due_at) else 'MANUAL_CLOSE',exit_state),value,premium,sorted(set(reasons))
@@ -657,21 +670,25 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         decision=evaluate_rule(live_policy,exit_state,value,quotes,None,per_leg_only=True,trail_mode=trail_mode)
         if details.close_reason=='USER' and decision.action!='CLOSE':decision=ExitDecision('CLOSE','MANUAL_CLOSE',decision.state)
         return decision,value,premium,sorted(set(reasons))
+    partial_user_close = partial_user_close_pending(details, inventory=inventory)
     decision = evaluate_exit(policy, exit_state, now=now, liquidation_value=value,
         actual_entry_signed_premium=premium, residual_exposure=residual,
         emergency_reason="GLOBAL_HALT" if global_halt else None,
-        manual_close=details.close_reason == "USER",
+        manual_close=details.close_reason == "USER" and not partial_user_close,
         leg_quotes={leg.leg_id: {'bid': quote.bid, 'ask': quote.ask} for leg in spec.legs for quote in market.quotes
             if quote.contract_id == leg.contract.contract_id} if value is not None else None,
         underlying_price=spot, trail_mode=trail_mode)
+    # A limited manual exit stays actionable while a fresh protective trigger
+    # can cover the remaining groups under the very same intent.
+    if partial_user_close and decision.action in {"HOLD", "RECONCILE"}:
+        decision = ExitDecision("CLOSE", "MANUAL_CLOSE", decision.state)
     gate=policy.profit_gate
     if (decision.action=='HOLD' and gate is not None and gate.stage_close_groups is not None
             and not details.profit_stage_completed and details.active_close_intent_id is None
-            and split_inventory(spec.legs,{leg.leg_id:leg.signed_contracts for leg in state.actual_legs}).matched_groups>gate.stage_close_groups):
+            and inventory.matched_groups>gate.stage_close_groups):
         from .profit_gate import gated_stop
         stage_floor,_=gated_stop(spec,policy,details.orders_evidence,value,premium,activation=gate.stage_profit_cash_per_group)
         if stage_floor is not None:
-            from .exit_evaluator import ExitDecision
             decision=ExitDecision('CLOSE','PROFIT_STAGE',decision.state)
     return decision, value, premium, sorted(set(reasons))
 
