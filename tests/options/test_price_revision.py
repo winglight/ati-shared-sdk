@@ -7,6 +7,7 @@ from ati_shared_sdk.common.options.canonical import utc_datetime
 from ati_shared_sdk.common.options.errors import OptionDomainError
 from ati_shared_sdk.common.options.models import OptionExitPolicy
 from ati_shared_sdk.common.options.protection import ProtectionTighten
+from ati_shared_sdk.common.options.trail_mode import OptionTrailMode, TrailDistances
 from tests.options.test_workspace_v9 import policy
 
 
@@ -92,3 +93,66 @@ def test_direct_user_can_adopt_dynamic_rule_without_legacy_price_floor(golden):
     with pytest.raises(OptionDomainError,match='EXIT_OBJECT_CHANGED'):
         revise_exit_prices(old,old,new,state,rule_revision=True)
     assert revise_exit_prices(old,old,new,state,user_revision=True,rule_revision=True)==new
+
+
+def test_trailing_profit_activation_does_not_change_another_legs_stop_distance(golden):
+    raw = policy(golden, 'trailLeg').model_dump(mode='json')
+    raw.update(trailing_distance='0.7', take_profit_value=None)
+    raw['rule']['trailing_profit_distance'] = '0.25'
+    p = OptionExitPolicy.model_validate(raw)
+    quotes = {'long600': {'bid': '4.2', 'ask': '4.3'}, 'short605': {'bid': '1.4', 'ask': '1.5'}}
+    now = utc_datetime(p.due_at).replace(hour=0)
+    first = evaluate_exit(p, ExitState(D(p.initial_stop_value)), now=now, liquidation_value='2.7',
+                          actual_entry_signed_premium='1.5', leg_quotes=quotes)
+    assert first.state.leg_targets == {'long600': D('3.95')}
+    assert first.state.leg_stops == {'long600': D('3.5'), 'short605': D('2.2')}
+    quotes['short605']['ask'] = '1.9'
+    second = evaluate_exit(p, first.state, now=now, liquidation_value='2.3',
+                           actual_entry_signed_premium='1.5', leg_quotes=quotes)
+    assert second.action == 'HOLD'
+
+
+def test_short_copilot_trail_keeps_signed_combination_stop_separate(golden):
+    raw = policy(golden, 'any').model_dump(mode='json')
+    raw.update(initial_stop_value='-6.85', take_profit_value='-3.48')
+    raw['rule']['leg_prices'] = [dict(leg_id='put', entry='4.68', stop='6.85', take_profit='3.48')]
+    p = OptionExitPolicy.model_validate(raw)
+    mode = OptionTrailMode(enabled=True, quote_times={},
+                           distances={'put': TrailDistances(stop='0.5', target='0.5', tick='0.01')})
+    first = evaluate_exit(p, ExitState(D('-6.85')), now=utc_datetime(p.due_at).replace(hour=0),
+                          liquidation_value='-4.68', actual_entry_signed_premium='-4.68',
+                          leg_quotes={'put': {'bid': '4.65', 'ask': '4.68'}}, trail_mode=mode)
+    assert first.action == 'HOLD'
+    assert first.state.leg_stops == {'put': D('5.18')}
+    assert first.state.effective_stop == D('-6.85')
+    next_quote = evaluate_exit(p, first.state, now=utc_datetime(p.due_at).replace(hour=0),
+                               liquidation_value='-5.18', actual_entry_signed_premium='-4.68',
+                               leg_quotes={'put': {'bid': '5.16', 'ask': '5.18'}}, trail_mode=mode)
+    assert (next_quote.action, next_quote.reason) == ('CLOSE', 'STOP')
+
+
+def test_legacy_leg_premium_below_confirmed_net_floor_does_not_block_stop(golden):
+    p = policy(golden, 'any', initial_stop_value='1.5')
+    mode = OptionTrailMode(enabled=False, distances={}, quote_times={})
+    state = ExitState(D('1.2'), leg_stops={'long600': D('2'), 'short605': D('1.2')})
+    result = evaluate_exit(p, state, now=utc_datetime(p.due_at).replace(hour=0),
+                           liquidation_value='1.9', actual_entry_signed_premium='1.5',
+                           leg_quotes={'long600': {'bid': '3.1'}, 'short605': {'ask': '1.2'}},
+                           trail_mode=mode)
+    assert (result.action, result.reason) == ('CLOSE', 'STOP')
+    assert result.state.effective_stop == D('1.5')
+    assert result.state.leg_stops == state.leg_stops
+
+
+def test_t07_obeys_initial_stop_before_profit_activation(golden):
+    raw = policy(golden, 'trailLeg').model_dump(mode='json')
+    raw.update(initial_stop_value='3.72', trailing_distance='0.3', take_profit_value=None)
+    raw['rule'].update(trailing_profit_distance='0.2', leg_prices=[
+        dict(leg_id='call', entry='4.23', stop='3.72', take_profit='4.78')])
+    p = OptionExitPolicy.model_validate(raw)
+    state = ExitState(D('3.72'), highwater=D('3.81'), leg_stops={'call': D('3.72')})
+    result = evaluate_exit(p, state, now=utc_datetime(p.due_at).replace(hour=0),
+                           liquidation_value='3.64', actual_entry_signed_premium='4',
+                           leg_quotes={'call': {'bid': '3.64', 'ask': '3.66'}})
+    assert (result.action, result.reason) == ('CLOSE', 'STOP')
+    assert result.state.leg_targets == {}

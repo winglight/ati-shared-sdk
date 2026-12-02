@@ -6,7 +6,7 @@ acting. This function never creates a permit or assumes an order was filled.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal, localcontext
 from typing import Literal
@@ -47,7 +47,13 @@ def evaluate_exit(policy: OptionExitPolicy, state: ExitState, *, now: datetime,
                   underlying_price: str | None = None, trail_mode=None) -> ExitDecision:
     require(now.tzinfo is not None, "TIME_INVALID", "Exit clock must be timezone-aware.")
     decimal_string(state.effective_stop)
-    require(state.effective_stop >= D(policy.initial_stop_value), "STOP_LOOSENING_FORBIDDEN", "Persisted stop is below the confirmed stop.")
+    floor = D(policy.initial_stop_value)
+    if (state.effective_stop < floor and trail_mode is not None and policy.rule is not None
+            and policy.rule.mode in {'any', 'trailLeg'} and state.effective_stop in state.leg_stops.values()):
+        # Older per-leg evaluations could persist a leg premium over the signed
+        # group floor. Recover a provable violation without loosening any stop.
+        state = replace(state, effective_stop=floor)
+    require(state.effective_stop >= floor, "STOP_LOOSENING_FORBIDDEN", "Persisted stop is below the confirmed stop.")
     if state.highwater is not None:
         decimal_string(state.highwater)
     action = "REDUCE_RESIDUAL" if residual_exposure else "CLOSE"
@@ -111,9 +117,9 @@ def evaluate_rule(policy, state, value, quotes, underlying_price, *, per_leg_onl
                 previous = leg_stops.get(leg.leg_id, D(leg.stop))
                 if trail_mode is not None and (not trail_mode.enabled or leg.leg_id in trail_mode.distances):
                     target = leg_targets.get(leg.leg_id, D(leg.take_profit))
-                    stop, target, stopped, profited = trail_next_levels(
+                    leg_stop, target, stopped, profited = trail_next_levels(
                         trail_mode, leg.leg_id, price=price, stop=previous, target=target, long=long)
-                    leg_stops[leg.leg_id], leg_targets[leg.leg_id] = stop, target
+                    leg_stops[leg.leg_id], leg_targets[leg.leg_id] = leg_stop, target
                     hit_stop |= stopped
                     hit_profit |= profited
                     continue
@@ -134,8 +140,8 @@ def evaluate_rule(policy, state, value, quotes, underlying_price, *, per_leg_onl
                     target = leg_targets.get(leg.leg_id)
                     hit_profit |= target is not None and (price <= target if long else price >= target)
                     if reached or target is not None:
-                        distance = D(rule.trailing_profit_distance)
-                        candidate = price - distance if long else price + distance
+                        profit_distance = D(rule.trailing_profit_distance)
+                        candidate = price - profit_distance if long else price + profit_distance
                         leg_targets[leg.leg_id] = candidate if target is None else (
                             max(target, candidate) if long else min(target, candidate))
             if hit_stop: reason = 'STOP'
