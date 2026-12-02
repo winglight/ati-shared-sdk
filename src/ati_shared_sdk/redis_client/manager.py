@@ -77,15 +77,19 @@ class RedisClientManager:
                 delay = 0.5
                 max_delay = float(getattr(self._settings, "retry_backoff_cap", 5.0))
                 last_error: Exception | None = None
-                for _ in range(attempts):
-                    try:
-                        await client.ping()
-                        state.client = client
-                        break
-                    except Exception as exc:
-                        last_error = exc
-                        await asyncio.sleep(delay)
-                        delay = min(delay * 2, max_delay)
+                try:
+                    for _ in range(attempts):
+                        try:
+                            await client.ping()
+                            state.client = client
+                            break
+                        except Exception as exc:
+                            last_error = exc
+                            await asyncio.sleep(delay)
+                            delay = min(delay * 2, max_delay)
+                finally:
+                    if state.client is None:
+                        await client.close()
                 if state.client is None:
                     LOGGER.warning(
                         "Redis client ping failed after %d attempts; last_error=%s",
@@ -133,32 +137,18 @@ class RedisClientManager:
             if blocking_client is not None:
                 await blocking_client.aclose()
 
-        # Close and remove the standard client
-        client_state = None
-        with self._client_states_lock:
-            client_state = self._client_states.pop(current_loop, None)
-
-        if client_state is not None:
-            async with client_state.lock:
-                client = client_state.client
-                client_state.client = None
-
-            if client is not None:
-                try:
-                    LOGGER.debug("Closing Redis client for loop %s", id(current_loop))
-                    await client.close()
-                except Exception:  # pragma: no cover - defensive cleanup
-                    LOGGER.exception("Failed to close Redis client")
+        await self._close_command_client(current_loop)
 
         # Close and remove the pubsub client
         pubsub_state = None
         with self._pubsub_state_lock:
-            pubsub_state = self._pubsub_states.pop(current_loop, None)
+            pubsub_state = self._pubsub_states.get(current_loop)
 
         if pubsub_state is not None:
             async with pubsub_state.lock:
                 client = pubsub_state.client
                 pubsub_state.client = None
+                pubsub_state.ref_count = 0
 
             if client is not None:
                 try:
@@ -166,6 +156,21 @@ class RedisClientManager:
                     await client.close()
                 except Exception:  # pragma: no cover - defensive cleanup
                     LOGGER.exception("Failed to close Redis pubsub client")
+
+    async def _close_command_client(self, loop: asyncio.AbstractEventLoop, *, expected=None) -> None:
+        with self._client_states_lock:
+            state = self._client_states.get(loop)
+        if state is None:
+            return
+        async with state.lock:
+            client = state.client
+            if client is None or (expected is not None and client is not expected):
+                return
+            state.client = None
+            try:
+                await client.close()
+            except Exception:  # pragma: no cover - defensive cleanup
+                LOGGER.exception("Failed to close Redis client")
 
     async def get_pubsub_client(self) -> Any:
         """Return a Redis client instance scoped to the current event loop."""
@@ -188,9 +193,8 @@ class RedisClientManager:
                 )
                 try:
                     await client.ping()
-                except Exception:
-                    with self._pubsub_state_lock:
-                        self._pubsub_states.pop(loop, None)
+                except BaseException:
+                    await client.close()
                     raise
                 state.client = client
             # Redis owns connection-level reconnects. Probing an existing pool
@@ -198,9 +202,8 @@ class RedisClientManager:
             # every active listener sharing the pool. Listener heartbeats and
             # subscription retries recover only their affected connection.
 
-            with self._pubsub_state_lock:
-                state.ref_count += 1
-                client = state.client
+            state.ref_count += 1
+            client = state.client
 
         if client is None:  # pragma: no cover - defensive guard
             raise RuntimeError("Failed to initialise Redis pubsub client")
@@ -215,18 +218,16 @@ class RedisClientManager:
         current_loop = loop or asyncio.get_running_loop()
         with self._pubsub_state_lock:
             state = self._pubsub_states.get(current_loop)
-            if state is None:
-                return
+        if state is None:
+            return
 
+        # Keep the loop state registered while closing the pool. An acquire
+        # already queued on this lock must attach to the same tracked state.
+        async with state.lock:
             if state.ref_count > 0:
                 state.ref_count -= 1
             if state.ref_count > 0:
                 return
-
-            self._pubsub_states.pop(current_loop, None)
-            lock = state.lock
-
-        async with lock:
             client = state.client
             state.client = None
             if client is None:
@@ -285,6 +286,7 @@ class RedisClientManager:
 
         delay = initial_delay
         for _ in range(attempts):
+            client = None
             try:
                 client = await self.get_client()
                 await client.ping()
@@ -292,14 +294,8 @@ class RedisClientManager:
             except Exception:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, max_delay)
-                # Attempt to recreate the client on failure
-                try:
-                    await self.close()
-                except Exception:
-                    LOGGER.debug("Error during Redis client close; continuing")
-                try:
-                    await self.init_pool()
-                except Exception:
-                    LOGGER.debug("Error reinitialising Redis client; retrying")
-                    continue
+                # A failed command does not own Pub/Sub or blocking readers.
+                # Do not close a replacement another caller has already made.
+                if client is not None:
+                    await self._close_command_client(asyncio.get_running_loop(), expected=client)
         return False
