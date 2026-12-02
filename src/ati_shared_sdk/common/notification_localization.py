@@ -80,8 +80,11 @@ def build_global_halt_localized_content(
         value = _format_metric(_metric_number(metrics, "daily_pnl"))
         daily_limit = _metric_number(metrics, "daily_max_loss")
         threshold = _format_metric(-abs(daily_limit)) if daily_limit is not None else "—"
-        reasons_en.append(f"Daily PnL {value} ≤ threshold {threshold}")
-        reasons_zh.append(f"当日 PnL {value} ≤ 阈值 {threshold}")
+        realized = metrics.get("daily_pnl_basis") == "BROKER_REALIZED_PNL"
+        label_en = "Daily realized PnL" if realized else "Daily PnL"
+        label_zh = "当日已实现盈亏" if realized else "当日 PnL"
+        reasons_en.append(f"{label_en} {value} ≤ threshold {threshold}")
+        reasons_zh.append(f"{label_zh} {value} ≤ 阈值 {threshold}")
     if _metric_triggered(metrics, "trigger_loss_streak_days"):
         value = _format_metric(_metric_number(metrics, "loss_streak_days"))
         threshold = _format_metric(
