@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{Result, formula::{Scalar, ScalarFormula}, invalid};
 
@@ -37,70 +37,90 @@ enum WindowDefinition {
 }
 
 struct WindowProgram {
-    names: Vec<String>,
+    new_names: Vec<String>,
     evaluation_order: Vec<(usize, ScalarFormula)>,
+    lookback: usize,
+    history: VecDeque<Vec<ScalarValue>>,
 }
 
 impl WindowProgram {
     fn compile(
-        node_id: &str, definitions: BTreeMap<String, WindowDefinition>, columns: &[&str],
+        node_id: &str, definitions: &BTreeMap<String, WindowDefinition>, columns: &[&str],
         parameter_names: &[String],
     ) -> Result<Self> {
-        let names: Vec<_> = definitions.keys().cloned().collect();
+        let mut new_names = Vec::new();
         let mut inputs = columns.to_vec();
-        inputs.extend(names.iter().chain(parameter_names).map(String::as_str));
-        let first_window = columns.len();
-        let end_windows = first_window + names.len();
-        let mut pending = BTreeMap::new();
-        for (slot, (name, definition)) in definitions.into_iter().enumerate() {
-            if columns.contains(&name.as_str()) || MARKET_FIELDS.contains(&name.as_str())
+        let mut slots = BTreeMap::new();
+        for name in definitions.keys() {
+            if super::RAW_FIELDS.contains(&name.as_str()) || MARKET_FIELDS.contains(&name.as_str())
+                || POSITION_FIELDS.contains(&name.as_str())
                 || name == "parameters" || name.starts_with("parameters.")
             {
-                return Err(window_error(node_id, &name, "FIELD_COLLISION"));
+                return Err(window_error(node_id, name, "FIELD_COLLISION"));
             }
+            let slot = inputs.iter().position(|field| *field == name.as_str()).unwrap_or_else(|| {
+                new_names.push(name.clone());
+                inputs.push(name.as_str());
+                inputs.len() - 1
+            });
+            slots.insert(slot, name);
+        }
+        inputs.extend(parameter_names.iter().map(String::as_str));
+        let mut pending = BTreeMap::new();
+        let mut lookback = 0;
+        for (&slot, &name) in &slots {
+            let definition = &definitions[name];
             let expression = match definition {
                 WindowDefinition::Expression(expression) | WindowDefinition::Object { expression } => expression,
             };
-            let formula = compile_expression(&expression, &inputs)
-                .map_err(|_| window_error(node_id, &name, "UNSUPPORTED_EXPRESSION"))?;
-            let dependencies = formula.input_dependencies().into_iter()
-                .filter(|input| (first_window..end_windows).contains(input))
-                .map(|input| input - first_window).collect::<BTreeSet<_>>();
+            let formula = ScalarFormula::compile(expression, &inputs)
+                .map_err(|_| window_error(node_id, name, "UNSUPPORTED_EXPRESSION"))?;
+            if !formula.supports_state_machine_window() {
+                return Err(window_error(node_id, name, "UNSUPPORTED_EXPRESSION"));
+            }
+            lookback = lookback.max(formula.lookback());
+            let dependencies = formula.current_dependencies().into_iter()
+                .filter(|input| slots.contains_key(input)).collect::<BTreeSet<_>>();
             pending.insert(slot, (formula, dependencies));
         }
-        let mut evaluation_order = Vec::with_capacity(names.len());
+        let mut evaluation_order = Vec::with_capacity(slots.len());
         while let Some((&first, _)) = pending.first_key_value() {
             let ready: Vec<_> = pending.iter()
                 .filter(|(_, (_, deps))| deps.iter().all(|dep| !pending.contains_key(dep)))
                 .map(|(&slot, _)| slot).collect();
             if ready.is_empty() {
-                return Err(window_error(node_id, &names[first], "DEPENDENCY_CYCLE"));
+                return Err(window_error(node_id, slots[&first], "DEPENDENCY_CYCLE"));
             }
             for slot in ready {
                 let (formula, _) = pending.remove(&slot).expect("ready window slot");
                 evaluation_order.push((slot, formula));
             }
         }
-        Ok(Self { names, evaluation_order })
+        Ok(Self { new_names, evaluation_order, lookback, history: VecDeque::new() })
     }
 
-    fn evaluate(&self, row: &mut Vec<ScalarValue>, parameters: &[ScalarValue]) -> Result<()> {
-        if self.names.is_empty() {
-            return Ok(());
-        }
-        let first_window = row.len();
-        row.resize(first_window + self.names.len(), ScalarValue::Null);
+    fn evaluate(&mut self, row: &mut Vec<ScalarValue>, parameters: &[ScalarValue]) -> Result<()> {
+        row.resize(row.len() + self.new_names.len(), ScalarValue::Null);
         for (slot, formula) in &self.evaluation_order {
             let value = formula.evaluate_with_history(|input, age| {
                 if age != 0 {
-                    Scalar::Null
+                    self.history.get(age - 1).map_or(Scalar::Null, |past| {
+                        if input < past.len() { past[input].as_scalar() }
+                        else { parameters[input - past.len()].as_scalar() }
+                    })
                 } else if input < row.len() {
                     row[input].as_scalar()
                 } else {
                     parameters[input - row.len()].as_scalar()
                 }
             })?;
-            row[first_window + slot] = ScalarValue::from(value);
+            row[*slot] = ScalarValue::from(value);
+        }
+        if self.lookback > 0 {
+            if self.history.len() == self.lookback {
+                self.history.pop_back();
+            }
+            self.history.push_front(row.clone());
         }
         Ok(())
     }
@@ -205,9 +225,11 @@ pub(super) struct Machines {
     machines: Vec<Machine>,
     parameters: Vec<ScalarValue>,
     windows: WindowProgram,
-    exports: Vec<(String, ScalarFormula)>,
+    exports: Vec<(String, usize, ScalarFormula)>,
     partition_by_timeframe: bool,
     market_clock: bool,
+    market_slots: Vec<usize>,
+    new_market_fields: Vec<&'static str>,
     pub(super) position_context: bool,
     input_slots: BTreeSet<usize>,
 }
@@ -241,17 +263,29 @@ impl Machines {
             Some("native_flat_pending.v1") => true,
             _ => return Err(invalid("unsupported historical execution position context")),
         };
-        if features.iter().any(|field| market_clock && MARKET_FIELDS.contains(&field.as_str())
-            || position_context && POSITION_FIELDS.contains(&field.as_str()))
+        if position_context && features.iter().any(|field| POSITION_FIELDS.contains(&field.as_str()))
         {
             return Err(invalid("historical machine context field collision"));
         }
         let mut ids = BTreeSet::new();
         let parameter_names: Vec<_> = parameters.keys().map(|name| format!("parameters.{name}")).collect();
-        let upstream_names: Vec<_> = features.iter().map(String::as_str)
-            .chain(MARKET_FIELDS.into_iter().filter(|_| market_clock))
-            .chain(POSITION_FIELDS.into_iter().filter(|_| position_context)).collect();
-        let windows = WindowProgram::compile(node_id, windows.unwrap_or_default(), &upstream_names, &parameter_names)?;
+        let mut upstream_names: Vec<_> = features.iter().map(String::as_str).collect();
+        let mut market_slots = Vec::new();
+        let mut new_market_fields = Vec::new();
+        if market_clock {
+            for field in MARKET_FIELDS {
+                let slot = upstream_names.iter().position(|name| *name == field).unwrap_or_else(|| {
+                    new_market_fields.push(field);
+                    upstream_names.push(field);
+                    upstream_names.len() - 1
+                });
+                market_slots.push(slot);
+            }
+        }
+        upstream_names.extend(POSITION_FIELDS.into_iter().filter(|_| position_context));
+        let mut next_export_slot = upstream_names.len();
+        let window_definitions = windows.unwrap_or_default();
+        let windows = WindowProgram::compile(node_id, &window_definitions, &upstream_names, &parameter_names)?;
         let mut machine_fields = Vec::new();
         for machine in &machines {
             if !ids.insert(machine.id.as_str()) || machine.id.is_empty() || machine.initial_state.is_empty() || !machine.stores.is_empty() {
@@ -261,7 +295,7 @@ impl Machines {
             machine_fields.extend(machine.variables.keys().map(|name| format!("machine.{}.variables.{name}", machine.id)));
         }
         let global_names: Vec<_> = upstream_names.into_iter()
-            .chain(windows.names.iter().chain(&parameter_names).chain(&machine_fields).map(String::as_str)).collect();
+            .chain(windows.new_names.iter().chain(&parameter_names).chain(&machine_fields).map(String::as_str)).collect();
         let mut programs = Vec::new();
         let mut input_slots: BTreeSet<_> = windows.evaluation_order.iter()
             .flat_map(|(_, formula)| formula.input_dependencies())
@@ -313,16 +347,26 @@ impl Machines {
                 variable_names,
             });
         }
+        next_export_slot += windows.new_names.len();
+        let row_fields = &global_names[..next_export_slot];
         let exports: Vec<_> = exports.into_iter().map(|(name, source)| {
-            if global_names.contains(&name.as_str()) {
+            if super::RAW_FIELDS.contains(&name.as_str()) || MARKET_FIELDS.contains(&name.as_str())
+                || POSITION_FIELDS.contains(&name.as_str())
+                || global_names[row_fields.len()..].contains(&name.as_str())
+            {
                 return Err(invalid(format!("state machine export collides with field {name}")));
             }
-            Ok((name, compile_expression(&source, &global_names)?))
+            let slot = row_fields.iter().position(|field| *field == name).unwrap_or_else(|| {
+                let slot = next_export_slot;
+                next_export_slot += 1;
+                slot
+            });
+            Ok((name, slot, compile_expression(&source, &global_names)?))
         }).collect::<Result<_>>()?;
-        input_slots.extend(exports.iter().flat_map(|(_, formula)| formula.input_dependencies())
+        input_slots.extend(exports.iter().flat_map(|(_, _, formula)| formula.input_dependencies())
             .filter(|&slot| slot < features.len()));
         Ok(Self { machines: programs, parameters: parameters.into_values().collect(), windows, exports,
-            partition_by_timeframe, market_clock, position_context, input_slots })
+            partition_by_timeframe, market_clock, market_slots, new_market_fields, position_context, input_slots })
     }
 
     // A native program already owns one fixed symbol and decision timeframe.
@@ -334,14 +378,24 @@ impl Machines {
 
     pub(super) fn input_slots(&self) -> &BTreeSet<usize> { &self.input_slots }
 
-    pub(super) fn context_fields(&self) -> impl Iterator<Item = &str> {
-        MARKET_FIELDS.into_iter().filter(|_| self.market_clock)
+    pub(super) fn extend_output_fields(&self, fields: &mut Vec<String>) {
+        fields.extend(self.new_market_fields.iter().copied()
             .chain(POSITION_FIELDS.into_iter().filter(|_| self.position_context))
-            .chain(self.windows.names.iter().map(String::as_str))
+            .chain(self.windows.new_names.iter().map(String::as_str)).map(str::to_owned));
+        for (name, slot, _) in &self.exports {
+            if *slot == fields.len() {
+                fields.push(name.clone());
+            }
+        }
     }
 
-    pub(super) fn export_names(&self) -> impl Iterator<Item = &str> {
-        self.exports.iter().map(|(name, _)| name.as_str())
+    pub(super) fn export_slots(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.exports.iter().map(|(name, slot, _)| (name.as_str(), *slot))
+    }
+
+    #[cfg(feature = "studio-script")]
+    pub(super) fn retains_window_history(&self) -> bool {
+        self.windows.lookback > 0
     }
 
     #[cfg(feature = "studio-script")]
@@ -390,12 +444,21 @@ impl Machines {
         let mut trace = Vec::new();
         if self.market_clock {
             let day = account::market_day(bar);
-            features.extend([
+            let projected = [
                 ScalarValue::Text(account::date(day)), ScalarValue::Text(clock.local_time.clone()),
                 ScalarValue::Text(super::clock_of_day(i64::from(bar.ny_close_second))),
                 ScalarValue::Number(bar.start as f64), ScalarValue::Number(bar.end as f64),
                 ScalarValue::Number(((day + 3).rem_euclid(7) + 1) as f64),
-            ]);
+            ];
+            for (&slot, value) in self.market_slots.iter().zip(projected) {
+                if let Some(saved) = features.get(slot) {
+                    if saved.as_scalar() != value.as_scalar() {
+                        return Err(invalid("market_clock_reserved_field_conflict"));
+                    }
+                } else {
+                    features.push(value);
+                }
+            }
         }
         if self.position_context {
             let position = position.ok_or_else(|| invalid("execution_position_provider_unavailable"))?;
@@ -445,10 +508,16 @@ impl Machines {
         let inputs: Vec<_> = features.iter().chain(&self.parameters)
             .chain(&after)
             .map(ScalarValue::as_scalar).collect();
-        let exports = self.exports.iter().map(|(_, formula)| {
-            Ok(ScalarValue::from(formula.evaluate(&inputs)?))
+        let exports = self.exports.iter().map(|(_, slot, formula)| {
+            Ok((*slot, ScalarValue::from(formula.evaluate(&inputs)?)))
         }).collect::<Result<Vec<_>>>()?;
-        features.extend(exports);
+        for (slot, value) in exports {
+            if let Some(previous) = features.get_mut(slot) {
+                *previous = value;
+            } else {
+                features.push(value);
+            }
+        }
         Ok(trace)
     }
 }
@@ -465,6 +534,72 @@ fn compile_expression(source: &str, inputs: &[&str]) -> Result<ScalarFormula> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn state_machine_window_shifts_only_observed_rows_and_rounds_ties_to_even() {
+        let config = json!({
+            "version":"feature_state_machine.v1", "partitionBy":["symbol","timeframe"], "orderBy":"timestamp",
+            "evaluation":{"trigger":"bar_close","transitionPolicy":"first_match",
+                "assignments":"simultaneous","nullConditionPolicy":"false"},
+            "windows":{"previous":"shift(close, 1)", "nearestTick":"round(previous / .25) * .25"},
+            "machines":[], "exports":{"nearestTick":"nearestTick"},
+        });
+        let mut names = vec!["close".to_owned()];
+        let mut machine = Machines::compile("stop_target", &config, &names).unwrap();
+        machine.extend_output_fields(&mut names);
+        let slot = names.iter().position(|name| name == "nearestTick").unwrap();
+        for (index, (value, expected)) in [(100.125, Scalar::Null), (100.375, Scalar::Number(100.0)),
+            (111.0, Scalar::Number(100.5))].into_iter().enumerate()
+        {
+            let end = 1_736_519_700 + index as i64 * 300;
+            let bar = Bar { start:end - 300, end, open:value, high:value, low:value, close:value,
+                ny_close_second:9 * 3600 + 35 * 60, volume:1., source_flags:0 };
+            let clock = Clock::new(bar, "MNQ", "5m").unwrap();
+            let mut row = vec![ScalarValue::Number(value)];
+            machine.step(&mut row, bar, &clock, index, None, false).unwrap();
+            assert_eq!(row[slot].as_scalar(), expected);
+        }
+    }
+
+    #[test]
+    fn chained_machines_share_the_market_clock_and_replace_strategy_exports() {
+        let mut config = json!({
+            "version": "feature_state_machine.v1", "partitionBy": ["symbol", "timeframe"], "orderBy": "timestamp",
+            "evaluation": {"trigger": "bar_close", "transitionPolicy": "first_match",
+                "assignments": "simultaneous", "nullConditionPolicy": "false"},
+            "marketClockContext": {"version": "bar_clock.v1", "timezone": "America/New_York"},
+            "windows": {"rth": "marketBarCloseTime == '09:35:00'"},
+            "machines": [], "exports": {"longEntry": "rth"}
+        });
+        let bar = Bar { start: 1_736_519_400, end: 1_736_519_700, open: 101., high: 101.,
+            low: 101., close: 101., ny_close_second: 9 * 3600 + 35 * 60, volume: 1., source_flags: 0 };
+        let clock = Clock::new(bar, "MNQ", "5m").unwrap();
+        let mut names = Vec::new();
+        let mut upstream = Machines::compile("setup", &config, &names).unwrap();
+        upstream.extend_output_fields(&mut names);
+        let mut row = Vec::new();
+        upstream.step(&mut row, bar, &clock, 0, None, false).unwrap();
+        let long_entry = names.iter().position(|name| name == "longEntry").unwrap();
+        assert_eq!(row[long_entry].as_scalar(), Scalar::Bool(true));
+
+        config["windows"]["rth"] = json!("marketLocalDate == '2025-01-09'");
+        config["exports"]["longEntry"] = json!("longEntry and rth");
+        config["exports"]["setupWasTrue"] = json!("longEntry");
+        let mut successor = Machines::compile("eligible", &config, &names).unwrap();
+        successor.extend_output_fields(&mut names);
+        let slots: Vec<_> = successor.export_slots().collect();
+        assert_eq!(slots, [("longEntry", long_entry), ("setupWasTrue", long_entry + 1)]);
+        successor.step(&mut row, bar, &clock, 0, None, false).unwrap();
+        assert_eq!(row.len(), names.len());
+        let rth = names.iter().position(|name| name == "rth").unwrap();
+        assert_eq!(row[rth].as_scalar(), Scalar::Bool(false));
+        assert_eq!(row[long_entry].as_scalar(), Scalar::Bool(false));
+        assert_eq!(row[long_entry + 1].as_scalar(), Scalar::Bool(true));
+
+        row[0] = ScalarValue::Text("wrong-clock".into());
+        assert_eq!(successor.step(&mut row, bar, &clock, 0, None, false).unwrap_err().to_string(),
+            "market_clock_reserved_field_conflict");
+    }
 
     #[test]
     fn state_machine_windows_evaluate_holiday_predicates_before_transitions() {
@@ -514,7 +649,7 @@ mod tests {
         config["windows"]["closed2025"] = json!("not canTrade");
         let error = Machines::compile("ib", &config, &["close".to_owned()]).err().unwrap().to_string();
         assert!(error.contains("DEPENDENCY_CYCLE"), "{error}");
-        config["windows"]["closed2025"] = json!("shift(close, 1) > 100");
+        config["windows"]["closed2025"] = json!("shift(close, -1) > 100");
         let error = Machines::compile("ib", &config, &["close".to_owned()]).err().unwrap().to_string();
         assert!(error.contains("UNSUPPORTED_EXPRESSION"), "{error}");
     }

@@ -1526,10 +1526,8 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                     return Err(invalid("execution position context requires stateful historical evaluation"));
                 }
                 warmup &= !machine.position_context;
-                names.extend(machine.context_fields().map(str::to_owned));
-                let first_export = names.len();
-                names.extend(machine.export_names().map(str::to_owned));
-                let observation = stateful.then(|| feedback::Observation::new(id, first_export, &names)).flatten();
+                machine.extend_output_fields(&mut names);
+                let observation = stateful.then(|| feedback::Observation::new(id, machine.export_slots(), &names)).flatten();
                 FeatureStep::Machine { machine, observation, warmup }
             }
             FeatureStage::Feedback(merge) => {
@@ -2162,6 +2160,9 @@ impl<'workflow> Program<'workflow> {
         let (Some(hash), Some(latest), Some(FeatureStep::Machine { machine, .. })) =
             (script.checkpoint_hash.as_deref(), latest, self.steps.last())
         else { return None };
+        if machine.retains_window_history() {
+            return None;
+        }
         let tail = transitions.partition_point(|row| row["barIndex"].as_u64() < latest["barIndex"].as_u64());
         Some(machine.script_checkpoint(latest, hash, &transitions[tail..]))
     }

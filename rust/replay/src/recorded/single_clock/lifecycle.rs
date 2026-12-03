@@ -1373,7 +1373,8 @@ impl<'a> Ledger<'a> {
                     stop = Some((id, HardStop::Percent(positive_number(params, "value")?)));
                 }
                 ("hard_stop.reference_price", "risk") if stop.is_none() && rule["enabled"]==true
-                    && params["mode"] == "reference_price" && params.as_object().is_some_and(|map| {
+                    && (params["mode"].is_null() || params["mode"] == "reference_price")
+                    && params.as_object().is_some_and(|map| {
                         map.keys().all(|key| matches!(key.as_str(), "mode" | "reference" | "tickSize" | "offsetTicks"))
                     }) => {
                     let name = params["reference"].as_str().filter(|name| !name.is_empty()).unwrap_or("structureExtreme");
@@ -3251,6 +3252,22 @@ mod tests {
             start, end: start + 300, open: high, close: high, high, low,
             ny_close_second, volume: 1.0, source_flags: 0,
         }
+    }
+
+    #[test]
+    fn frozen_reference_stop_can_omit_redundant_mode() {
+        let mut workflow = json!({"runtimeSpecs":{"eeSpec":{
+            "schemaVersion":"strategy-exit-lifecycle.v3",
+            "rules":[{"ruleId":"stop", "enabled":true, "layer":"risk",
+                "semantic":"hard_stop.reference_price",
+                "triggerParams":{"reference":"structureStop", "tickSize":0.25, "offsetTicks":2}}]
+        }}});
+        let ledger = Ledger::compile(&workflow, 0, None, Execution::default(), false, false, None).unwrap();
+        let (_, stop) = ledger.exit.stop.unwrap();
+        assert_eq!(stop.reference(&json!({"structureStop":100.0}), Side::Long), Some(99.5));
+        assert_eq!(stop.reference(&json!({"structureStop":100.0}), Side::Short), Some(100.5));
+        workflow["runtimeSpecs"]["eeSpec"]["rules"][0]["triggerParams"]["mode"] = json!("fixed_points");
+        assert!(Ledger::compile(&workflow, 0, None, Execution::default(), false, false, None).is_err());
     }
 
     #[test]

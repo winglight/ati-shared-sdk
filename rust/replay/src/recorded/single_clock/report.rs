@@ -377,6 +377,27 @@ impl Plan {
         // Prepared Studio sources apply split factors only to equities and ETFs.
         // Keep the requested view in the report identity, including for legacy Futures Audits.
         let prepared_market_source = prepared && request["dataSource"]["type"] == "market_data_service";
+        let valid_source_metadata = |key: &str| {
+            if !prepared_market_source {
+                return false;
+            }
+            let value = &execution[key];
+            match key {
+                "sourceIdentityObservation" => value["schemaVersion"] == "original-audit-source-observation.v1",
+                "legacyCatalogSourcePin" => value["schemaVersion"] == "original-audit-legacy-catalog-source-pin.v1",
+                "sourceIdentityPolicy" => value["schemaVersion"] == "original-audit-source-policy.v1"
+                    && value["mode"] == "CURRENT_READABLE_SOURCE_V1",
+                "accountProfileRef" => value == &request["taskTemplateId"],
+                "researchEvaluationWindow" => {
+                    let time = |field: &Value| field.as_str().and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok());
+                    value["stageKey"] == "R05"
+                        && ["startTime", "endTime"].into_iter().all(|bound| {
+                            time(&value[bound]).is_some_and(|stamp| time(&request[bound]) == Some(stamp))
+                        })
+                }
+                _ => false,
+            }
+        };
         let valid_adjustment = adjustment_view.is_null() || adjustment_view == "raw"
             || (prepared_market_source || stock) && matches!(adjustment_view.as_str(), Some("qfq_split" | "hfq_split"));
         // These fields identify frozen inputs and cost-stress trials. Replay uses
@@ -408,8 +429,7 @@ impl Plan {
             ) && !execution[key].is_null()
                 && !(prepared && matches!(key.as_str(), "executionContractHash" | "executionProfileId"
                     | "fillProfileId" | "costStressProfileName"))
-                && !(prepared_market_source && key == "sourceIdentityObservation"
-                    && execution[key]["schemaVersion"] == "original-audit-source-observation.v1")
+                && !valid_source_metadata(key)
                 && (request["unifiedRuntimeShadow"].is_null()
                     || !matches!(key.as_str(), "costProfileId" | "fillProfileId" | "executionProfileId"))))
             || !matches!(execution["allowPyramiding"], Value::Bool(_) | Value::Null)

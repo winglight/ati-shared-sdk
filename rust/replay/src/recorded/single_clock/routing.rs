@@ -137,10 +137,8 @@ impl<'a> Definition<'a> {
             let mut names = fields.to_vec();
             let machine = branch.machine.map(|(node,config)| -> Result<_> {
                 let machine = Machines::compile(node,config,&names)?;
-                names.extend(machine.context_fields().map(str::to_owned));
-                let first_export = names.len();
-                names.extend(machine.export_names().map(str::to_owned));
-                let observation = Observation::new(node,first_export,&names);
+                machine.extend_output_fields(&mut names);
+                let observation = Observation::new(node,machine.export_slots(),&names);
                 Ok(BranchMachine { machine,observation,processed:0,current:None,history:VecDeque::new() })
             }).transpose()?;
             let layouts = BTreeMap::from([("features".to_owned(), names)]);

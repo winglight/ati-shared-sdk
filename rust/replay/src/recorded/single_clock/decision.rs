@@ -65,10 +65,10 @@ impl Default for Alignment {
 struct RuleGroup {
     input_alias: Option<String>,
     input_aliases: Option<Vec<String>>,
-    entry_combine: Combine,
-    exit_combine: Combine,
-    entry_rules: Vec<RuleDefinition>,
-    exit_rules: Vec<RuleDefinition>,
+    entry_combine: Option<Combine>,
+    exit_combine: Option<Combine>,
+    entry_rules: Option<Vec<RuleDefinition>>,
+    exit_rules: Option<Vec<RuleDefinition>>,
     entry_minimum_matches: Option<usize>,
     exit_minimum_matches: Option<usize>,
     #[serde(default)]
@@ -287,14 +287,18 @@ impl Phase {
             }
             if rule.enabled != Some(false) {
                 let lookback = rule.lookback.unwrap_or(1).max(1);
-                if lookback > 10_000 || rule.operator.uses_right() != rule.right.is_some() {
+                if lookback > 10_000 || rule.operator.uses_right() && rule.right.is_none() {
                     return Err(invalid("signal rule operand count or lookback is unsupported"));
                 }
                 rules.push(Rule {
                     id: if alias.is_empty() { rule.id } else { format!("{alias}:{}", rule.id) },
                     side,
                     left: rule.left.binding(names, parameters)?,
-                    right: rule.right.map(|value| value.binding(names, parameters)).transpose()?,
+                    right: if rule.operator.uses_right() {
+                        rule.right.map(|value| value.binding(names, parameters)).transpose()?
+                    } else {
+                        None
+                    },
                     operator: rule.operator,
                     lookback: if rule.operator.uses_previous() { lookback } else { 0 },
                     required,
@@ -531,9 +535,11 @@ impl DecisionRules {
                 names
             };
             groups.push((
-                Phase::compile(group.entry_combine,group.entry_rules,Template::default(),&names,&name,
+                Phase::compile(group.entry_combine.unwrap_or(Combine::All),group.entry_rules.unwrap_or_default(),
+                    Template::default(),&names,&name,
                     group.entry_minimum_matches,group.entry_must,&parameters,&sides)?,
-                Phase::compile(group.exit_combine,group.exit_rules,Template::default(),&names,&name,
+                Phase::compile(group.exit_combine.unwrap_or(Combine::Any),group.exit_rules.unwrap_or_default(),
+                    Template::default(),&names,&name,
                     group.exit_minimum_matches,group.exit_must,&parameters,&sides)?,
             ));
         }
@@ -632,6 +638,15 @@ mod tests {
         let rules = DecisionRules::compile(&config, &layouts, false, false, &Value::Null).unwrap();
         assert!(matches!(rules.entry_combine, Combine::All));
         assert!(matches!(rules.exit_combine, Combine::Any));
+
+        config["featureSets"][0].as_object_mut().unwrap().remove("exitCombine");
+        config["featureSets"][0].as_object_mut().unwrap().remove("exitRules");
+        let rules = DecisionRules::compile(&config, &layouts, false, false, &Value::Null).unwrap();
+        assert!(matches!(rules.groups[0].1.combine, Combine::Any));
+        config["featureSets"][0]["entryRules"] = json!([{"id":"saved-boolean", "operator":"is_true",
+            "left":{"type":"feature", "ref":"ready"}, "right":{"type":"constant", "value":true}}]);
+        let rules = DecisionRules::compile(&config, &layouts, false, false, &Value::Null).unwrap();
+        assert!(rules.groups[0].0.rules[0].right.is_none());
 
         config["unknownPolicy"] = Value::Null;
         config["featureSetCombine"] = json!({"entry": "any", "exit": "all"});

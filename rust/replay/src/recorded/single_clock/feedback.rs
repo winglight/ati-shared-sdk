@@ -190,13 +190,12 @@ fn valid_identifier(value: &str) -> bool {
 }
 
 impl<'a> Observation<'a> {
-    pub(super) fn new(node: &'a str, first_export: usize, names: &[String]) -> Option<Self> {
+    pub(super) fn new<'b>(node: &'a str, exports: impl Iterator<Item = (&'b str, usize)>, names: &[String]) -> Option<Self> {
         if !valid_identifier(node) {
             return None;
         }
-        let mut gates: Vec<_> = names.iter().enumerate().skip(first_export)
-            .filter(|(_, name)| valid_identifier(name))
-            .map(|(slot, name)| (name.clone(), slot, [0; 4])).collect();
+        let mut gates: Vec<_> = exports.filter(|(name, _)| valid_identifier(name))
+            .map(|(name, slot)| (name.to_owned(), slot, [0; 4])).collect();
         let truncated = gates.len() > 64;
         gates.truncate(64);
         Some(Self {

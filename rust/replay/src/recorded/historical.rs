@@ -1282,6 +1282,37 @@ mod tests {
     }
 
     #[test]
+    fn accepts_legacy_market_metadata_only_on_its_original_replay_contract() {
+        let mut request: Value = serde_json::from_str(include_str!("studio/contracts/backtest-request.json")).unwrap();
+        request["timeframe"] = json!("1m");
+        request["timeframes"] = json!(["1m"]);
+        request["risk"]["enabled"] = json!(false);
+        request["risk"]["mode"] = json!("disabled");
+        request["dataSource"] = json!({"type":"market_data_service"});
+        request["startTime"] = json!("2025-01-01T00:00:00Z");
+        request["endTime"] = json!("2025-01-02T00:00:00Z");
+        request["execution"]["accountProfileRef"] = request["taskTemplateId"].clone();
+        request["execution"]["legacyCatalogSourcePin"] =
+            json!({"schemaVersion":"original-audit-legacy-catalog-source-pin.v1"});
+        request["execution"]["sourceIdentityPolicy"] =
+            json!({"schemaVersion":"original-audit-source-policy.v1","mode":"CURRENT_READABLE_SOURCE_V1"});
+        request["execution"]["researchEvaluationWindow"] = json!({"stageKey":"R05",
+            "startTime":"2024-12-31T19:00:00-05:00","endTime":"2025-01-02T00:00:00Z"});
+        let prepare = |request: &Value| {
+            let plan: Plan = serde_json::from_value(json!({"schemaVersion": PLAN_VERSION,
+                "kind": "backtest", "runId": "admission", "start": 1735689600, "end": 1735776000,
+                "workflow": {}, "request": request, "reportOnly": false})).unwrap();
+            prepare_single_clock(plan, 60, true).map(|(_, _, _, _, report)| report)
+        };
+        assert_eq!(prepare(&request).expect("legacy metadata").request, request);
+        let mut invalid = request.clone();
+        invalid["execution"]["accountProfileRef"] = json!("unrelated-template");
+        assert!(prepare(&invalid).is_err());
+        request["execution"]["researchEvaluationWindow"]["endTime"] = json!("2025-01-01T23:59:00Z");
+        assert!(prepare(&request).is_err());
+    }
+
+    #[test]
     fn frozen_research_window_checks_evaluation_times_in_utc() {
         let mut request = json!({"startTime":"2026-01-05T14:30:00Z", "endTime":"2026-01-05T21:00:00Z",
             "execution":{"researchDataWindow":{"startTime":"2026-01-05T09:25:00-05:00", "endTime":"2026-01-05T16:00:00-05:00"}}});

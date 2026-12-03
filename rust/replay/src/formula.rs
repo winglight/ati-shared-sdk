@@ -109,7 +109,7 @@ impl Compare {
 enum Arithmetic { Add, Subtract, Multiply, Divide, Power }
 
 #[derive(Clone, Copy, Debug)]
-enum ScalarFunction { Min, Max, CountTrue, Abs, Floor, Ceil, Clamp }
+enum ScalarFunction { Min, Max, CountTrue, Abs, Floor, Ceil, Round, Clamp }
 
 impl ScalarFunction {
     fn parse(name: &str) -> Option<Self> {
@@ -120,6 +120,7 @@ impl ScalarFunction {
             "abs" => Some(Self::Abs),
             "floor" => Some(Self::Floor),
             "ceil" => Some(Self::Ceil),
+            "round" => Some(Self::Round),
             "clamp" => Some(Self::Clamp),
             _ => None,
         }
@@ -128,7 +129,7 @@ impl ScalarFunction {
     fn validate(self, count: usize) -> Result<()> {
         let valid = match self {
             Self::Min | Self::Max | Self::CountTrue => count >= 1,
-            Self::Abs | Self::Floor | Self::Ceil => count == 1,
+            Self::Abs | Self::Floor | Self::Ceil | Self::Round => count == 1,
             Self::Clamp => count == 3,
         };
         if !valid {
@@ -154,7 +155,8 @@ impl ScalarFunction {
             Self::Abs => first.abs(),
             Self::Floor if first.is_finite() => first.floor(),
             Self::Ceil if first.is_finite() => first.ceil(),
-            Self::Floor | Self::Ceil => return Ok(Scalar::Null),
+            Self::Round if first.is_finite() => first.round_ties_even(),
+            Self::Floor | Self::Ceil | Self::Round => return Ok(Scalar::Null),
             Self::Clamp => first.max(numbers[1]).min(numbers[2]),
             Self::CountTrue => unreachable!("handled before numeric conversion"),
         }))
@@ -242,25 +244,27 @@ impl WindowFunction {
 }
 
 impl Expression {
-    fn supports_bounded_transform(&self) -> bool {
+    fn supports_bounded_transform(&self, state_machine_window: bool) -> bool {
         match self {
             Self::Call(function, args) => {
-                matches!(function, ScalarFunction::Min | ScalarFunction::Max | ScalarFunction::CountTrue | ScalarFunction::Abs)
-                    && args.iter().all(Self::supports_bounded_transform)
+                (matches!(function, ScalarFunction::Min | ScalarFunction::Max | ScalarFunction::CountTrue | ScalarFunction::Abs)
+                    || state_machine_window && matches!(function, ScalarFunction::Round))
+                    && args.iter().all(|arg| arg.supports_bounded_transform(state_machine_window))
             }
-            Self::Not(operand) | Self::Minus(operand) => operand.supports_bounded_transform(),
+            Self::Not(operand) | Self::Minus(operand) => operand.supports_bounded_transform(state_machine_window),
             Self::BooleanPair { left, right, .. } | Self::Arithmetic { left, right, .. }
             | Self::Lookup { map: left, key: right } => {
-                left.supports_bounded_transform() && right.supports_bounded_transform()
+                left.supports_bounded_transform(state_machine_window) && right.supports_bounded_transform(state_machine_window)
             }
             Self::Comparison { left, tail } => {
-                left.supports_bounded_transform()
-                    && tail.iter().all(|(_, right)| right.supports_bounded_transform())
+                left.supports_bounded_transform(state_machine_window)
+                    && tail.iter().all(|(_, right)| right.supports_bounded_transform(state_machine_window))
             }
             Self::Conditional { when, yes, no } => {
-                when.supports_bounded_transform() && yes.supports_bounded_transform() && no.supports_bounded_transform()
+                [when, yes, no].into_iter().all(|expr| expr.supports_bounded_transform(state_machine_window))
             }
-            Self::Lag(..) | Self::Window { .. } => false,
+            Self::Lag(value, _) => state_machine_window && value.supports_bounded_transform(true),
+            Self::Window { .. } => false,
             _ => true,
         }
     }
@@ -283,30 +287,31 @@ impl Expression {
         }
     }
 
-    fn collect_inputs(&self, slots: &mut Vec<usize>) {
+    fn collect_inputs(&self, slots: &mut Vec<usize>, current_only: bool) {
         match self {
             Self::Input(slot) | Self::Window { input: slot, .. } => slots.push(*slot),
-            Self::Lag(value, _) | Self::Not(value) | Self::Minus(value) => value.collect_inputs(slots),
+            Self::Lag(_, age) if current_only && *age > 0 => (),
+            Self::Lag(value, _) | Self::Not(value) | Self::Minus(value) => value.collect_inputs(slots, current_only),
             Self::Call(_, arguments) => {
                 for argument in arguments {
-                    argument.collect_inputs(slots);
+                    argument.collect_inputs(slots, current_only);
                 }
             }
             Self::BooleanPair { left, right, .. } | Self::Arithmetic { left, right, .. }
             | Self::Lookup { map: left, key: right } => {
-                left.collect_inputs(slots);
-                right.collect_inputs(slots);
+                left.collect_inputs(slots, current_only);
+                right.collect_inputs(slots, current_only);
             }
             Self::Comparison { left, tail } => {
-                left.collect_inputs(slots);
+                left.collect_inputs(slots, current_only);
                 for (_, right) in tail {
-                    right.collect_inputs(slots);
+                    right.collect_inputs(slots, current_only);
                 }
             }
             Self::Conditional { when, yes, no } => {
-                when.collect_inputs(slots);
-                yes.collect_inputs(slots);
-                no.collect_inputs(slots);
+                when.collect_inputs(slots, current_only);
+                yes.collect_inputs(slots, current_only);
+                no.collect_inputs(slots, current_only);
             }
             _ => (),
         }
@@ -407,7 +412,11 @@ impl ScalarFormula {
     }
 
     pub(crate) fn supports_bounded_transform(&self) -> bool {
-        self.expression.supports_bounded_transform()
+        self.expression.supports_bounded_transform(false)
+    }
+
+    pub(crate) fn supports_state_machine_window(&self) -> bool {
+        self.expression.supports_bounded_transform(true)
     }
 
     pub(crate) fn returns_boolean(&self, boolean_inputs: &[usize]) -> bool {
@@ -433,8 +442,16 @@ impl ScalarFormula {
     }
 
     pub(crate) fn input_dependencies(&self) -> Vec<usize> {
+        self.dependencies(false)
+    }
+
+    pub(crate) fn current_dependencies(&self) -> Vec<usize> {
+        self.dependencies(true)
+    }
+
+    fn dependencies(&self, current_only: bool) -> Vec<usize> {
         let mut slots = Vec::new();
-        self.expression.collect_inputs(&mut slots);
+        self.expression.collect_inputs(&mut slots, current_only);
         slots.sort_unstable();
         slots.dedup();
         slots
@@ -477,7 +494,7 @@ fn tokenize(mut source: &str) -> Result<Vec<Token<'_>>> {
                 source = &source[end + 1..];
                 Token::Text(text)
             }
-            b'0'..=b'9' => {
+            b'0'..=b'9' | b'.' => {
                 let length = source.bytes().take_while(|byte| byte.is_ascii_digit() || *byte == b'.').count();
                 let literal = &source[..length];
                 let parsed = literal.parse::<f64>()?;
@@ -555,6 +572,16 @@ impl Parser<'_, '_> {
 
     fn call(&mut self, name: &str, depth: usize) -> Result<Expression> {
         self.tokens.next();
+        if name == "shift" {
+            let expression = self.expression(0, depth + 1)?;
+            let (Some(Token::Comma), Some(Token::Number(age, true)), Some(Token::Right)) =
+                (self.tokens.next(), self.tokens.next(), self.tokens.next())
+            else { return Err(invalid("historical shift requires a causal literal offset")); };
+            if !(0.0..MAX_FORMULA_BARS as f64).contains(&age) {
+                return Err(invalid("historical shift requires a causal literal offset"));
+            }
+            return Ok(Expression::Lag(Box::new(expression), age as usize));
+        }
         if let Some(function) = WindowFunction::parse(name) {
             let (
                 Some(Token::Identifier(input)), Some(Token::Comma),
