@@ -151,6 +151,10 @@ if SQLALCHEMY_AVAILABLE:
                         raise
                     LOGGER.exception("Closing failed transaction session failed")
 
+        async def acquire_connection(self) -> None:
+            """Check out the session connection before timing a statement separately."""
+            await self._session.connection()
+
         async def execute(self, sql: str, parameters=None):
             statement = sql
             bound_parameters: Mapping[str, object] | None = None
