@@ -1205,7 +1205,12 @@ class RiskServiceClient:
         return GlobalRiskHaltClearResponse.model_validate(payload or {"cleared": False})
 
     async def get_global_halt_diagnostics(self, broker_account_id: str) -> GlobalRiskHaltDiagnosticsResponse:
-        payload = await self._request("GET", "/risk/global-halt/diagnostics", params={"broker_account_id": broker_account_id})
+        # The account-scoped read supplies its own authoritative response.
+        # A short, separate health probe can time out while this read succeeds.
+        payload = await self._request(
+            "GET", "/risk/global-halt/diagnostics",
+            params={"broker_account_id": broker_account_id}, check_readiness=False,
+        )
         return GlobalRiskHaltDiagnosticsResponse.model_validate(payload or {})
 
     async def is_ready(self) -> bool:
@@ -1236,6 +1241,7 @@ class RiskServiceClient:
         json: Mapping[str, Any] | None = None,
         retry_attempts: int | None = None,
         timeout: float | None = None,
+        check_readiness: bool = True,
     ) -> Mapping[str, Any] | None:
         await self._refresh_base_url(force=False)
         normalized_method = method.upper().strip()
@@ -1245,7 +1251,8 @@ class RiskServiceClient:
             effective_retries = self._retry_attempts
         else:
             effective_retries = 0
-        await self._wait_until_ready()
+        if check_readiness:
+            await self._wait_until_ready()
         request_headers: dict[str, str] = {}
         request_id = self._request_id_manager.get_request_id()
         if request_id:

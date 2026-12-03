@@ -47,7 +47,9 @@ async def test_diagnostics_proxy_preserves_missing_policy_instead_of_failing_or_
         'metrics': {'drawdown_ratio': .0333, 'loss_streak_trades': 0, 'loss_streak_days': 2},
         'triggers': {'drawdown': None, 'loss_streak_trades': None, 'loss_streak_days': None}}
     async def transport(request):
-        if request.url.path == '/healthz': return httpx.Response(200, json={'status': 'ok'})
+        assert request.method == 'GET'
+        assert request.url.path == '/risk/global-halt/diagnostics'
+        assert request.url.params['broker_account_id'] == 'logical'
         return httpx.Response(200, json=payload)
     client = RiskServiceClient('http://synthetic-risk', transport=httpx.MockTransport(transport))
     try:
