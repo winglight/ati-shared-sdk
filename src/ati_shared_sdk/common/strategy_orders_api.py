@@ -254,12 +254,9 @@ class AsyncOrdersClient:
     async def list_orders(self, params: Mapping[str, Any]) -> Mapping[str, Any]:
         """Fetch orders from the downstream orders service."""
 
-        response = await self._request("GET", "/orders", params=dict(params))
-        if not isinstance(response, Mapping):
-            raise OrdersClientResponseError(
-                502, "Orders service returned an unexpected payload",
-            )
-        return response
+        # The repository-backed read reports its own availability. Overall
+        # service health can fail while this snapshot is still readable.
+        return await self._request("GET", "/orders", params=dict(params), require_readiness=False)
 
     async def cancel_order(
         self,
@@ -388,9 +385,11 @@ class AsyncOrdersClient:
         params: Mapping[str, Any] | None = None,
         json: Mapping[str, Any] | None = None,
         headers: Mapping[str, str] | None = None,
+        require_readiness: bool = True,
     ) -> Mapping[str, Any]:
         await self._maybe_refresh_base_url(force=False)
-        await self._wait_until_ready()
+        if require_readiness:
+            await self._wait_until_ready()
         params_payload = dict(params or {})
         json_payload = dict(json or {}) if json is not None else None
         method_name = method.upper()
