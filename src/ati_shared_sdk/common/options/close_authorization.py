@@ -68,7 +68,7 @@ def allocate_closing_lots(legs, groups, lots):
 
 
 def build_close_authorization(details, *, now, group_id, command_id, permit_id, market_override=None,
-                              renew_dispatch_quote=False):
+                              quote_bound_handoff=False, renew_dispatch_quote=None):
     """Normal closes or a proven next step of residual liquidation."""
     from algo_trader_broker_sdk.options import option_from_payload
     from algo_trader_broker_sdk.options_capabilities import OptionShapeCapability
@@ -135,9 +135,12 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
     require(limit != 0 or shape.zero_net_price, "ZERO_NET_PRICE_UNSUPPORTED", "The route does not accept zero net limits.")
     allocations = allocate_closing_lots(legs, groups, orders.lots)
     expiry = min(now + timedelta(seconds=10), utc_datetime(state.lease_expires_at))
-    # Runner revalidates the exact fixed limit with live BBO at the send gate
-    # for renewed permits. Ownership and the original quote are fresh here.
-    if not renew_dispatch_quote:
+    # A normal close fixes its net limit using the current quote above. The
+    # resulting send deadline follows the writer, while Orders rechecks the
+    # reserved lots. The emergency path retains its shorter evidence window.
+    # The legacy keyword is still accepted by services using a shared SDK
+    # checkout while Risk and Broker Runner are being updated.
+    if quote_bound_handoff or renew_dispatch_quote is False:
         expiry = min(expiry, utc_datetime(market.expires_at), utc_datetime(orders.ownership.as_of) + timedelta(seconds=5))
     group = dict(order_group_id=group_id, intent_id=details.active_close_intent_id, command_id=command_id,
         basket_id=spec.basket_id, round_id=state.round_id, plan_hash=state.plan_hash,

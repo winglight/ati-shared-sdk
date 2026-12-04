@@ -26,6 +26,7 @@ class OptionDispatchApproval(EvidenceModel):
     valid_until: str
 
     def needs_native_quote_check(self, command):
+        """Compatibility for older Runner versions sharing this SDK checkout."""
         return (command.order_group.action != "OPEN" and self.market is not None
                 and utc_datetime(self.valid_until) > utc_datetime(self.market.expires_at))
 
@@ -43,10 +44,9 @@ class OptionDispatchApproval(EvidenceModel):
             require(self.market is not None and self.market.snapshot_hash == command.quote_snapshot_hash
                     and self.market.query.context == command.order_group.execution_target,
                     "DISPATCH_AUTHORIZATION_INVALID", "Dispatch quote differs from the authorized command.")
-        if self.needs_native_quote_check(command):
-            target = command.order_group.execution_target
-            require(target.broker == 'IBKR' and target.environment == 'PAPER' and self.market.query.purpose == 'PROTECTION',
-                    "DISPATCH_AUTHORIZATION_INVALID", "This native route does not support refreshing the close quote.")
+        if not opening:
+            require(self.market.executable and self.market.query.purpose == "PROTECTION",
+                    "DISPATCH_AUTHORIZATION_INVALID", "The fixed close must bind its original executable protection quote.")
         checked, expiry = utc_datetime(self.checked_at), utc_datetime(self.valid_until)
         require(checked <= now < expiry <= utc_datetime(command.expires_at),
                 "DISPATCH_AUTHORIZATION_EXPIRED", "Orders dispatch authorization is no longer current.")

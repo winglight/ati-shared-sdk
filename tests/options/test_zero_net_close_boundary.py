@@ -15,6 +15,7 @@ from ati_shared_sdk.common.options.contract import content_hash
 from ati_shared_sdk.common.options.errors import OptionDomainError
 from ati_shared_sdk.common.options.market import OptionMarketEvidence, OptionMarketQuery
 from ati_shared_sdk.common.options.models import OptionExecutionSpec, OptionExitPolicy, ProtectionSession, Quote
+from ati_shared_sdk.common.options.option_dispatch import OptionDispatchApproval
 from ati_shared_sdk.common.options.protection import evaluate_protection
 from ati_shared_sdk.common.options.trail_mode import change_trail_mode
 
@@ -200,15 +201,33 @@ def test_expired_source_cannot_be_replaced_with_a_conservative_price():
     with pytest.raises(OptionDomainError,match='EXIT_BLOCKED_PRICE'):authorize(now+timedelta(seconds=4),details)
 
 
-def test_native_quote_renewal_extends_the_handoff_only_after_fresh_source_checks():
+def test_fixed_close_can_dispatch_after_pricing_quote_expiry_but_before_its_permit_expires():
     now, details = scenario()
-    authority = build_close_authorization(details, now=now, group_id='synthetic-successor',
-        command_id='synthetic-command', permit_id='synthetic-permit', renew_dispatch_quote=True)
+    authority = authorize(now, details)
     assert authority.command.expires_at == authority.permit.expires_at == utc_string(now+timedelta(seconds=10))
-    assert authorize(now, details).command.expires_at == details.market_evidence.expires_at
+    checked = now + timedelta(seconds=4)
+    assert checked > utc_datetime(details.market_evidence.expires_at)
+    approval = OptionDispatchApproval(command_hash=authority.command.payload_hash,
+        guardian_instance_id=authority.guardian_instance_id, spec=details.spec, market=details.market_evidence,
+        checked_at=utc_string(checked), valid_until=authority.permit.expires_at)
+    approval.check(authority.command, checked)
+    altered_quote = details.market_evidence.model_copy(update={'snapshot_hash':'0' * 64})
+    with pytest.raises(OptionDomainError, match='DISPATCH_AUTHORIZATION_INVALID'):
+        approval.model_copy(update={'market':altered_quote}).check(authority.command, checked)
+    with pytest.raises(OptionDomainError, match='DISPATCH_AUTHORIZATION_EXPIRED'):
+        approval.check(authority.command, now + timedelta(seconds=10))
     with pytest.raises(OptionDomainError, match='EXIT_BLOCKED_PRICE'):
-        build_close_authorization(details, now=now+timedelta(seconds=4), group_id='synthetic-successor',
-            command_id='synthetic-command', permit_id='synthetic-permit', renew_dispatch_quote=True)
+        authorize(checked, details)
+
+
+def test_emergency_close_keeps_the_quote_deadline_and_normal_close_keeps_the_writer_fence():
+    now, details = scenario()
+    emergency = build_close_authorization(details, now=now, group_id='synthetic-successor',
+        command_id='synthetic-command', permit_id='synthetic-permit', quote_bound_handoff=True)
+    assert emergency.command.expires_at == details.market_evidence.expires_at
+    writer_expiry = utc_string(now + timedelta(seconds=8))
+    details.session = details.session.model_copy(update={'lease_expires_at':writer_expiry})
+    assert authorize(now, details).command.expires_at == writer_expiry
 
 
 def test_explicit_zero_reprice_remains_exact_and_cannot_be_silently_changed():
