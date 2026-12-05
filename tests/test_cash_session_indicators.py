@@ -76,6 +76,40 @@ def test_prior_poc_lower_tick_breaks_equal_vwap_distance():
     assert result['poc'][-1] == 100.
 
 
+@pytest.mark.parametrize(('stride', 'last_width', 'poc'), [(11, 4, 20511.50),
+                                                           (11, 5, 20511.50),
+                                                           (16, 4, 20744.00)])
+def test_prior_poc_keeps_exact_ticks_on_wide_sessions(stride, last_width, poc):
+    name = 'us_cash_prior_session_poc'
+    prior = minutes('2024-11-27')
+    for index, row in enumerate(prior):
+        width = 11 if index < 372 else last_width if index == 372 else 0
+        low = (80_000 + stride * index) * .25 if width else 20_000.
+        row.update(open=low, low=low, close=low, high=low + max(width - 1, 0) * .25, volume=width)
+    current = minutes('2024-11-29', 1)
+    expected = [None] * len(prior) + [poc]
+    assert compute(name, prior + current)['poc'] == expected
+    state = {}
+    left = compute(name, prior[:372], state)['poc']
+    restored = decode_replay_state(json.loads(json.dumps(encode_replay_state(state), allow_nan=False)))
+    assert left + compute(name, prior[372:] + current, restored)['poc'] == expected
+
+
+def test_prior_poc_resumes_legacy_per_tick_checkpoint():
+    prior = minutes('2024-11-29', 210)
+    state = {'day': '2024-11-29', 'last_open': prior[0]['timestamp'], 'count': 1,
+             'volume': 1., 'price_volume': 306., 'profile': {tick: 1 / 21 for tick in range(400, 421)}}
+    result = compute('us_cash_prior_session_poc', prior[1:] + minutes('2024-12-02', 1), state)
+    assert result['poc'] == [None] * 209 + [102.]
+
+
+def test_prior_poc_bar_limit_reports_session_date_and_bin_count():
+    row = minutes('2024-11-27', 1)[0]
+    row.update(high=row['low'] + 4096 * .25)
+    with pytest.raises(ValueError, match=r'2024-11-27 09:30 EST spans 4097 price bins \(limit 4096\)'):
+        compute('us_cash_prior_session_poc', [row])
+
+
 def test_registered_features_advance_through_serialized_workflow_pages():
     config = {'version': 'indicator_pack.v3', 'computations': [
         INDICATOR_REGISTRY.resolve(name, '1.0.0').definition.default_instance()

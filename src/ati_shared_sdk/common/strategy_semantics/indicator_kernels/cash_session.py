@@ -10,12 +10,13 @@ from ati_shared_sdk.common.history_requirements import HistoryRequirement
 from ati_shared_sdk.common.market_data.session_profiles import exact_session_profile, exact_session_schedule
 
 from ..feature_frame import parse_utc_timestamp
-from ..price_distribution import PriceBinningSpec, contribution_for_bar
+from ..price_distribution import PriceBinningSpec
 from .base import IndicatorDefinition, InputPortDefinition, OutputPortDefinition, ParameterDefinition
 from .factory import CallableIndicatorKernel
 
 
 MINUTE = timedelta(minutes=1)
+MAX_POC_BAR_BINS = 4096
 NEW_YORK = ZoneInfo('America/New_York')
 OHLC = tuple(InputPortDefinition(field, default_ref=f'bar.{field}', allowed_refs=(f'bar.{field}',))
              for field in ('open', 'high', 'low', 'close'))
@@ -132,38 +133,88 @@ def _prior_session_poc(context, inputs, parameters):
         if minute is None:
             result.append(None)
             continue
-        day, _, closed, session_open, session_close, previous_day = minute
+        day, minute_open, closed, session_open, session_close, previous_day = minute
         result.append(state.get('sealed_poc') if state.get('sealed_day') == previous_day else None)
         if state.get('day') != day:
-            state.update(day=day, count=0, profile={}, volume=0.0, price_volume=0.0)
+            state.pop('profile', None)
+            state.update(day=day, count=0, ranges=[], volume=0.0, price_volume=0.0)
         opened, high, low, price_close = _ohlc(inputs, index)
         volume = inputs['volume'][index]
         if type(volume) not in (int, float) or not isfinite(volume) or volume < 0:
             raise ValueError('US cash-session POC requires finite nonnegative volume')
-        contributions = contribution_for_bar({'open': opened, 'high': high, 'low': low,
-                                              'close': price_close, 'volume': volume},
-                                             binning, allocation_mode='uniform_range', row_index=index)
-        profile = state['profile']
-        for tick, quantity in contributions.items():
-            if quantity:
-                profile[tick] = profile.get(tick, 0.0) + quantity
-        if len(profile) > 4096:
-            raise ValueError('US cash-session profile exceeds 4096 active bins')
+        _, high_tick, low_tick, _ = (
+            binning.tick_index(price, path=f'bars[{index}].{field}')
+            for field, price in zip(('open', 'high', 'low', 'close'), (opened, high, low, price_close))
+        )
+        size = high_tick - low_tick + 1
+        if size > MAX_POC_BAR_BINS:
+            raise ValueError(f'US cash-session POC bar {minute_open.astimezone(NEW_YORK):%Y-%m-%d %H:%M %Z} '
+                             f'spans {size} price bins (limit {MAX_POC_BAR_BINS})')
+        ranges = state.setdefault('ranges', [])
+        quantity = volume / size
+        if quantity:
+            ranges.append((low_tick, high_tick, quantity))
         state['count'] += 1
         state['volume'] += volume
         state['price_volume'] += (high + low + price_close) * volume
         if closed == session_close:
             complete = state['count'] == (session_close - session_open) // MINUTE
             poc = None
-            if complete and profile:
+            # Older checkpoints stored the already accumulated weights by tick.
+            # Put them before new minute contributions to retain the addition order.
+            preceding = [(tick, tick, quantity) for tick, quantity in state.pop('profile', {}).items()]
+            if complete and (preceding or ranges):
                 vwap = state['price_volume'] / (3 * state['volume'])
-                max_volume = max(profile.values())
-                candidates = [binning.bin_center(tick) for tick, weight in profile.items()
-                              if max_volume - weight <= 1e-9]
-                distance = min(abs(price - vwap) for price in candidates)
-                poc = min(price for price in candidates if abs(price - vwap) - distance <= 1e-12)
+                poc = _range_poc(preceding + ranges, binning, vwap)
+            ranges.clear()
             state.update(sealed_day=day, sealed_poc=poc)
     return {'poc': result}
+
+
+def _range_poc(ranges, binning, vwap):
+    # A minute contributes the same weight to every tick in its range. Sweep
+    # only the boundaries, adding active minutes in their original order.
+    events = {}
+    for index, (low, high, _) in enumerate(ranges):
+        events.setdefault(low, []).append((index, True))
+        events.setdefault(high + 1, []).append((index, False))
+    boundaries = sorted(events)
+    active = set()
+    spans = []
+    for low, end in zip(boundaries, boundaries[1:]):
+        for index, enters in events[low]:
+            if enters:
+                active.add(index)
+            else:
+                active.remove(index)
+        if active:
+            weight = 0.0
+            for index in sorted(active):
+                weight += ranges[index][2]
+            spans.append((low, end - 1, weight))
+
+    price = binning.bin_center
+    maximum = max(weight for _, _, weight in spans)
+    nearest = []
+    for low, high, weight in spans:
+        if maximum - weight <= 1e-9:
+            right = _first_tick(low, high, lambda tick: price(tick) >= vwap)
+            distance = min(abs(price(right) - vwap), abs(price(max(low, right - 1)) - vwap))
+            nearest.append((low, right, distance))
+    distance = min(item[2] for item in nearest)
+    for low, right, local_distance in nearest:
+        if local_distance - distance <= 1e-12:
+            return price(_first_tick(low, right, lambda tick: abs(price(tick) - vwap) - distance <= 1e-12))
+
+
+def _first_tick(low, high, predicate):
+    while low < high:
+        middle = (low + high) // 2
+        if predicate(middle):
+            high = middle
+        else:
+            low = middle + 1
+    return low
 
 
 SESSION_OHLC = CallableIndicatorKernel(IndicatorDefinition(
