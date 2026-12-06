@@ -1313,6 +1313,31 @@ mod tests {
     }
 
     #[test]
+    fn prepared_futures_simulation_retains_the_frozen_market_adjustment_view() {
+        let mut request: Value = serde_json::from_str(include_str!("studio/contracts/simulation-request.json")).unwrap();
+        request["timeframe"] = json!("5m");
+        request["timeframes"] = json!(["5m"]);
+        let prepare = |request: &Value, admission| {
+            let plan: Plan = serde_json::from_value(json!({"schemaVersion": PLAN_VERSION,
+                "kind": "simulation", "runId": "audit-r10-parity", "start": 0, "end": 300,
+                "workflow": {}, "request": request, "reportOnly": false,
+                "riskSpec": {"schemaVersion":"strategy-risk-runtime.v3", "enabled":false}})).unwrap();
+            prepare_single_clock(plan, 300, admission).map(|(_, _, _, _, report)| report)
+        };
+
+        assert!(prepare(&request, true).is_ok());
+        request["marketDataAdjustmentView"] = json!("qfq_split");
+        assert_eq!(prepare(&request, true).expect("simulation admission").request, request);
+        assert_eq!(prepare(&request, false).expect("prepared replay").request, request);
+
+        request["dataSource"] = json!({"type":"uploaded_dataset"});
+        assert!(prepare(&request, true).is_err());
+        request.as_object_mut().unwrap().remove("dataSource");
+        request["marketDataAdjustmentView"] = json!("adjusted");
+        assert!(prepare(&request, true).is_err());
+    }
+
+    #[test]
     fn frozen_research_window_checks_evaluation_times_in_utc() {
         let mut request = json!({"startTime":"2026-01-05T14:30:00Z", "endTime":"2026-01-05T21:00:00Z",
             "execution":{"researchDataWindow":{"startTime":"2026-01-05T09:25:00-05:00", "endTime":"2026-01-05T16:00:00-05:00"}}});

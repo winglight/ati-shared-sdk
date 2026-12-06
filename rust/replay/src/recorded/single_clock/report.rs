@@ -376,7 +376,10 @@ impl Plan {
         let adjustment_view = &request["marketDataAdjustmentView"];
         // Prepared Studio sources apply split factors only to equities and ETFs.
         // Keep the requested view in the report identity, including for legacy Futures Audits.
-        let prepared_market_source = prepared && request["dataSource"]["type"] == "market_data_service";
+        // The simulation request schema uses the prepared market-data pipeline implicitly.
+        let data_source = &request["dataSource"];
+        let prepared_market_source = prepared
+            && (data_source["type"] == "market_data_service" || simulation && data_source.is_null());
         let valid_source_metadata = |key: &str| {
             if !prepared_market_source {
                 return false;
