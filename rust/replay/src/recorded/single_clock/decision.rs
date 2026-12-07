@@ -95,6 +95,9 @@ enum Combine { All, Any, NOfAll }
 #[serde(deny_unknown_fields)]
 struct RuleDefinition {
     id: String,
+    // Provenance of a flattened rule. Operands still bind against the group layout.
+    #[serde(rename = "inputAlias")]
+    _input_alias: Option<String>,
     side: Option<String>,
     operator: Operator,
     left: Operand,
@@ -647,6 +650,15 @@ mod tests {
             "left":{"type":"feature", "ref":"ready"}, "right":{"type":"constant", "value":true}}]);
         let rules = DecisionRules::compile(&config, &layouts, false, false, &Value::Null).unwrap();
         assert!(rules.groups[0].0.rules[0].right.is_none());
+
+        config["featureSets"][0]["entryRules"][0]["inputAlias"] = json!("features");
+        config["featureSets"][0]["exitRules"] = json!([{"id":"protection", "inputAlias":"features",
+            "operator":"is_true", "left":{"type":"feature", "ref":"ready"}}]);
+        let with_provenance = DecisionRules::compile(&config, &layouts, false, false, &Value::Null).unwrap();
+        let row = [ScalarValue::Bool(true)];
+        assert_eq!(with_provenance.groups[0].0.rules[0].id, rules.groups[0].0.rules[0].id);
+        assert!(with_provenance.groups[0].0.rules[0].matches(&row, None));
+        assert!(with_provenance.groups[0].1.rules[0].matches(&row, None));
 
         config["unknownPolicy"] = Value::Null;
         config["featureSetCombine"] = json!({"entry": "any", "exit": "all"});
