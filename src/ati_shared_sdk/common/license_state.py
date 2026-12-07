@@ -775,7 +775,10 @@ class LocalLicenseManager:
                 if payload and (payload.get('cloud_authorization') or {}).get('connector_managed'):
                     payload.update(license_state='revoked', activation_required=True, allowed_services=[],
                                    environment_id=None, runtime_lease=None)
-                    payload['cloud_authorization']['enabled'] = False
+                    payload['cloud_authorization'] = {
+                        'enabled': False,
+                        'last_error': 'cloud_environment_unbound',
+                    }
                     self._write_state_unlocked(payload)
                     self._cache_state_unlocked(payload)
             if grant and grant.get('lease'):
@@ -1689,7 +1692,17 @@ class LocalLicenseManager:
                 except Exception:
                     # Credit hints are optional and must never make account data fail.
                     pnl_review_credit_estimate = None
-            except PermissionError:
+            except PermissionError as exc:
+                # Studio can revoke the bearer before the connector publishes
+                # its revoked grant. Only a rejected identity check invalidates
+                # the menu binding in that window. Leave the grant to its owner.
+                if (
+                    not me_response
+                    and runtime_access_token
+                    and cloud_authorization.get("connector_managed")
+                    and str(exc).startswith("cloud_request_failed:401:")
+                ):
+                    binding_active = False
                 cloud_authorization["last_error"] = "cloud_account_authorization_failed"
                 me_response = {}
                 credits_response = {}
