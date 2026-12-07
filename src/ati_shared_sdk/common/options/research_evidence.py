@@ -5,6 +5,7 @@ from pydantic import Field, model_validator, model_serializer
 from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import digest, utc_datetime
 from .errors import require
+from .entry_preflight import EntryPreflightEvidence
 from .execution_identity import option_execution_key
 from .models import FeeRevision, Fill
 from .order_events import LegExecutionFact
@@ -32,6 +33,14 @@ class ResearchGroupHistory(EvidenceModel):
     created_at: str
     terminal_at: str | None = None
     unsent_reason: Identifier | None = None
+    entry_preflight: EntryPreflightEvidence | None = None
+
+    @model_serializer(mode='wrap')
+    def retain_existing_wire(self, handler):
+        value = handler(self)
+        if value.get('entry_preflight') is None:
+            value.pop('entry_preflight', None)
+        return value
 
     @model_validator(mode="after")
     def clocks(self):

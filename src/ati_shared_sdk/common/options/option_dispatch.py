@@ -4,12 +4,13 @@ from datetime import datetime, timezone
 import re
 
 from algo_trader_broker_sdk.options import OptionOrderState, option_from_payload
-from pydantic import model_validator
+from pydantic import ValidationError, model_validator
 
 from .account_evidence import EvidenceModel, Hash, Identifier
 from .canonical import digest, utc_datetime, utc_string
 from .schedule import within_entry_window
 from .errors import OptionDomainError, require
+from .entry_preflight import EntryPreflightError, EntryPreflightEvidence
 from .market import OptionMarketEvidence
 from .models import OptionExecutionSpec, OptionOrderGroupCommand
 from .order_events import client_order_reference
@@ -115,6 +116,13 @@ class OptionRunnerDispatchClient(OptionServiceHttpClient):
         if (error["code"] == "OPTION_DISPATCH_NOT_STARTED" and isinstance(snapshot_hash, str)
                 and re.fullmatch(r"[0-9a-f]{64}", snapshot_hash)):
             return OptionDispatchNoEffect(error["message"], snapshot_hash, status=status)
+        if error['code'] in {'ENTRY_PROTECTION_ALREADY_TRIGGERED', 'ENTRY_SESSION_CLOSED'} and 'entry_preflight' in error:
+            try:
+                evidence = EntryPreflightEvidence.model_validate(error['entry_preflight'])
+            except (ValidationError, OptionDomainError):
+                pass
+            else:
+                return EntryPreflightError(error['code'], error['message'], evidence, status=status)
         return super()._service_error(error, status)
 
     async def submit(self, command, *, recover=False):
