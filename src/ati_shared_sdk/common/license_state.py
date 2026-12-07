@@ -1637,9 +1637,8 @@ class LocalLicenseManager:
         state = self.load_state()
         cloud_authorization = dict(state.get("cloud_authorization") or {})
         resolved_base_url = default_cloud_gateway_url()
-        resolved_token = str(
-            cloud_authorization.get("session_token") or default_cloud_session_token()
-        ).strip()
+        stored_session_token = str(cloud_authorization.get("session_token") or "").strip()
+        resolved_token = stored_session_token or default_cloud_session_token()
         runtime_access_token = _usable_runtime_access_token(cloud_authorization)
         auth_kwargs = (
             {"runtime_access_token": runtime_access_token}
@@ -1664,50 +1663,60 @@ class LocalLicenseManager:
         pnl_review_credit_estimate: Mapping[str, Any] | None = None
         if cloud_authorization.get("enabled") and (resolved_token or runtime_access_token):
             try:
-                me_response = self._cloud_request(
-                    "GET",
-                    "/cloud/auth/me",
-                    base_url=resolved_base_url,
-                    session_token=resolved_token,
-                    **auth_kwargs,
+                session_can_check_binding = bool(
+                    stored_session_token and not cloud_authorization.get("connector_managed")
                 )
-                credits_response = self._cloud_request(
-                    "GET",
-                    "/cloud/me/credits",
-                    base_url=resolved_base_url,
-                    session_token=resolved_token,
-                    **auth_kwargs,
-                )
-                try:
-                    estimate_response = self._cloud_request(
+                if session_can_check_binding and not runtime_access_token:
+                    state = self.revalidate_cloud_binding(session_only=True)
+                    binding_active = binding_active and bool(state.get("environment_id"))
+                if (state.get("cloud_authorization") or {}).get("enabled"):
+                    try:
+                        me_response = self._cloud_request(
+                            "GET", "/cloud/auth/me", base_url=resolved_base_url,
+                            session_token=resolved_token, **auth_kwargs,
+                        )
+                    except PermissionError as exc:
+                        if not (runtime_access_token and session_can_check_binding and self._is_cloud_unauthorized(exc)):
+                            raise
+                        # A Studio session can still check the environment after its bearer is revoked.
+                        state = self.revalidate_cloud_binding(session_only=True)
+                        binding_active = binding_active and bool(state.get("environment_id"))
+                        if (state.get("cloud_authorization") or {}).get("enabled"):
+                            auth_kwargs = {}
+                            me_response = self._cloud_request(
+                                "GET", "/cloud/auth/me", base_url=resolved_base_url, session_token=resolved_token,
+                            )
+                if me_response:
+                    credits_response = self._cloud_request(
                         "GET",
-                        "/cloud/local-runtime/ai/credit-estimates/pnl-review",
+                        "/cloud/me/credits",
                         base_url=resolved_base_url,
                         session_token=resolved_token,
                         **auth_kwargs,
                     )
-                    raw_estimate = estimate_response.get("estimate")
-                    if isinstance(raw_estimate, Mapping):
-                        pnl_review_credit_estimate = raw_estimate
-                except Exception:
-                    # Credit hints are optional and must never make account data fail.
-                    pnl_review_credit_estimate = None
+                    try:
+                        estimate_response = self._cloud_request(
+                            "GET",
+                            "/cloud/local-runtime/ai/credit-estimates/pnl-review",
+                            base_url=resolved_base_url,
+                            session_token=resolved_token,
+                            **auth_kwargs,
+                        )
+                        raw_estimate = estimate_response.get("estimate")
+                        if isinstance(raw_estimate, Mapping):
+                            pnl_review_credit_estimate = raw_estimate
+                    except Exception:
+                        # Credit hints are optional and must never make account data fail.
+                        pnl_review_credit_estimate = None
             except PermissionError as exc:
-                # Studio can revoke the bearer before the connector publishes
-                # its revoked grant. Only a rejected identity check invalidates
-                # the menu binding in that window. Leave the grant to its owner.
-                if (
-                    not me_response
-                    and runtime_access_token
-                    and cloud_authorization.get("connector_managed")
-                    and str(exc).startswith("cloud_request_failed:401:")
-                ):
+                # A rejected login requires reconnecting. Keep the saved binding
+                # until the environment lookup or connector confirms revocation.
+                if not me_response and self._is_cloud_unauthorized(exc):
                     binding_active = False
-                cloud_authorization["last_error"] = "cloud_account_authorization_failed"
                 me_response = {}
                 credits_response = {}
         elif binding_relevant:
-            cloud_authorization["last_error"] = "cloud_session_token_required"
+            binding_active = False
         user = me_response.get("user") if isinstance(me_response.get("user"), Mapping) else {}
         credits = credits_response if isinstance(credits_response, Mapping) else {}
         return {
@@ -1750,9 +1759,15 @@ class LocalLicenseManager:
         authorization = state.get("cloud_authorization")
         if not isinstance(authorization, Mapping) or not authorization.get("enabled"):
             return self.snapshot()
-        if not isinstance(state.get("runtime_lease"), Mapping):
-            return self.snapshot()
-        return self.heartbeat_runtime_lease()
+        if not isinstance(state.get("runtime_lease"), Mapping) or not cloud_license_sync_enabled():
+            return self._snapshot_from_state(state)
+        try:
+            return self.heartbeat_runtime_lease()
+        except PermissionError as exc:
+            if not self._is_cloud_unauthorized(exc):
+                raise
+            # The account summary can verify the binding using the independent Studio session.
+            return self._snapshot_from_state(state)
 
     def unbind_cloud_environment(self) -> None:
         state = self.load_state()
@@ -1764,7 +1779,11 @@ class LocalLicenseManager:
             base_url=default_cloud_gateway_url(), session_token=authorization.get('session_token') or '',
             runtime_access_token=_usable_runtime_access_token(authorization))
 
-    def revalidate_cloud_binding(self) -> dict[str, Any]:
+    @staticmethod
+    def _is_cloud_unauthorized(error: PermissionError) -> bool:
+        return str(error).startswith("cloud_request_failed:401:")
+
+    def revalidate_cloud_binding(self, *, session_only: bool = False) -> dict[str, Any]:
         state = self.load_state()
         cloud_authorization = dict(state.get("cloud_authorization") or {})
         if cloud_authorization.get('connector_managed'):
@@ -1775,10 +1794,10 @@ class LocalLicenseManager:
         if not cloud_authorization.get("enabled") or not environment_id:
             return self.snapshot()
         resolved_base_url = default_cloud_gateway_url()
-        resolved_token = str(
-            cloud_authorization.get("session_token") or default_cloud_session_token()
-        ).strip()
-        runtime_access_token = _usable_runtime_access_token(cloud_authorization)
+        resolved_token = str(cloud_authorization.get("session_token") or "").strip()
+        if not session_only and not resolved_token:
+            resolved_token = default_cloud_session_token()
+        runtime_access_token = None if session_only else _usable_runtime_access_token(cloud_authorization)
         auth_kwargs = (
             {"runtime_access_token": runtime_access_token}
             if runtime_access_token
@@ -1794,7 +1813,7 @@ class LocalLicenseManager:
             )
         except PermissionError as exc:
             detail = str(exc)
-            if (
+            if session_only or (
                 "cloud_request_failed:403:" not in detail
                 and "cloud_request_failed:404:" not in detail
                 and "cloud_session_token_required" not in detail
@@ -1804,7 +1823,9 @@ class LocalLicenseManager:
                 state,
                 reason="cloud_environment_not_active",
             )
-        items = response.get("items") if isinstance(response.get("items"), list) else []
+        items = response.get("items")
+        if not isinstance(items, list):
+            raise ValueError("cloud_environment_list_missing")
         active_environment = next(
             (
                 item
@@ -1815,17 +1836,19 @@ class LocalLicenseManager:
             ),
             None,
         )
-        cloud_authorization["last_revalidated_at"] = _utc_now().isoformat()
-        if active_environment is None:
-            return self._mark_cloud_binding_inactive(
-                state,
-                reason="cloud_environment_not_active",
-            )
-        else:
-            cloud_authorization["last_error"] = None
-        state["cloud_authorization"] = cloud_authorization
-        self.save_state(state)
-        return self.snapshot()
+        with self._lock:
+            current = self.load_state()
+            current_authorization = dict(current.get("cloud_authorization") or {})
+            if current.get("environment_id") != state.get("environment_id") or any(
+                current_authorization.get(key) != cloud_authorization.get(key)
+                for key in ("session_token", "runtime_access_token", "enabled", "connector_managed")
+            ):
+                return self._snapshot_from_state(current)
+            if active_environment is None:
+                return self._mark_cloud_binding_inactive(current, reason="cloud_environment_not_active")
+            current_authorization.update(last_revalidated_at=_utc_now().isoformat(), last_error=None)
+            current["cloud_authorization"] = current_authorization
+            return self._snapshot_from_state(self.save_state(current))
 
     def renew_runtime_lease(self) -> dict[str, Any]:
         state = self.load_state()
