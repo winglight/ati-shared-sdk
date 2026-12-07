@@ -64,8 +64,12 @@ class StockDispatchPayload(EvidenceModel):
                 (self.side == "SELL" and self.position_effect == "CLOSE"),
                 "DISPATCH_REQUEST_INVALID", "Cash sells require an explicit owned close.")
         canonical_bytes(self.adapter_parameters)
-        require(set(self.adapter_parameters) <= {"executionContext", "executionRequestTimeoutSeconds"},
+        early_fields = {"includeEarly", "conditionsIncludeEarly"}
+        require(set(self.adapter_parameters) <= {"executionContext", "executionRequestTimeoutSeconds"} | early_fields,
                 "DISPATCH_REQUEST_INVALID", "Guarded stock requests do not accept arbitrary adapter overrides.")
+        require(all(type(self.adapter_parameters[name]) is bool
+                    for name in early_fields & self.adapter_parameters.keys()),
+                "DISPATCH_REQUEST_INVALID", "IB EARLY order fields require explicit Booleans.")
         return self
 
     @classmethod
