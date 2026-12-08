@@ -135,9 +135,22 @@ LOCAL_SERVICE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
 }
 
 
-def cloud_license_sync_enabled() -> bool:
-    token = str(os.getenv("ATI_CLOUD_LICENSE_SYNC_ENABLED", "0")).strip().lower()
-    return token in {"1", "true", "yes", "on"}
+def cloud_license_sync_enabled(state: Mapping[str, Any] | None = None) -> bool:
+    configured = os.getenv("ATI_CLOUD_LICENSE_SYNC_ENABLED")
+    if configured is not None:
+        return configured.strip().lower() in {"1", "true", "yes", "on"}
+    if state is None:
+        return False
+    authorization = state.get("cloud_authorization") or {}
+    lease = state.get("runtime_lease") or {}
+    # A user-bound installation needs to renew its Cloud-signed lease.
+    # Unbound trials and connector-managed grants keep their own lifecycle.
+    return bool(authorization.get("enabled") and not authorization.get("connector_managed")
+        and state.get("environment_id") == authorization.get("environment_id")
+        and state.get("environment_id") and lease.get("cloud_lease_id")
+        and lease["cloud_lease_id"] == authorization.get("runtime_lease_id")
+        and (authorization.get("session_token") or authorization.get("runtime_access_token")
+             or authorization.get("session_token_present") or authorization.get("runtime_access_token_present")))
 
 
 def _configured_cloud_origin(name: str, fallback: str) -> str:
@@ -1759,7 +1772,7 @@ class LocalLicenseManager:
         authorization = state.get("cloud_authorization")
         if not isinstance(authorization, Mapping) or not authorization.get("enabled"):
             return self.snapshot()
-        if not isinstance(state.get("runtime_lease"), Mapping) or not cloud_license_sync_enabled():
+        if not isinstance(state.get("runtime_lease"), Mapping) or not cloud_license_sync_enabled(state):
             return self._snapshot_from_state(state)
         try:
             return self.heartbeat_runtime_lease()
@@ -1856,7 +1869,7 @@ class LocalLicenseManager:
         if cloud_authorization.get('connector_managed'):
             return self.snapshot()
         cloud_lease_id = str((state.get("runtime_lease") or {}).get("cloud_lease_id") or "")
-        if cloud_license_sync_enabled() and cloud_lease_id:
+        if cloud_license_sync_enabled(state) and cloud_lease_id:
             resolved_base_url = default_cloud_gateway_url()
             resolved_token = str(cloud_authorization.get("session_token") or default_cloud_session_token())
             runtime_access_token = _usable_runtime_access_token(cloud_authorization)
@@ -1935,7 +1948,7 @@ class LocalLicenseManager:
         if cloud_authorization.get('connector_managed'):
             return self.snapshot()
         cloud_lease_id = str((state.get("runtime_lease") or {}).get("cloud_lease_id") or "")
-        if cloud_license_sync_enabled() and cloud_lease_id:
+        if cloud_license_sync_enabled(state) and cloud_lease_id:
             resolved_base_url = default_cloud_gateway_url()
             resolved_token = str(cloud_authorization.get("session_token") or default_cloud_session_token())
             runtime_access_token = _usable_runtime_access_token(cloud_authorization)
