@@ -9,17 +9,20 @@ from .canonical import decimal_string, decimal_value
 from .models import ExecutionTarget
 
 
-class OptionReplaceRequest(EvidenceModel):
+class OptionCloseReprice(EvidenceModel):
     context: ExecutionTarget
     command_id: Identifier
     expected_version: int = Field(ge=1, le=2**53 - 1)
     new_signed_limit: str
-    quote_snapshot_hash: Hash
 
     @field_validator("new_signed_limit")
     @classmethod
     def exact_limit(cls, value):
         return decimal_string(decimal_value(value))
+
+
+class OptionReplaceRequest(OptionCloseReprice):
+    quote_snapshot_hash: Hash
 
 
 class ConfirmedOpenRepriceResult(EvidenceModel):

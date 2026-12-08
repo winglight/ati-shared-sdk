@@ -2,7 +2,7 @@
 
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
 from .account_evidence import EvidenceModel, Identifier
 from .canonical import decimal_string as S, decimal_value as D, utc_datetime
@@ -33,6 +33,20 @@ class OptionTrailMode(EvidenceModel):
     enabled: bool
     distances: dict[str, TrailDistances]
     quote_times: dict[str, str]
+    net_distance: str | None = None
+
+    @model_validator(mode='after')
+    def net_scope(self):
+        require(self.net_distance is None or (not self.distances and D(self.net_distance) > 0),
+                'TRAIL_LEVELS_UNAVAILABLE', 'Net trail distance must be positive.')
+        return self
+
+    @model_serializer(mode='wrap')
+    def preserve_per_leg_wire(self, handler):
+        result = handler(self)
+        if self.net_distance is None:
+            result.pop('net_distance', None)
+        return result
 
     def accepts(self, quotes):
         return all(quote.contract_id not in self.quote_times
@@ -71,12 +85,23 @@ def anchor_trail(price, stop, target, *, long, tick):
     return TrailDistances(stop=S(stop_distance), target=S(target_distance), tick=tick)
 
 
-def change_trail_mode(details, *, enabled, quotes):
+def change_trail_mode(details, *, enabled, quotes, net_value=None):
     """Use the effective per-leg levels, including persisted trailing checkpoints."""
     policy = details.exit_policy_override or details.spec.exit_policy
     previous = details.trail_mode
     if (previous is None and not enabled) or (previous is not None and previous.enabled == enabled):
         return {}
+    if policy.rule is None or policy.rule.mode not in {'any', 'trailLeg'}:
+        distance = None
+        if enabled:
+            stop = D(details.session.effective_stop_value)
+            require(net_value is not None and D(net_value) > stop, 'TRAIL_LEVEL_CROSSED',
+                    'The combination has reached its effective stop.')
+            distance = S(D(net_value) - stop)
+        mode = OptionTrailMode(enabled=enabled, distances={}, quote_times=previous.quote_times if previous else {},
+                               net_distance=distance if enabled else previous.net_distance)
+        return dict(trail_mode=mode.observed(quotes) if enabled else mode,
+                    trail_revision=details.trail_revision + 1, trailing_active=enabled)
     held = {leg.leg_id: leg.signed_contracts for leg in details.session.actual_legs if leg.signed_contracts}
     bindings = {binding.leg_id: binding.min_tick for binding in details.spec.bindings}
     prices = {quote.contract_id: quote for quote in quotes}

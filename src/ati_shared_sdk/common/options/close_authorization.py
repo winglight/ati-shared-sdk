@@ -128,10 +128,12 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
         # This passive limit still needs a real counterparty; it is no fill.
         limit = -decimal_value(shape.net_tick)
     if replacement is not None and replacement.reprice_request is not None:
-        requested = decimal_value(replacement.reprice_request.new_signed_limit)
-        require(requested <= limit and requested % decimal_value(shape.net_tick) == 0,
-                "PRICE_POLICY_EXCEEDED", "Requested replacement price exceeds current exit slippage or the native tick.")
-        limit = requested
+        previous_legs = {(leg.leg_id,leg.ratio_qty) for leg in replacement.previous_group.legs}
+        if previous_legs == {(leg.leg_id,abs(leg.ratio)) for leg in legs}:
+            requested = decimal_value(replacement.reprice_request.new_signed_limit)
+            require(requested % decimal_value(shape.net_tick) == 0,
+                    "PRICE_POLICY_EXCEEDED", "Requested replacement price is off the native tick.")
+            limit = min(requested, limit)
     require(limit != 0 or shape.zero_net_price, "ZERO_NET_PRICE_UNSUPPORTED", "The route does not accept zero net limits.")
     allocations = allocate_closing_lots(legs, groups, orders.lots)
     expiry = min(now + timedelta(seconds=10), utc_datetime(state.lease_expires_at))

@@ -69,6 +69,13 @@ def evaluate_exit(policy: OptionExitPolicy, state: ExitState, *, now: datetime,
         return ExitDecision("RECONCILE", "RESIDUAL_EXPOSURE", state)
     if liquidation_value is None:
         return ExitDecision("RECONCILE", "MARKET_DATA_UNAVAILABLE", state)
+    if trail_mode is not None and trail_mode.net_distance is not None:
+        value = D(liquidation_value)
+        if value <= state.effective_stop:
+            return ExitDecision('CLOSE', 'STOP', state)
+        if trail_mode.enabled:
+            state = replace(state, effective_stop=max(state.effective_stop, value - D(trail_mode.net_distance)),
+                            trailing_active=True)
     if policy.rule is not None:
         return evaluate_rule(policy, state, liquidation_value, leg_quotes, underlying_price, trail_mode=trail_mode)
     value = D(liquidation_value)
@@ -77,7 +84,7 @@ def evaluate_exit(policy: OptionExitPolicy, state: ExitState, *, now: datetime,
         stop = state.effective_stop
         highwater = value if state.highwater is None else max(state.highwater, value)
         active = state.trailing_active
-        if policy.trailing_enabled:
+        if policy.trailing_enabled and (trail_mode is None or trail_mode.net_distance is None):
             require(actual_entry_signed_premium is not None, "ENTRY_PREMIUM_UNKNOWN", "Trailing requires actual matched-group entry premium.")
             active |= value - D(actual_entry_signed_premium) >= D(policy.trailing_activation_profit)
             if active:
@@ -102,11 +109,12 @@ def evaluate_rule(policy, state, value, quotes, underlying_price, *, per_leg_onl
     stop, high = state.effective_stop, value if state.highwater is None else max(state.highwater, value)
     leg_stops, spot_stop, leg_targets = dict(state.leg_stops), state.underlying_stop, dict(state.leg_targets)
     active = trail_mode.enabled if trail_mode is not None else state.trailing_active
+    net_trail = trail_mode is not None and trail_mode.net_distance is not None
     trailing = rule.mode.startswith('trail')
     distance = D(policy.trailing_distance) if trailing else None
     reason = None
     triggered_legs = ()
-    if rule.mode == 'trailNet':
+    if rule.mode == 'trailNet' and not net_trail:
         stop, active = max(stop, high - distance), True
     elif rule.mode in {'any', 'trailLeg'}:
         if quotes is None or set(quotes) != {leg.leg_id for leg in rule.leg_prices}:
@@ -164,15 +172,16 @@ def evaluate_rule(policy, state, value, quotes, underlying_price, *, per_leg_onl
             reason = 'UNDERLYING_QUOTE_UNAVAILABLE'
         else:
             spot = D(underlying_price)
-            spot_stop = max(spot_stop, spot-distance) if up else min(spot_stop, spot+distance)
-            active = True
+            if not net_trail:
+                spot_stop = max(spot_stop, spot-distance) if up else min(spot_stop, spot+distance)
+                active = True
             if (spot <= spot_stop if up else spot >= spot_stop): reason = 'STOP'
     updated = ExitState(stop, high, active, leg_stops, spot_stop, leg_targets)
-    if trail_mode is None and not per_leg_only and rule.mode in {'net', 'trailNet', 'trailLeg', 'trailSpot'} and value <= stop:
+    if (trail_mode is None or net_trail) and not per_leg_only and rule.mode in {'net', 'trailNet', 'trailLeg', 'trailSpot'} and value <= stop:
         return ExitDecision('CLOSE', 'STOP', updated)
     if reason in {'STOP', 'TAKE_PROFIT'}:
         return ExitDecision('CLOSE', reason, updated, triggered_legs)
-    if trail_mode is None and not per_leg_only and (rule.mode == 'net' or trailing and rule.keep_take_profit) and policy.take_profit_value is not None and value >= D(policy.take_profit_value):
+    if (trail_mode is None or net_trail) and not per_leg_only and (rule.mode == 'net' or trailing and rule.keep_take_profit) and policy.take_profit_value is not None and value >= D(policy.take_profit_value):
         return ExitDecision('CLOSE', 'TAKE_PROFIT', updated)
     return ExitDecision('RECONCILE' if reason else 'HOLD', reason, updated)
 
