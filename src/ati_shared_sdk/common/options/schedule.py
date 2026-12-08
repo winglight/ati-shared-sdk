@@ -15,6 +15,26 @@ def ny_date(now):
     return now.astimezone(NY).date().isoformat()
 
 
+def intraday_exit_day(details):
+    policy = details.exit_policy_override or details.spec.exit_policy
+    if policy.overnight != 'DENY':
+        return None
+    if details.intraday_close_requested_at:
+        return ny_date(utc_datetime(details.intraday_close_requested_at))
+    due = ny_date(utc_datetime(details.effective_due_at or policy.due_at))
+    if details.entry_authorization is not None and not details.exit_policy_override and not details.effective_due_at:
+        risk = details.entry_authorization.risk_evidence
+        if risk is not None and risk.calendar is not None:
+            return min(due, risk.calendar.query.trade_date)
+    return due
+
+
+def require_current_intraday_exit(details, now):
+    day = intraday_exit_day(details)
+    require(day is None or ny_date(now) <= day, 'EXIT_SESSION_EXPIRED',
+            'The intraday exit expired. A new exit must be confirmed for the current session.')
+
+
 def entry_window(spec, day):
     policy = spec.entry_policy
     schedule = policy.schedule

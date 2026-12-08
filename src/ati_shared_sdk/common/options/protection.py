@@ -78,12 +78,21 @@ class ProtectionCloseRequest(ProtectionCommand):
     requested_groups: Epoch | None = None
     selected_leg_ids: list[Identifier] | None = Field(default=None,min_length=1,max_length=1)
     retry_selected_close: bool = False
+    requested_at: str | None = None
+
+    @field_validator('requested_at')
+    @classmethod
+    def request_clock(cls, value):
+        if value is not None:
+            utc_datetime(value)
+        return value
 
     @model_serializer(mode='wrap')
     def preserve_previous(self, handler):
         wire=handler(self)
         if self.selected_leg_ids is None:wire.pop('selected_leg_ids',None)
         if not self.retry_selected_close:wire.pop('retry_selected_close',None)
+        if self.requested_at is None:wire.pop('requested_at',None)
         return wire
 
 
@@ -440,6 +449,7 @@ class ProtectionDetails(EvidenceModel):
     active_close_intent_id: Identifier | None
     close_reason: str | None
     requested_groups: Epoch | None
+    intraday_close_requested_at: str | None = None
     selected_leg_ids: list[Identifier] | None = None
     managed_leg_exits: bool = False
     selected_close_retry: bool = False
@@ -498,7 +508,8 @@ class ProtectionDetails(EvidenceModel):
         if self.selected_leg_ids is None:wire.pop('selected_leg_ids',None)
         if not self.managed_leg_exits:wire.pop('managed_leg_exits',None)
         if not self.selected_close_retry:wire.pop('selected_close_retry',None)
-        for key in ('leg_stops', 'leg_targets', 'underlying_stop', 'underlying_evidence', 'exit_policy_override', 'effective_due_at', 'overnight_review', 'overnight_approval'):
+        for key in ('leg_stops', 'leg_targets', 'underlying_stop', 'underlying_evidence', 'exit_policy_override', 'effective_due_at',
+                    'overnight_review', 'overnight_approval', 'intraday_close_requested_at'):
             if not wire.get(key): wire.pop(key, None)
         if self.trail_mode is None:
             wire.pop('trail_mode', None)
