@@ -103,8 +103,6 @@ TOOLS = (
     tool('overnight_review', 'POST', '/rounds/{round_id}/overnight-review', 'Request the existing independent overnight carry review; does not authorize carry.'),
     tool('carry', 'POST', '/rounds/{round_id}/carry', 'Authorize the exact reviewed overnight carry under current CAS; requires explicit user authorization.'),
     tool('writer', 'GET', '/rounds/{round_id}/writer', 'Read current round writer/lease evidence without acquiring a lease.'),
-    tool('pending_fees', 'GET', '/baskets/{basket_id}/fees/pending', 'Read unallocated native fee evidence with pagination.'),
-    tool('allocate_fee', 'POST', '/baskets/{basket_id}/fees/allocate', 'Allocate an explicitly reviewed native fee using the original evidence and idempotency contract.'),
     tool('control_context', 'GET', '/rounds/{round_id}/control-context', 'Read exact current context/CAS needed by a round control.'),
     tool('recover_connection', 'POST', '/rounds/{round_id}/recover-connection', 'Restore reads, cancellations and reductions of an owned prepared Alpaca or IBKR PAPER round through the current same-account connection with exact context/CAS, including an unfilled order retained across reconnect. Preserves original plans, fills and financial scope. Requires explicit repair authorization; never permits old-scope opening or changes the current connection generation.'),
     tool('cancel', 'POST', '/rounds/{round_id}/cancel', 'Financial action: cancel the specified round opening order using current context/CAS. Requires user authorization.'),

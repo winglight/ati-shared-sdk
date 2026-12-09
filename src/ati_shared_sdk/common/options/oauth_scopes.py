@@ -12,13 +12,13 @@ _READ = """chain strategy_templates terminal_preferences direct_orders direct_or
 cloud_selections imports import import_reference import_history baskets basket preflight workspace
 market_history templates algorithm_options installed_templates template plan_defaults proposal grant
 rounds round execution order_identity reconciliation lifecycle review_lifecycle delivery_lots writer
-pending_fees control_context control health performance""".split()
+control_context control health performance""".split()
 _PREPARE = """trade_idea strategy_scan strategy_advice valuation selection_prices selection_history direct_preview gex_price_advice record_issue_retest save_funnel_scope submit_funnel_analysis import_selection receive_import
 review_import accept_import recommend_algorithm summarize_funnel estimate propose model_propose
 broker_preview prepare_plan apply_template save_preferences save_draft""".split()
 _TRADE = """save_terminal_preferences submit_direct_order direct_control direct_cancel archive_expired archive_basket revise_prices save_plan
 confirm_plan start daily_first stop_entries allocate_lifecycle delivery_close overnight_review carry
-allocate_fee recover_connection cancel close reprice tighten emergency_close""".split()
+recover_connection cancel close reprice tighten emergency_close""".split()
 _ADMIN = "sync_journal activate_account update_limits install_template".split()
 _BOTH = "review_plan adopt_proposal retire_unsent".split()
 TOOL_SCOPES = {

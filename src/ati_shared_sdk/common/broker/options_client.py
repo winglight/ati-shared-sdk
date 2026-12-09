@@ -252,6 +252,9 @@ class OptionsReadClientMixin:
     async def option_account_state(self, request: OptionScope) -> OptionAccountState:
         return await self._options_read("/account/state", request, OptionScope, OptionAccountState)
 
+    async def option_account_display(self, request: OptionScope) -> dict:
+        return await self._options_http('/account/display', dataclass_to_payload(request))
+
     async def list_option_contracts(self, request: OptionContractQuery) -> ContractPage:
         return await self._options_read("/contracts/query", request, OptionContractQuery, ContractPage)
 
