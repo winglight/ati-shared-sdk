@@ -89,6 +89,44 @@ def test_plan_retains_long_context_publication_receipts():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("native_end", "expected_end"), [
+    ("2025-05-15T23:59:59+00:00", "2025-05-15T23:59:59.999999+00:00"),
+    ("2025-05-15T23:59:59Z", "2025-05-15T23:59:59.999999+00:00"),
+    ("2025-05-16T00:00:00Z", "2025-05-16T00:00:00Z"),
+])
+async def test_simulation_report_retains_frozen_inclusive_end(monkeypatch, tmp_path, native_end, expected_end):
+    start = datetime.fromisoformat("2020-01-01T00:00:00Z")
+    end = datetime.fromisoformat("2025-05-15T23:59:59.999999Z")
+    request = {"symbols": ["MNQ"], "timeframe": "5m", "startTime": start.isoformat(), "endTime": end.isoformat()}
+    process = SimpleNamespace(
+        stdin=Mock(drain=AsyncMock()),
+        stdout=Mock(readline=AsyncMock(return_value=b"READY 5m\n")),
+        stderr=Mock(read=AsyncMock(return_value=b"")),
+        wait=AsyncMock(return_value=0),
+        returncode=0,
+    )
+    monkeypatch.setattr("asyncio.create_subprocess_exec", AsyncMock(return_value=process))
+    raw = {"runId": "retry", "window": {"startTime": start.isoformat(), "endTime": native_end}}
+    report_file = tmp_path / "studio-report.json"
+    report_file.write_text(json.dumps(raw))
+
+    async def bars(_timeframe):
+        yield columns(start)
+
+    report = await run_historical_studio(
+        tmp_path / "native", tmp_path, kind="simulation", run_id="retry", workflow={}, request=request,
+        start=start, end=end, read_batches=bars,
+    )
+
+    packed = process.stdin.write.call_args_list[0].args[0]
+    plan = json.loads(packed[4:])
+    assert plan["end"] == int(end.timestamp())
+    assert plan["request"]["endTime"] == end.isoformat()
+    assert report["window"] == {"startTime": start.isoformat(), "endTime": expected_end}
+    assert json.loads(report_file.read_text()) == raw
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("closed", "stderr", "return_code", "error_type", "message"), [
     (True, b"RUST_STUDIO_BAR_INVALID\n", 1, ValueError, "RUST_STUDIO_BAR_INVALID"),
     (True, b"", -9, ValueError, "RUST_STUDIO_PROCESS_FAILED: exitCode=-9"),

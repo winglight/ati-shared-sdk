@@ -929,6 +929,16 @@ async def run_historical_studio(
         if arrow is not None and arrow.redis_socket is None:
             await arrow.renew()
         report = await asyncio.to_thread(_read_report, output, run_id, report_decoder)
+        if kind == "simulation" and report_decoder is None and end.microsecond:
+            window = report.get("window")
+            rounded = datetime.fromtimestamp(_window_epoch(end, lower_bound=False), UTC)
+            if isinstance(window, dict) and window.get("endTime") in (
+                rounded.isoformat(), rounded.isoformat().replace("+00:00", "Z"),
+            ):
+                # The native replay uses integral-second bars. Restore the
+                # frozen inclusive bound only when the returned bound matches
+                # the exact projection sent to the native process.
+                window["endTime"] = end.astimezone(UTC).isoformat()
         if candidate_workflow_hash is not None:
             sidecar = await asyncio.to_thread((output / "candidate-ledger.json").read_bytes)
             ledger = json.loads(sidecar)
