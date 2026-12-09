@@ -36,7 +36,8 @@ def _derive_stage(path: str) -> str:
 def _derive_caller(request: Request) -> dict[str, Any]:
     headers = request.headers
     caller = (
-        headers.get("x-caller-service")
+        getattr(request.state, "audit_caller_service", None)
+        or headers.get("x-caller-service")
         or headers.get("x-service-name")
         or headers.get("x-forwarded-host")
     )
@@ -175,7 +176,6 @@ class AuditHTTPMiddleware:
         stage = _derive_stage(request.url.path)
         method = request.method.upper()
         route = request.url.path
-        caller = _derive_caller(request)
         query_params = {key: value for key, value in request.query_params.multi_items()}
         if '/mcp/oauth' in route or '/auth/oauth' in route:
             # OAuth requests can carry a code, state, PKCE binding or a callback
@@ -217,7 +217,8 @@ class AuditHTTPMiddleware:
                     "correlation_id": correlation_id,
                     "failure_category": "unhandled_exception",
                     "query": query_params,
-                    **caller,
+                    **_derive_caller(request),
+                    **self._request_diagnostics(request),
                 },
             )
             raise
@@ -242,9 +243,19 @@ class AuditHTTPMiddleware:
                 "query": query_params,
                 "error_detail": detail,
                 "failure_category": failure_category,
-                **caller,
+                **_derive_caller(request),
+                **self._request_diagnostics(request),
             },
         )
+
+    @staticmethod
+    def _request_diagnostics(request: Request) -> dict[str, Any]:
+        fields = {}
+        if (code := getattr(request.state, "audit_error_code", None)) is not None:
+            fields["error_code"] = code
+        if (refresh := getattr(request.state, "audit_snapshot_refresh", None)) is not None:
+            fields["snapshot_refresh"] = refresh
+        return fields
 
     @staticmethod
     def _request_ids(request: Request) -> tuple[str | None, str | None]:

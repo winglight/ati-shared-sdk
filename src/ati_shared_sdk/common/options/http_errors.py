@@ -29,11 +29,12 @@ async def option_error_response(request: Request, exc: OptionDomainError):
     if status == 422 and exc.code not in INPUT_UNAVAILABLE and (exc.code.endswith("_UNAVAILABLE") or exc.code.endswith("_UNCONFIGURED")):
         status = 503
     correlation_id = getattr(request.state, "request_id", None) or str(uuid4())
+    code = exc.code if re.fullmatch(r"[A-Z][A-Z0-9_]{2,95}", exc.code) else None
+    request.state.audit_error_code = code
     if status == 503:
-        code = exc.code if re.fullmatch(r"[A-Z][A-Z0-9_]{2,95}", exc.code) else "OPTIONS_UNAVAILABLE"
         route = getattr(request.scope.get("route"), "path", None)
         LOGGER.warning("Option dependency unavailable", extra={
-            "event": "options.dependency_unavailable", "error_code": code,
+            "event": "options.dependency_unavailable", "error_code": code or "OPTIONS_UNAVAILABLE",
             "request_id": correlation_id, "route": route, "status_code": status,
             "cause_type": type(exc.__cause__).__name__ if exc.__cause__ is not None else None,
         })
