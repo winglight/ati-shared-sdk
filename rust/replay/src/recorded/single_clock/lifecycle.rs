@@ -1677,7 +1677,7 @@ impl<'a> Ledger<'a> {
         }
 
         if self.entry_geometry && (!matches!(self.exit.stop, Some((_, HardStop::Reference {..})))
-            || !matches!(self.exit.target, Some((_, ProfitTarget::Reference(_))))
+            || !matches!(self.exit.target, Some((_, ProfitTarget::Reference(_) | ProfitTarget::Rr(_))))
             || self.exit.break_even.is_some() || self.exit.trailing.is_some() || self.exit.staged.is_some()
             || !self.exit.partials.is_empty() || self.exit.reverse_rule.is_some() || !self.exit.exits.is_empty()) {
             return Err(invalid("strategy_entry_geometry_requires_unique_reference_rules"));
@@ -2135,10 +2135,18 @@ impl<'a> Ledger<'a> {
             return Some(("strategy_entry_geometry_requires_exact_next_open", trace()));
         }
         let Some((_, stop @ HardStop::Reference { name: stop_name, .. })) = self.exit.stop.as_ref() else { unreachable!() };
-        let Some((_, ProfitTarget::Reference(target_name))) = self.exit.target.as_ref() else { unreachable!() };
+        let Some((_, target_rule)) = self.exit.target.as_ref() else { unreachable!() };
         if !order.references.is_object() { return Some(("strategy_entry_geometry_missing_references", trace())); }
-        let (Some(_), Some(target)) = (order.references[stop_name].as_f64(), order.references[target_name].as_f64()) else {
+        if order.references[stop_name].as_f64().is_none() {
             return Some(("strategy_entry_geometry_invalid_references", trace()));
+        }
+        let target_reference = match target_rule {
+            ProfitTarget::Reference(name) => match order.references[name].as_f64() {
+                Some(target) => Some(target),
+                None => return Some(("strategy_entry_geometry_invalid_references", trace())),
+            },
+            ProfitTarget::Rr(_) => None,
+            _ => unreachable!(),
         };
         let frozen_stop = stop.reference(&order.references, order.side).expect("validated stop reference");
         if order.effective_stop.as_ref().is_some_and(|price| price.as_f64() != Some(frozen_stop)) {
@@ -2147,8 +2155,28 @@ impl<'a> Ledger<'a> {
         let tick = self.terms.tick_size;
         let short = order.side == Side::Short;
         let stop = quantize(frozen_stop, tick, short);
-        let target = quantize(target, tick, short);
         if frozen_stop == 0.0 || stop == 0.0 { return Some(("strategy_entry_geometry_unusable_zero_stop", trace())); }
+        if let ProfitTarget::Rr(rr) = target_rule {
+            let direction = order.side.direction();
+            let entry = self.terms.slipped(raw, direction);
+            let prices = || json!({"priceBasis":"slipped_next_open","rawOpen":raw,"entryPrice":entry,"stopPrice":stop});
+            if !entry.is_finite() || !stop.is_finite() {
+                return Some(("strategy_entry_geometry_invalid_prices", trace()));
+            }
+            // Use the same stop and slipped entry as fill(), but never treat
+            // adverse slippage as rescuing an open through the frozen stop.
+            if [raw, entry].into_iter().any(|price| {
+                (price - frozen_stop) * direction <= 0.0 || (price - stop) * direction <= 0.0
+            }) {
+                return Some(("strategy_entry_geometry_on_or_through_stop", prices()));
+            }
+            let target = entry + (entry - stop) * *rr;
+            if !target.is_finite() || (target - entry) * direction <= 0.0 {
+                return Some(("strategy_entry_geometry_invalid_target_rr", prices()));
+            }
+            return None;
+        }
+        let target = quantize(target_reference.expect("validated fixed target reference"), tick, short);
         let entry = raw + order.side.direction() * self.terms.slippage_ticks.ceil() * tick;
         let prices = || json!({"priceBasis":"slipped_next_open","rawOpen":raw,"entryPrice":entry,"stopPrice":stop,"targetPrice":target});
         if (entry - stop) * order.side.direction() <= 0.0 {
