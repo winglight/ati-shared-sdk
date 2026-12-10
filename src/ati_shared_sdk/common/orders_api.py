@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Literal, Mapping, Sequence
 
 import httpx
@@ -23,7 +23,6 @@ __all__ = [
     "OrderRecordPayload",
     "OrderListResponse",
     "AccountOrderHistoryScope",
-    "OrderSyncResponse",
     "OrderServiceClient",
     "OrderServiceError",
     "OrderServiceResponseError",
@@ -154,33 +153,6 @@ class OrderListResponse(BaseModel):
     has_next: bool = Field(..., description="Whether more records are available")
     account_scope: AccountOrderHistoryScope | None = Field(
         default=None, description="Exact verified account filter receipt, when requested",
-    )
-
-
-class OrderSyncResponse(BaseModel):
-    """Response payload structure for the order synchronisation endpoint."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    accepted: bool = Field(
-        default=True,
-        description="Whether the manual synchronisation request was accepted",
-    )
-    job_id: str = Field(
-        ...,
-        description="Identifier of the background synchronisation job",
-    )
-    started: bool = Field(
-        default=True,
-        description="Whether a new background job was started",
-    )
-    status: str = Field(
-        default="running",
-        description="Current state of the background synchronisation request",
-    )
-    received_at: datetime = Field(
-        default_factory=lambda: datetime.now(timezone.utc),
-        description="Timestamp reported by the downstream service",
     )
 
 
@@ -598,12 +570,6 @@ class OrderServiceClient:
                 or not isinstance(payload.get("positions"), list)):
             raise OrderServiceResponseError(502, "Current strategy position projection unavailable")
         return payload
-
-    async def sync_orders(self, *, timeout: float | None = None) -> OrderSyncResponse:
-        """Request synchronisation with the downstream broker service."""
-
-        payload = await self._request("POST", "/orders/sync", timeout=timeout)
-        return OrderSyncResponse.model_validate(payload)
 
     async def list_trade_logs(
         self,

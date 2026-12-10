@@ -94,7 +94,6 @@ TOOLS = (
     tool('execution', 'GET', '/rounds/{round_id}/execution', 'Read scoped native orders, fills, fee and ownership evidence with pagination.'),
     tool('order_identity', 'GET', '/rounds/{round_id}/execution/groups/{group_id}/identity', 'Read the exact owned original order group client reference and verified native broker order links, including after reconnect. Retained evidence only; no order submission or recovery mutation.'),
     tool('retire_unsent', 'POST', '/rounds/{round_id}/retire-unsent', 'Administrator-only recovery of an expired PAPER opening proven never sent by Orders native-attempt ledger, linkage, status and fill checks. Releases only that unused claim and retains local NOT_SENT evidence. Rejects any native attempt; never fabricates broker cancellation or fills. Requires explicit repair authorization and exact current same-account context/CAS.'),
-    tool('reconciliation', 'GET', '/rounds/{round_id}/reconciliation', 'Read round reconciliation gaps; unknown stays unknown.'),
     tool('lifecycle', 'GET', '/rounds/{round_id}/lifecycle', 'Read native exercise, assignment and expiry evidence with pagination; absent events are not fabricated.'),
     tool('review_lifecycle', 'GET', '/rounds/{round_id}/lifecycle-review', 'Read an exact native lifecycle event and its ownership/allocation review.'),
     tool('allocate_lifecycle', 'POST', '/rounds/{round_id}/lifecycle-review/allocate', 'Allocate the explicitly reviewed native lifecycle event using the existing evidence/CAS checks.'),

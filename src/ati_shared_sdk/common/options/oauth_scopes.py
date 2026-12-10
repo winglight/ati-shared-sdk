@@ -11,7 +11,7 @@ DEFAULT_SCOPES = SCOPES[:2]
 _READ = """chain strategy_templates terminal_preferences direct_orders direct_order direct_history direct_controls algorithm_providers gex_price_result funnel execution_issues context capabilities account_snapshot limits account_readiness
 cloud_selections imports import import_reference import_history baskets basket preflight workspace
 market_history templates algorithm_options installed_templates template plan_defaults proposal grant
-rounds round execution order_identity reconciliation lifecycle review_lifecycle delivery_lots writer
+rounds round execution order_identity lifecycle review_lifecycle delivery_lots writer
 control_context control health performance""".split()
 _PREPARE = """trade_idea strategy_scan strategy_advice valuation selection_prices selection_history direct_preview gex_price_advice record_issue_retest save_funnel_scope submit_funnel_analysis import_selection receive_import
 review_import accept_import recommend_algorithm summarize_funnel estimate propose model_propose

@@ -91,7 +91,6 @@ class DemoModeMiddleware(BaseHTTPMiddleware):
         "/license/renew",
         "/license/waiting-list",
         "/orders/cancel_all",
-        "/orders/sync",
     )
     _write_block_contains = (
         "/delete",
