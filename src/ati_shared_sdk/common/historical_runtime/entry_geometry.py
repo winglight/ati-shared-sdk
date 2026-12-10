@@ -13,6 +13,7 @@ def entry_geometry_rejection(owner, execution, pending, bar, ee_spec, *, symbol)
     from ati_shared_sdk.common.order_lifecycle import _exact_next_open_epoch
     from ati_shared_sdk.common.pricing_defaults import normalize_stop_order_price
     from ati_shared_sdk.common.risk_ee_spec import resolve_ee_rule_semantic
+    from .prices import _on_grid, execution_price_increment
 
     def finite(value):
         if type(value) not in (int, float):
@@ -93,7 +94,10 @@ def entry_geometry_rejection(owner, execution, pending, bar, ee_spec, *, symbol)
         # No signal-supplied target or execution-bar high/low enters admission.
         rr = target_rule.params["rr"]
         target = entry + (entry - stop) * rr
-        if not finite(target) or (target <= entry if side == "LONG" else target >= entry):
+        if not finite(target):
+            return reject("invalid_target_rr", **trace)
+        order_target = _on_grid(target, execution_price_increment(pending.symbol), up=side == "LONG")
+        if not finite(order_target) or (order_target <= entry if side == "LONG" else order_target >= entry):
             return reject("invalid_target_rr", **trace)
         return None
 
