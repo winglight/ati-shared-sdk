@@ -12,6 +12,8 @@ def entry_geometry_rejection(owner, execution, pending, bar, ee_spec, *, symbol)
     """
     from ati_shared_sdk.common.order_lifecycle import _exact_next_open_epoch
     from ati_shared_sdk.common.pricing_defaults import normalize_stop_order_price
+    from ati_shared_sdk.common.risk_ee_spec import resolve_ee_rule_semantic
+    from .prices import _on_grid, execution_price_increment
 
     def finite(value):
         if type(value) not in (int, float):
@@ -48,8 +50,9 @@ def entry_geometry_rejection(owner, execution, pending, bar, ee_spec, *, symbol)
     if not isinstance(refs, Mapping):
         return reject("missing_references")
     stop_reference = refs.get(stop_rule.params.get("reference") or "structureExtreme")
-    target_reference = refs.get(target_rule.params.get("reference"))
-    if not all(finite(v) for v in (stop_reference, target_reference)):
+    target_is_rr = resolve_ee_rule_semantic(target_rule.type, target_rule.params) == "take_profit.rr"
+    target_reference = None if target_is_rr else refs.get(target_rule.params.get("reference"))
+    if not finite(stop_reference) or (not target_is_rr and not finite(target_reference)):
         return reject("invalid_references")
     offset = stop_rule.params.get("offsetTicks", 0)
     tick = stop_rule.params.get("tickSize", 0)
@@ -72,12 +75,34 @@ def entry_geometry_rejection(owner, execution, pending, bar, ee_spec, *, symbol)
             for value in overrides):
         return reject("conflicting_stop_reference")
     stop = normalize_stop_order_price(frozen_stop, symbol=pending.symbol, side=side.lower())
-    target = normalize_stop_order_price(target_reference, symbol=pending.symbol, side=side.lower())
     if frozen_stop == 0 or stop == 0:
         return reject("unusable_zero_stop")
     entry = owner._adverse_slippage_price(float(raw_open), execution,
                                         order_side=pending.side, symbol=pending.symbol)
-    trace = {"rawOpen": raw_open, "entryPrice": entry, "stopPrice": stop, "targetPrice": target}
+    trace = {"rawOpen": raw_open, "entryPrice": entry, "stopPrice": stop}
+    if target_is_rr:
+        if not all(finite(v) for v in (entry, stop)):
+            return reject("invalid_prices")
+        # An executable slipped fill must not revive an entry invalid at the
+        # observed open. Check the unrounded reference too: ordinary EE
+        # binding rejects a fill on/through that level before seeding initialR.
+        if ((min(raw_open, entry) <= max(stop, frozen_stop)) if side == "LONG"
+                else (max(raw_open, entry) >= min(stop, frozen_stop))):
+            return reject("on_or_through_stop", **trace)
+        # The regular historical EE initializes its RR target from the actual
+        # fill and normalized stop, then aligns its limit at the broker boundary.
+        # No signal-supplied target or execution-bar high/low enters admission.
+        rr = target_rule.params["rr"]
+        target = entry + (entry - stop) * rr
+        if not finite(target):
+            return reject("invalid_target_rr", **trace)
+        order_target = _on_grid(target, execution_price_increment(pending.symbol), up=side == "LONG")
+        if not finite(order_target) or (order_target <= entry if side == "LONG" else order_target >= entry):
+            return reject("invalid_target_rr", **trace)
+        return None
+
+    target = normalize_stop_order_price(target_reference, symbol=pending.symbol, side=side.lower())
+    trace["targetPrice"] = target
     if not all(math.isfinite(v) for v in (entry, stop, target)):
         return reject("invalid_prices")
     if (entry <= stop if side == "LONG" else entry >= stop):

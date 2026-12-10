@@ -51,7 +51,9 @@ def validate_strategy_entry_geometry_ee(spec):
         return get(rule, "semantic") or resolve_ee_rule_semantic(get(rule, "type"), params(rule))
 
     stop = [rule for layer, rule in rules if layer == "risk" and semantic(rule) == "hard_stop.reference_price"]
-    target = [rule for layer, rule in rules if layer == "profit" and semantic(rule) == "take_profit.reference_price"]
+    target = [rule for layer, rule in rules if layer == "profit" and semantic(rule) in {
+        "take_profit.reference_price", "take_profit.rr",
+    }]
     if len(stop) != 1 or len(target) != 1:
         raise ValueError("strategy_entry_geometry_requires_unique_reference_rules")
     if len(rules) != 2:
@@ -60,7 +62,18 @@ def validate_strategy_entry_geometry_ee(spec):
                       if layer == "risk" and semantic(rule) == "hard_stop.reference_price")
     if first_stop is not stop[0]:
         raise ValueError("strategy_entry_geometry_conflicting_stop_reference")
-    for rule, default in ((stop[0], "structureExtreme"), (target[0], None)):
+    if semantic(target[0]) == "take_profit.reference_price":
+        reference_rules = ((stop[0], "structureExtreme"), (target[0], None))
+    else:
+        rr = get(params(target[0]), "rr")
+        try:
+            valid_rr = type(rr) in (int, float) and math.isfinite(rr) and rr > 0
+        except OverflowError:
+            valid_rr = False
+        if not valid_rr:
+            raise ValueError("strategy_entry_geometry_invalid_target_rr")
+        reference_rules = ((stop[0], "structureExtreme"),)
+    for rule, default in reference_rules:
         values = params(rule)
         name = get(values, "reference", default)
         if not isinstance(name, str) or not name.strip():
