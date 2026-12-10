@@ -2171,7 +2171,11 @@ impl<'a> Ledger<'a> {
                 return Some(("strategy_entry_geometry_on_or_through_stop", prices()));
             }
             let target = entry + (entry - stop) * *rr;
-            if !target.is_finite() || (target - entry) * direction <= 0.0 {
+            if !target.is_finite() {
+                return Some(("strategy_entry_geometry_invalid_target_rr", prices()));
+            }
+            let order_target = quantize(target, tick, !short);
+            if !order_target.is_finite() || (order_target - entry) * direction <= 0.0 {
                 return Some(("strategy_entry_geometry_invalid_target_rr", prices()));
             }
             return None;
