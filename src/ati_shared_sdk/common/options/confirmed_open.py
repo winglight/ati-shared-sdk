@@ -1,5 +1,5 @@
 """Exact user-confirmed limit order submitted by the authenticated Options service."""
-from pydantic import model_validator
+from pydantic import model_serializer, model_validator
 
 from .account_evidence import EvidenceModel, Identifier, account_key
 from .canonical import digest
@@ -13,6 +13,14 @@ from .protection import ProtectionOrdersQuery
 class ConfirmedOptionOpen(EvidenceModel):
     order_id: Identifier
     spec: OptionExecutionSpec
+    trail_stop_enabled: bool = False
+
+    @model_serializer(mode='wrap')
+    def preserve_original_open_request(self, handler):
+        result = handler(self)
+        if not self.trail_stop_enabled:
+            result.pop('trail_stop_enabled', None)
+        return result
 
     @model_validator(mode='after')
     def direct_limit(self):
@@ -23,6 +31,8 @@ class ConfirmedOptionOpen(EvidenceModel):
                 and self.spec.confirmation.manual_override_reason == 'USER_FIXED_PER_LEG_LIMIT_PRICES',
                 'CONFIRMED_OPEN_INVALID', 'An exact manually confirmed direct limit is required.')
         require(len(self.order_id) <= 120, 'CONFIRMED_OPEN_INVALID', 'Order identity is too long.')
+        require(not self.trail_stop_enabled or self.spec.plan_profile != 'T07',
+                'EXIT_RULE_INVALID', 'Trail Stop and an explicit T07 trailing rule are separate choices.')
         return self
 
     def scope(self):
