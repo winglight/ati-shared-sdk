@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Awaitable, Callable, Mapping
 from uuid import uuid4
 
@@ -54,6 +55,8 @@ from .options_client import OptionsReadClientMixin
 
 
 LOGGER = logging.getLogger(__name__)
+LAST_REPLAY_TIMEOUT = 1.5
+LAST_REPLAY_MAX_AGE = timedelta(seconds=4)
 
 
 async def _renew_stream_owner(client: "BrokerRunnerClient", stream_id: str, owner_id: str) -> None:
@@ -82,6 +85,7 @@ class _RemoteStream:
         item_cls: type[Any] | None,
         owner_id: str | None = None,
         heartbeat_timeout_seconds: float | None = None,
+        replayable: bool = False,
     ) -> None:
         self._client = client
         self._stream_id = stream_id
@@ -92,6 +96,8 @@ class _RemoteStream:
         self.last_sequence: int | None = None
         self.last_envelope: Mapping[str, Any] | None = None
         self._owner_id = owner_id
+        self._replayable = replayable and bool(owner_id)
+        self._replay_buffer: deque[Mapping[str, Any]] = deque()
         self._heartbeat_interval = (
             max(1.0, float(heartbeat_timeout_seconds) / 3.0)
             if owner_id and heartbeat_timeout_seconds
@@ -108,8 +114,19 @@ class _RemoteStream:
 
     async def __anext__(self) -> Any:
         while True:
-            message = await self._next_message()
+            message = (self._replay_buffer.popleft() if self._replay_buffer else await self._next_message())
             if isinstance(message, Mapping):
+                if self._replayable and type(message.get("sequence")) is int:
+                    if message.get("stream_id") != self._stream_id:
+                        raise BrokerError("Native Last envelope belongs to another stream",
+                                          code="broker_last_stream_identity_changed")
+                    expected = (self.last_sequence or 0) + 1
+                    actual = message["sequence"]
+                    if actual > 0 and actual < expected:
+                        continue  # A buffered event can also arrive through pub/sub.
+                    if actual > expected:
+                        await self._recover_last(expected, actual, message)
+                        continue
                 self._accept_envelope(message)
             payload = message.get("payload") if isinstance(message, Mapping) else message
             if isinstance(message, Mapping) and message.get("event_kind") == "status":
@@ -129,6 +146,34 @@ class _RemoteStream:
                     return screener_snapshot_from_payload(payload)
                 return dataclass_from_payload(self._item_cls, payload)
             return payload
+
+    async def _recover_last(self, expected: int, actual: int, following: Mapping[str, Any]) -> None:
+        try:
+            async with asyncio.timeout(LAST_REPLAY_TIMEOUT):
+                response = await self._client._post(
+                    f"/broker/streams/{self._stream_id}/last-replay",
+                    {"owner_id": self._owner_id, "first": expected, "last": actual - 1},
+                )
+            events = response["events"]
+            if (not isinstance(events, list) or len(events) != actual - expected
+                    or any(not isinstance(item, Mapping) or item.get("stream_id") != self._stream_id
+                           or type(item.get("sequence")) is not int or item["sequence"] != sequence
+                           or item.get("event_kind") != "data"
+                           for sequence, item in enumerate(events, expected))):
+                raise ValueError("Last replay sequence or source is incomplete")
+            now = datetime.now(timezone.utc)
+            if any(not timedelta(0) <= now - datetime.fromisoformat(item["payload"]["time"]) <= LAST_REPLAY_MAX_AGE
+                   for item in events):
+                raise ValueError("Last replay is outside the live evidence window")
+        except (BrokerError, httpx.TransportError, TimeoutError, ArithmeticError, KeyError, TypeError, ValueError) as error:
+            raise BrokerError(
+                "The native trade stream has an unrecovered sequence gap",
+                code="broker_last_replay_unavailable",
+                details={"streamId": self._stream_id, "expected": expected, "actual": actual},
+            ) from error
+        self._replay_buffer.extend(events)
+        self._replay_buffer.append(following)
+        LOGGER.info("Recovered %s native Last events for stream %s", len(events), self._stream_id)
 
     async def _next_message(self) -> Any:
         if self._closed:
@@ -802,6 +847,7 @@ class BrokerRunnerClient(OptionsReadClientMixin):
             item_cls=item_cls,
             owner_id=owner_id,
             heartbeat_timeout_seconds=handle.get("heartbeat_timeout_seconds"),
+            replayable=handle.get("replayable") is True,
         )
 
     def _ensure_event_tasks(self) -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -39,6 +40,55 @@ class _PubSub:
     async def listen(self, channel: str) -> _Listener:
         self.channel = channel
         return self.listener
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete_replay", [True, False])
+async def test_live_last_repairs_a_missing_mnq_print_without_reopening(complete_replay):
+    now = datetime.now(UTC)
+
+    def event(sequence, price, seconds_ago):
+        return {"stream_id": "mnq-last", "stream_type": "tick_by_tick", "sequence": sequence,
+                "event_kind": "data", "payload": {"price": price, "size": 1,
+                    "time": (now - timedelta(seconds=seconds_ago)).isoformat()}}
+
+    first = event(51, 26055.75, 2)
+    missed_touch = event(52, 26031.25, 1)
+    following = event(53, 26045.00, 0)
+    listener = _Listener([first, following, missed_touch, event(54, 26045.50, 0)])
+    client = BrokerRunnerClient(object())
+    client._pubsub = _PubSub(listener)
+    client._delete = AsyncMock()
+    calls = []
+
+    async def post(path, payload, **kwargs):
+        calls.append((path, payload))
+        if path == "/broker/streams/tick-by-tick":
+            return {"stream_id": "mnq-last", "channel": "fixture", "owner_id": "fixture-owner", "replayable": True}
+        if path == "/broker/streams/mnq-last/last-replay":
+            if payload["first"] == 1:  # Cover activation races as well as interruptions.
+                return {"events": [event(sequence, 26055.75, 2) for sequence in range(1, 51)]}
+            return {"events": [missed_touch] if complete_replay else []}
+        raise AssertionError(path)
+
+    client._post = post
+    stream = await client.stream_tick_by_tick_data({"symbol": "MNQ"}, tick_type="Last")
+    try:
+        for _ in range(51):
+            assert (await anext(stream))["price"] == 26055.75
+        if complete_replay:
+            assert [(await anext(stream))["price"] for _ in range(3)] == [26031.25, 26045.00, 26045.50]
+            assert stream.last_sequence == 54
+        else:
+            with pytest.raises(BrokerError) as error:
+                await anext(stream)
+            assert error.value.code == "broker_last_replay_unavailable"
+            assert stream.last_sequence == 51
+        assert calls[-1] == ("/broker/streams/mnq-last/last-replay",
+                             {"owner_id": "fixture-owner", "first": 52, "last": 52})
+        assert sum(path == "/broker/streams/tick-by-tick" for path, _ in calls) == 1
+    finally:
+        await stream.aclose()
 
 
 def _request() -> ScreenerDiscoveryRequest:
