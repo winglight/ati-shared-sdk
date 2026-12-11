@@ -38,12 +38,12 @@ def test_typed_lease_transport_preserves_exact_scope_command_and_explicit_servic
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("field", ["account", "generation", "session", "owner", "epoch", "unknown", "float", "duplicates", "status", "bad-json", "error-shape"])
+@pytest.mark.parametrize("field", ["account", "profile", "session", "owner", "epoch", "unknown", "float", "duplicates", "status", "bad-json", "error-shape"])
 def test_malformed_or_mismatched_orders_response_cannot_establish_writer_authority(field):
     async def scenario():
         body = deepcopy(RESULT)
         if field == "account": body["execution_target"]["account_id"] = "other"
-        if field == "generation": body["execution_target"]["expected_generation"] = 2
+        if field == "profile": body["execution_target"]["profile_id"] = "other"
         if field == "session": body["protection_session_id"] = "other"
         if field == "owner": body["guardian_instance_id"] = "other"
         if field == "epoch": body["guardian_epoch"] = 3
@@ -58,6 +58,19 @@ def test_malformed_or_mismatched_orders_response_cannot_establish_writer_authori
             with pytest.raises(OptionDomainError, match="ORDERS_CONTROL_RESPONSE_INVALID") as exc:
                 await client.claim_writer("session", CLAIM)
             assert exc.value.status == 502
+    asyncio.run(scenario())
+
+
+def test_lease_receipt_can_retain_a_previous_connection_on_the_same_account():
+    async def scenario():
+        body = deepcopy(RESULT)
+        body["execution_target"]["expected_generation"] = 2
+        transport = httpx.MockTransport(lambda request: httpx.Response(200, content=canonical_bytes(body)))
+        async with httpx.AsyncClient(transport=transport, base_url="http://orders") as http:
+            client = OptionOrdersClient("http://orders", service_token="r" * 32, client=http)
+            result = await client.claim_writer("session", CLAIM)
+            assert result.execution_target.expected_generation == 2
+
     asyncio.run(scenario())
 
 

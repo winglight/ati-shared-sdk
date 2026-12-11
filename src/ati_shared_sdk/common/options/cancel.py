@@ -7,7 +7,7 @@ from typing import Literal
 from algo_trader_broker_sdk.options import OptionCancelAcknowledgement, option_from_payload
 from pydantic import Field, model_validator
 
-from .account_evidence import EvidenceModel, Hash, Identifier
+from .account_evidence import EvidenceModel, Hash, Identifier, execution_account_key
 from .canonical import digest, utc_datetime
 from .errors import require
 from .models import ExecutionTarget, OptionOrderGroupCommand, CommandAccepted
@@ -30,7 +30,7 @@ class OptionCancelCommand(EvidenceModel):
 
     @model_validator(mode="after")
     def scope(self):
-        require(self.request.context == self.original.order_group.execution_target,
+        require(execution_account_key(self.request.context) == execution_account_key(self.original.order_group.execution_target),
                 "EXECUTION_TARGET_CHANGED", "Cancellation belongs to another order account.")
         return self
 
@@ -51,7 +51,7 @@ class OptionUnsentCancellation(EvidenceModel):
 
     @model_validator(mode="after")
     def scope(self):
-        require(self.request.context == self.original.order_group.execution_target
+        require(execution_account_key(self.request.context) == execution_account_key(self.original.order_group.execution_target)
                 and (self.issuer in {"risk", "EMERGENCY"} or self.original.order_group.action == "OPEN"),
                 "UNSENT_CANCELLATION_INVALID", "Local cancellation must retain the exact order and authorized issuer.")
         utc_datetime(self.canceled_at)

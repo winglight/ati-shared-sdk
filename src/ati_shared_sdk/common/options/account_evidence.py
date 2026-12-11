@@ -29,6 +29,10 @@ def account_key(target: ExecutionTarget) -> str:
     return digest([target.broker, target.environment, target.account_id])
 
 
+def execution_account_key(target: ExecutionTarget) -> str:
+    return digest([target.broker, target.environment, target.account_id, target.profile_id])
+
+
 class OptionAccountCapabilities(EvidenceModel):
     execution_target: ExecutionTarget
     approval_status: Literal["ALLOWED", "DENIED", "UNKNOWN"]

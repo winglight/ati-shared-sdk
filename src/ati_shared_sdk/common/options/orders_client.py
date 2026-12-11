@@ -307,8 +307,10 @@ class OptionOrdersClient(OptionServiceHttpClient):
         payload = await self._response(path + "/" + operation if operation else path, target,
             request.model_dump(mode="json") if request is not None else None)
         try:
+            from .account_evidence import execution_account_key
             result = WriterLease.model_validate(payload)
-            require(result.execution_target == target and result.protection_session_id == session_id,
+            require(execution_account_key(result.execution_target) == execution_account_key(target)
+                    and result.protection_session_id == session_id,
                     "EXECUTION_TARGET_CHANGED", "Orders returned another lease scope.")
             if request:
                 require(result.guardian_instance_id == request.guardian_instance_id, "WRITER_FENCED", "Orders returned another writer.")
