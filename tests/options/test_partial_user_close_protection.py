@@ -7,6 +7,7 @@ from ati_shared_sdk.common.options.canonical import decimal_string, digest, utc_
 from ati_shared_sdk.common.options.market import OptionMarketEvidence
 from ati_shared_sdk.common.options.models import OptionExitPolicy
 from ati_shared_sdk.common.options.protection import evaluate_protection, partial_user_close_pending
+from ati_shared_sdk.common.options.profit_target_trail import ProfitTargetTrail
 from tests.options.test_zero_net_close_boundary import scenario
 
 
@@ -33,6 +34,41 @@ def bbo(details, now, bid):
     raw["quotes"][0].update(bid=decimal_string(Decimal(bid)), ask=decimal_string(Decimal(bid) + Decimal("0.01")),
         as_of=utc_string(now), received_at=utc_string(now))
     return OptionMarketEvidence(**raw, snapshot_hash=digest(raw))
+
+
+def test_after_target_trail_uses_actual_entry_r_and_preserves_priorities():
+    now, details = pending_exit()
+    details.active_close_intent_id = details.close_reason = None
+    details.session = details.session.model_copy(update={'effective_stop_value': '1.40', 'highwater_value': '9'})
+    details.spec = details.spec.model_copy(update={'exit_policy': details.spec.exit_policy.model_copy(
+        update={'initial_stop_value': '1.40'})})
+    from types import SimpleNamespace
+    leg_id = details.spec.legs[0].leg_id
+    details.orders_evidence.opening_fills = [SimpleNamespace(is_bust=False, leg_id=leg_id, contracts=2, price='1.80')]
+
+    def evaluate(bid, instant=now):
+        return evaluate_protection(details, bbo(details, instant, bid), now=instant)[0]
+
+    assert evaluate('2.15').reason == 'TAKE_PROFIT'
+    details.profit_target_trail = ProfitTargetTrail(enabled=True)
+    assert evaluate('1.61').reason == 'STOP'
+    assert evaluate('2.14').state.profit_target_trail is None
+    active = evaluate('2.20').state.profit_target_trail
+    assert (active.peak, active.distance, active.stop) == ('2.2', '0.7', '1.5')
+    details.profit_target_trail = active
+    later = now + timedelta(seconds=1)
+    active = evaluate('3.00', later).state.profit_target_trail
+    assert active.stop == '2.3'
+    details.profit_target_trail = active
+    assert evaluate('2.50').action == 'RECONCILE'  # Out-of-order quote.
+    assert evaluate('2.50', later).state.profit_target_trail.stop == '2.3'
+    assert evaluate('2.29', later).reason == 'STOP'
+    assert evaluate_protection(details, None, now=later, global_halt=True)[0].reason == 'GLOBAL_HALT'
+    assert evaluate_protection(details, None, now=utc_datetime(details.spec.exit_policy.due_at))[0].reason == 'DUE_AT'
+    details.profit_target_trail = ProfitTargetTrail(enabled=False, stop=active.stop)
+    details.session = details.session.model_copy(update={'effective_stop_value': active.stop})
+    assert evaluate('2.29', later).reason == 'STOP'
+    assert evaluate('2.90', later).reason == 'TAKE_PROFIT'
 
 
 @pytest.mark.parametrize(("bid", "expected"), [("1.56", "STOP"), ("2.16", "TAKE_PROFIT")])

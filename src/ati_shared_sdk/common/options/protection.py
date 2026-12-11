@@ -26,6 +26,7 @@ from .service_http import OptionServiceHttpClient
 from .close_authorization import ProtectionCloseAuthorization
 from .entry_authorization import ProtectionEntryAuthorization
 from .trail_mode import OptionTrailMode, ProtectionTrailToggle
+from .profit_target_trail import ProfitTargetTrail, follow_profit_target
 
 
 class ProtectionCommand(EvidenceModel):
@@ -468,6 +469,7 @@ class ProtectionDetails(EvidenceModel):
     leg_stops: dict[str, str] = Field(default_factory=dict)
     leg_targets: dict[str, str] = Field(default_factory=dict)
     trail_mode: OptionTrailMode | None = None
+    profit_target_trail: ProfitTargetTrail | None = None
     trail_revision: int = Field(default=0, ge=0)
     trail_activation_pending: bool = False
     close_cancel_group_id: Identifier | None = None
@@ -519,6 +521,8 @@ class ProtectionDetails(EvidenceModel):
             if not wire.get(key): wire.pop(key, None)
         if self.trail_mode is None:
             wire.pop('trail_mode', None)
+        if self.profit_target_trail is None:
+            wire.pop('profit_target_trail', None)
         if not self.trail_revision:
             wire.pop('trail_revision', None)
         if not self.trail_activation_pending:
@@ -607,6 +611,7 @@ def partial_user_close_pending(details, *, inventory=None):
 def evaluate_protection(details, market, *, now, global_halt=False, underlying=None, observation_only=False):
     spec, state = details.spec, details.session
     trail_mode = getattr(details, 'trail_mode', None)
+    profit_target_trail = getattr(details, 'profit_target_trail', None)
     value, reasons = None, []
     if market is not None:
         managed=getattr(details,'managed_leg_exits',False)
@@ -620,7 +625,8 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         reasons.extend(market.quality_reasons)
         if not market.executable or now >= utc_datetime(market.expires_at):
             reasons.append("MARKET_DATA_UNAVAILABLE")
-        elif trail_mode is not None and not trail_mode.accepts(market.quotes):
+        elif ((trail_mode is not None and not trail_mode.accepts(market.quotes)) or
+              (profit_target_trail is not None and not profit_target_trail.accepts(market.quotes))):
             reasons.append('TRAIL_QUOTE_OUT_OF_ORDER')
         else:
             priced = quote_value(market.query.legs, market.quotes, now=now, purpose="LIQUIDATION",
@@ -699,6 +705,12 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         leg_quotes={leg.leg_id: {'bid': quote.bid, 'ask': quote.ask} for leg in spec.legs for quote in market.quotes
             if quote.contract_id == leg.contract.contract_id} if value is not None else None,
         underlying_price=spot, trail_mode=trail_mode)
+    if profit_target_trail is not None and value is not None:
+        decision, trail_reason = follow_profit_target(profit_target_trail, decision, value=value, premium=premium,
+            initial_stop=spec.exit_policy.initial_stop_value, quotes=market.quotes,
+            can_activate=details.active_close_intent_id is None and not details.residual_exit and not details.recovery)
+        if trail_reason:
+            reasons.append(trail_reason)
     # A limited manual exit stays actionable while a fresh protective trigger
     # can cover the remaining groups under the very same intent.
     if partial_user_close and decision.action in {"HOLD", "RECONCILE"}:

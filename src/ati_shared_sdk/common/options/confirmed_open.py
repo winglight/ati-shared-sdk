@@ -8,18 +8,22 @@ from .economics import execution_legs
 from .errors import require
 from .models import OptionExecutionSpec, OptionOrderGroupCommand
 from .protection import ProtectionOrdersQuery
+from .profit_target_trail import supports_profit_target_trail
 
 
 class ConfirmedOptionOpen(EvidenceModel):
     order_id: Identifier
     spec: OptionExecutionSpec
     trail_stop_enabled: bool = False
+    profit_target_trail_enabled: bool = False
 
     @model_serializer(mode='wrap')
     def preserve_original_open_request(self, handler):
         result = handler(self)
         if not self.trail_stop_enabled:
             result.pop('trail_stop_enabled', None)
+        if not self.profit_target_trail_enabled:
+            result.pop('profit_target_trail_enabled', None)
         return result
 
     @model_validator(mode='after')
@@ -33,6 +37,9 @@ class ConfirmedOptionOpen(EvidenceModel):
         require(len(self.order_id) <= 120, 'CONFIRMED_OPEN_INVALID', 'Order identity is too long.')
         require(not self.trail_stop_enabled or self.spec.plan_profile != 'T07',
                 'EXIT_RULE_INVALID', 'Trail Stop and an explicit T07 trailing rule are separate choices.')
+        require(not self.profit_target_trail_enabled or (not self.trail_stop_enabled and
+                supports_profit_target_trail(self.spec.exit_policy)), 'PROFIT_TARGET_TRAIL_UNAVAILABLE',
+                'After-target trailing requires a fixed take-profit and no other trailing rule.')
         return self
 
     def scope(self):

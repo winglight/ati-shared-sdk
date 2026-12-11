@@ -9,12 +9,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal, localcontext
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from .canonical import decimal_string, decimal_value as D, utc_datetime
 from .errors import require
 from .models import OptionExitPolicy
 from .trail_mode import trail_next_levels
+
+if TYPE_CHECKING:
+    from .profit_target_trail import ProfitTargetTrail
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,7 @@ class ExitState:
     leg_stops: dict[str, Decimal] = field(default_factory=dict)
     underlying_stop: Decimal | None = None
     leg_targets: dict[str, Decimal] = field(default_factory=dict)
+    profit_target_trail: ProfitTargetTrail | None = None
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,7 @@
 """Fixed-distance Copilot protection for an already opened option order."""
 
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from typing import Literal
 
 from pydantic import Field, model_serializer, model_validator
 
@@ -9,12 +10,22 @@ from .canonical import decimal_string as S, decimal_value as D, utc_datetime
 from .errors import require
 from .models import ExecutionTarget
 
+TrailKind = Literal['IMMEDIATE', 'AFTER_PROFIT_TARGET']
+
 
 class ProtectionTrailToggle(EvidenceModel):
     context: ExecutionTarget
     command_id: Identifier
     expected_revision: int = Field(ge=0)
     enabled: bool
+    kind: TrailKind = 'IMMEDIATE'
+
+    @model_serializer(mode='wrap')
+    def preserve_original_toggle(self, handler):
+        wire = handler(self)
+        if self.kind == 'IMMEDIATE':
+            wire.pop('kind', None)
+        return wire
 
 
 class TrailDistances(EvidenceModel):
