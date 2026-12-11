@@ -160,6 +160,7 @@ enum IndicatorKernel {
     Keltner { center: Ema, spread: Atr, multiplier: f64 },
     RelativeVolume(technical::FullWindow),
     Dmi(technical::DirectionalMovement),
+    SessionVwap(technical::SessionVwap),
 }
 
 impl IndicatorKernel {
@@ -240,6 +241,7 @@ impl IndicatorKernel {
                 return [input.zip(average.filter(|average| *average != 0.0)).map(|(value, average)| value / average),average,None,None];
             }
             Self::Dmi(movement) => return movement.update(bar),
+            Self::SessionVwap(vwap) => vwap.update(bar),
         };
         [value, None, None, None]
     }
@@ -247,7 +249,7 @@ impl IndicatorKernel {
 
 struct Features {
     names: Vec<String>,
-    indicators: Vec<(IndicatorKernel, usize, usize)>,
+    indicators: Vec<(IndicatorKernel, Option<usize>, usize)>,
     formulas: Vec<(usize, ScalarFormula)>,
     formula_slots: Vec<usize>,
     computations: Vec<Computation>,
@@ -377,8 +379,19 @@ impl Features {
             let source = if indicator.kind == "relative_volume" { "volume" }
                 else { indicator.inputs.get("source").map(String::as_str).unwrap_or("close") };
             let source = source.strip_prefix("bar.").or_else(|| source.strip_prefix("feature.")).unwrap_or(source);
-            let source = field_slot(&names.iter().map(String::as_str).collect::<Vec<_>>(), source)?;
-            let kernel = IndicatorKernel::compile(&indicator, width)?;
+            let (kernel, source) = if indicator.kind == "session_vwap" {
+                if indicator.inputs.keys().any(|key| key != "source") || indicator.params.len() != 2 {
+                    return Err(invalid("invalid historical session VWAP parameters"));
+                }
+                let timezone = indicator.params.get("sessionTimezone").and_then(Value::as_str)
+                    .ok_or_else(|| invalid("historical session VWAP requires sessionTimezone"))?;
+                let reset = indicator.params.get("resetTime").and_then(Value::as_str)
+                    .ok_or_else(|| invalid("historical session VWAP requires resetTime"))?;
+                (IndicatorKernel::SessionVwap(technical::SessionVwap::new(source, timezone, reset)?), None)
+            } else {
+                let slot = field_slot(&names.iter().map(String::as_str).collect::<Vec<_>>(), source)?;
+                (IndicatorKernel::compile(&indicator, width)?, Some(slot))
+            };
             indicators.push((kernel, source, indicator.outputs.len()));
             let id = indicator.id.expect("assigned v2 computation identity");
             computation_identities.push(ComputationIdentity::new(id, indicator.kind, false));
@@ -648,7 +661,7 @@ impl Features {
             ScalarValue::Bool(true),
         ];
         for (kernel, source, outputs) in &mut self.indicators {
-            let values = kernel.values(bar, numeric(&row[*source]));
+            let values = kernel.values(bar, source.and_then(|slot| numeric(&row[slot])));
             row.extend(values.into_iter().take(*outputs).map(|value| value.map_or(ScalarValue::Null, ScalarValue::Number)));
         }
         self.compute(bar, row)
@@ -2593,5 +2606,40 @@ impl<'workflow> Program<'workflow> {
         capture.open_entries = ledger.open_entries();
         let execution = ledger.execution.ok_or_else(|| invalid("missing Studio execution facts"))?;
         capture.finish(execution, workflow.clone(), digest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_session_vwap_uses_hlc3_and_resets_at_local_open() {
+        let config = json!({
+            "version": "indicator_pack.v2",
+            "features": [{"type": "session_vwap", "inputs": {"source": "hlc3"},
+                "outputs": ["sessionVwap"], "params": {"resetTime": "09:30:00",
+                    "sessionTimezone": "America/New_York"}}],
+            "derivedFeatures": {"vwapDisplacement": "close - sessionVwap"},
+        });
+        let mut features = Features::compile(&config, 300).unwrap();
+        let rows = [
+            ("2025-03-07T14:25:00Z", 100.0, 10.0, Some(100.0)),
+            ("2025-03-07T14:30:00Z", 110.0, 0.0, None),
+            ("2025-03-07T14:35:00Z", 120.0, 10.0, Some(120.0)),
+            ("2025-03-07T14:40:00Z", 140.0, 30.0, Some(135.0)),
+            // The same New York opening is an hour earlier in UTC after DST.
+            ("2025-03-10T13:30:00Z", 150.0, 5.0, Some(150.0)),
+            ("2025-03-10T13:35:00Z", 180.0, 0.0, Some(150.0)),
+        ];
+        for (index, (timestamp, price, volume, expected)) in rows.into_iter().enumerate() {
+            let start = DateTime::parse_from_rfc3339(timestamp).unwrap().timestamp();
+            let bar = Bar { start, end: start + 300, open: price, high: price + 4.0,
+                low: price - 5.0, close: price + 1.0, ny_close_second: 0, volume, source_flags: 0 };
+            let clock = Clock::new(bar, "QQQ", "5m").unwrap();
+            let row = features.step(bar, &clock, index).unwrap();
+            assert_eq!(numeric(&row[RAW_FIELDS.len()]), expected);
+            assert_eq!(numeric(&row[RAW_FIELDS.len() + 1]), expected.map(|vwap| bar.close - vwap));
+        }
     }
 }

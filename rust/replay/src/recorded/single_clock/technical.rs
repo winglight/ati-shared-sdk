@@ -1,10 +1,62 @@
 use std::collections::VecDeque;
 
+use chrono::{DateTime, NaiveDate, NaiveTime};
+use chrono_tz::Tz;
 use serde_json::Value;
 
 use crate::{Result, invalid};
 
 use super::Bar;
+
+enum SessionVwapPrice {
+    Close,
+    Hlc3,
+}
+
+pub(super) struct SessionVwap {
+    price: SessionVwapPrice,
+    timezone: Tz,
+    reset: NaiveTime,
+    session: Option<NaiveDate>,
+    price_volume: f64,
+    volume: f64,
+}
+
+impl SessionVwap {
+    pub(super) fn new(source: &str, timezone: &str, reset: &str) -> Result<Self> {
+        let price = match source {
+            "close" => SessionVwapPrice::Close,
+            "hlc3" => SessionVwapPrice::Hlc3,
+            _ => return Err(invalid("historical session VWAP requires close or HLC3")),
+        };
+        let timezone = timezone.parse::<Tz>()
+            .map_err(|_| invalid("historical session VWAP requires an IANA timezone"))?;
+        let reset = reset.parse::<NaiveTime>().ok().filter(|time| {
+            time.format("%H:%M:%S").to_string() == reset
+        }).ok_or_else(|| invalid("historical session VWAP requires an HH:MM:SS reset time"))?;
+        Ok(Self { price, timezone, reset, session: None, price_volume: 0.0, volume: 0.0 })
+    }
+
+    pub(super) fn update(&mut self, bar: Bar) -> Option<f64> {
+        let local = DateTime::from_timestamp(bar.start, 0)?.with_timezone(&self.timezone);
+        let date = local.date_naive();
+        let session = if local.time() < self.reset { date.pred_opt()? } else { date };
+        if self.session != Some(session) {
+            self.session = Some(session);
+            self.price_volume = 0.0;
+            self.volume = 0.0;
+        }
+        let price = match self.price {
+            SessionVwapPrice::Close => bar.close,
+            SessionVwapPrice::Hlc3 => (bar.high + bar.low + bar.close) / 3.0,
+        };
+        if price.is_finite() && bar.volume.is_finite() && bar.volume > 0.0 {
+            self.price_volume += price * bar.volume;
+            self.volume += bar.volume;
+        }
+        (self.volume > 0.0).then(|| self.price_volume / self.volume)
+    }
+}
 
 pub(super) struct FullWindow {
     length: usize,
