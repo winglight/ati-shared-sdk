@@ -1,7 +1,8 @@
 """Exact user-confirmed limit order submitted by the authenticated Options service."""
+from typing import Literal
 from pydantic import model_serializer, model_validator
 
-from .account_evidence import EvidenceModel, Identifier, account_key
+from .account_evidence import EvidenceModel, Hash, Identifier, account_key
 from .canonical import digest
 from .contract import content_hash
 from .economics import execution_legs
@@ -16,6 +17,8 @@ class ConfirmedOptionOpen(EvidenceModel):
     spec: OptionExecutionSpec
     trail_stop_enabled: bool = False
     profit_target_trail_enabled: bool = False
+    profit_target_trail_profile: Literal['PROFIT_LOCK'] | None = None
+    automation_grant_id: Hash | None = None
 
     @model_serializer(mode='wrap')
     def preserve_original_open_request(self, handler):
@@ -24,22 +27,38 @@ class ConfirmedOptionOpen(EvidenceModel):
             result.pop('trail_stop_enabled', None)
         if not self.profit_target_trail_enabled:
             result.pop('profit_target_trail_enabled', None)
+        if self.profit_target_trail_profile is None:
+            result.pop('profit_target_trail_profile', None)
+        if self.automation_grant_id is None:
+            result.pop('automation_grant_id', None)
         return result
 
     @model_validator(mode='after')
     def direct_limit(self):
         entry = self.spec.entry_policy
+        authority = ('LOCAL_PAPER_AUTOMATION_GRANT' if self.automation_grant_id else 'USER_FIXED_PER_LEG_LIMIT_PRICES')
         require(entry.mode == 'MANUAL_START' and entry.trigger == 'IMMEDIATE_WHEN_ELIGIBLE'
                 and entry.schedule is None and entry.underlying_trigger is None and entry.closed_bar_trigger is None
                 and self.spec.order_policy.order_type == 'LMT'
-                and self.spec.confirmation.manual_override_reason == 'USER_FIXED_PER_LEG_LIMIT_PRICES',
-                'CONFIRMED_OPEN_INVALID', 'An exact manually confirmed direct limit is required.')
+                and self.spec.confirmation.manual_override_reason == authority,
+                'CONFIRMED_OPEN_INVALID', 'An exact authenticated direct limit is required.')
+        require(self.order_id.startswith('auto_') == bool(self.automation_grant_id),
+                'PAPER_SCOPE_INVALID', 'Automatic order identity requires a recorded paper grant.')
+        if self.automation_grant_id:
+            require(self.spec.execution_target.environment == 'PAPER' and self.spec.groups == 1 and len(self.spec.legs) == 1
+                    and self.spec.legs[0].ratio == 1 and self.spec.legs[0].contract.underlying == 'QQQ'
+                    and self.spec.legs[0].contract.multiplier == 100 and self.spec.exit_policy.overnight == 'DENY',
+                    'PAPER_SCOPE_INVALID', 'An automatic grant applies only to one intraday long QQQ PAPER contract.')
         require(len(self.order_id) <= 120, 'CONFIRMED_OPEN_INVALID', 'Order identity is too long.')
         require(not self.trail_stop_enabled or self.spec.plan_profile != 'T07',
                 'EXIT_RULE_INVALID', 'Trail Stop and an explicit T07 trailing rule are separate choices.')
         require(not self.profit_target_trail_enabled or (not self.trail_stop_enabled and
                 supports_profit_target_trail(self.spec.exit_policy)), 'PROFIT_TARGET_TRAIL_UNAVAILABLE',
                 'After-target trailing requires a fixed take-profit and no other trailing rule.')
+        if self.profit_target_trail_profile is not None:
+            require(self.profit_target_trail_enabled and self.spec.groups == 1 and len(self.spec.legs) == 1
+                    and self.spec.legs[0].ratio == 1 and self.spec.exit_policy.overnight == 'DENY',
+                    'PROFIT_LOCK_SCOPE_INVALID', 'Profit lock requires one long option contract held intraday.')
         return self
 
     def scope(self):

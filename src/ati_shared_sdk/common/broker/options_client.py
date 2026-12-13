@@ -16,7 +16,7 @@ from .options import (
 )
 from .options_validation import validate_read_response
 from ..options.canonical import canonical_bytes, strict_json_loads
-from ..options.errors import OptionDomainError
+from ..options.errors import OptionDomainError, require
 
 
 class OptionsReadClientMixin:
@@ -165,6 +165,35 @@ class OptionsReadClientMixin:
         client = await self._ensure_client()
         return await RunnerDispatchClient(str(client.base_url), service_token=self._options_service_token,
             client=client, timeout=self._timeout).control(command, cancel=cancel)
+
+    async def retained_trade_callbacks(self, after: int, limit: int = 100):
+        from .trade_callbacks import TradeCallbackPage
+
+        require(bool(self._options_service_token), "SERVICE_AUTH_UNCONFIGURED", "Orders service authorization is required.")
+        require(type(after) is int and after >= 0 and type(limit) is int and 1 <= limit <= 100,
+                "CALLBACK_CURSOR_INVALID", "Invalid retained callback page request.")
+        client = await self._ensure_client()
+        response = await client.get("/broker/exposure/v1/trade-callbacks", params={"after": after, "limit": limit},
+            headers={"Authorization": "Bearer " + self._options_service_token}, follow_redirects=False)
+        page = TradeCallbackPage.model_validate(self._handle_response(response))
+        require(page.after == after and len(page.items) <= limit, "CALLBACK_CURSOR_INVALID", "Retained callback page changed scope.")
+        return page
+
+    async def retained_trade_callbacks_for_client(self, adapter_id, client_reference):
+        from algo_trader_broker_sdk.serialization import trade_update_from_payload
+        from .trade_callbacks import RetainedTradeCallback
+
+        require(bool(self._options_service_token), "SERVICE_AUTH_UNCONFIGURED", "Orders service authorization is required.")
+        client = await self._ensure_client()
+        response = await client.get("/broker/exposure/v1/trade-callbacks/by-client",
+            params={"adapter_id": adapter_id, "client_reference": client_reference},
+            headers={"Authorization": "Bearer " + self._options_service_token}, follow_redirects=False)
+        result = self._handle_response(response)["items"]
+        require(isinstance(result, list) and len(result) <= 256, "CALLBACK_RESULT_INVALID", "Invalid callback scope result.")
+        callbacks = [trade_update_from_payload(RetainedTradeCallback.model_validate(item).payload()) for item in result]
+        require(all(item.adapter_id == adapter_id and item.client_order_id == client_reference for item in callbacks),
+                "CALLBACK_RESULT_INVALID", "Callback result changed its requested identity.")
+        return callbacks
 
     async def place_guarded_stock_order(self, request):
         from ..options.dispatch_client import RunnerDispatchClient
