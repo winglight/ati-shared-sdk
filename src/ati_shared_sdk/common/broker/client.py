@@ -450,17 +450,6 @@ class BrokerRunnerClient(OptionsReadClientMixin):
             raise BrokerContractError("Broker Runner returned an invalid V2 cancel update")
         return dict(result)
 
-    async def reconcile_v2(
-        self, execution_target_id: str | None = None
-    ) -> Mapping[str, Any]:
-        result = await self._get(
-            "/broker/v2/reconciliation",
-            params={"executionTargetId": execution_target_id},
-        )
-        if not isinstance(result, Mapping):
-            raise BrokerContractError("Broker Runner returned invalid V2 reconciliation")
-        return dict(result)
-
     async def market_metadata_v2(
         self, execution_target_id: str | None = None
     ) -> list[Mapping[str, Any]]:

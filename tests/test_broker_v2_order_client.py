@@ -72,20 +72,18 @@ async def test_broker_runner_client_scopes_multi_target_reads(
         path: str, *, params: dict[str, object | None] | None = None
     ) -> object:
         calls.append((path, dict(params or {})))
-        return {} if path.endswith("reconciliation") else []
+        return []
 
     monkeypatch.setattr(client, "_get", fake_get)
     execution_target = "okx-perpetual-demo-paper-1"
     market_target = "okx-perpetual-demo-market-1"
 
-    await client.reconcile_v2(execution_target)
     await client.market_metadata_v2(execution_target)
     await client.market_data_objects_v1(market_target)
     await client.position_risk_v1(execution_target)
     await client.funding_ledger_v1(execution_target)
 
     assert calls == [
-        ("/broker/v2/reconciliation", {"executionTargetId": execution_target}),
         ("/broker/v2/market-metadata", {"executionTargetId": execution_target}),
         ("/broker/v2/market-data-objects", {"marketDataTargetId": market_target}),
         ("/broker/v2/position-risk", {"executionTargetId": execution_target}),

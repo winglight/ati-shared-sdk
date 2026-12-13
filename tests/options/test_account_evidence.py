@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from ati_shared_sdk.common.options.account_evidence import (
     BrokerAccountObservation, BrokerPositionEvidence, CashExecutionEvidence, LifecycleEvidence, OrdersOwnershipEvidence,
     OwnedLotEvidence, StockInventoryEvidence, StockPositionEvidence, account_key, normalize_position_cost, reconcile_account,
+    project_account_evidence,
 )
 from ati_shared_sdk.common.options.canonical import digest
 from ati_shared_sdk.common.options.errors import OptionDomainError
@@ -85,6 +86,20 @@ def test_native_stock_inventory_preserves_unknown_empty_and_signed_quantity(pair
             copy(empty,**values)
     with pytest.raises(ValidationError,match='STOCK_INVENTORY_INVALID'):
         copy(observation,stock_inventory=copy(empty,provider_id='another-provider').model_dump(mode='json'))
+
+
+def test_subscription_projection_preserves_source_facts_and_blocks_unknown_ownership(pair):
+    observation, ownership = pair
+    subscribed = StockInventoryEvidence(source="IB_POSITION_SUBSCRIPTION", provider_id="IBKR", positions=[],
+        complete=True, reason_codes=[], as_of=observation.as_of, received_at=observation.received_at, raw_ref="e" * 64)
+    current = copy(observation, stock_inventory=subscribed.model_dump(mode="json"),
+                   orders_complete=False, open_order_refs=["callback-reference"])
+    evidence = project_account_evidence(current, copy(ownership, lots=[]))
+    assert evidence.complete and not evidence.position_diffs
+    assert evidence.observation.positions == observation.positions
+    assert evidence.observation.open_order_refs == ["callback-reference"]
+    unresolved = project_account_evidence(current, copy(ownership, complete=False))
+    assert not unresolved.complete and "OWNERSHIP_INCOMPLETE" in unresolved.blocking_reasons
 
 
 def test_external_inventory_is_not_auto_assigned(pair):

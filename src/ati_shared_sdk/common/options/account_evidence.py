@@ -384,6 +384,12 @@ class BrokerAccountObservation(EvidenceModel):
     position_cost_required: bool = True
     advisory_quality_reasons: list[str] | None = Field(default=None, max_length=1000)
 
+    @property
+    def uses_position_subscription(self) -> bool:
+        inventory = self.stock_inventory
+        return (self.execution_target.broker == "IBKR" and inventory is not None
+                and inventory.provider_id == "IBKR" and inventory.source == "IB_POSITION_SUBSCRIPTION")
+
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
         wire = handler(self)
@@ -488,7 +494,8 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
         if not broker_permission_reason(reason)} - set(capabilities.advisory_reasons or [])
     if (now - utc_datetime(observation.as_of)).total_seconds() > 5:
         reasons.add("ACCOUNT_SNAPSHOT_STALE")
-    if any((now - utc_datetime(p.broker_as_of)).total_seconds() > 5 for p in observation.positions):
+    if (not observation.uses_position_subscription
+            and any((now - utc_datetime(p.broker_as_of)).total_seconds() > 5 for p in observation.positions)):
         reasons.add("POSITION_SNAPSHOT_STALE")
     if (now - utc_datetime(ownership.as_of)).total_seconds() > 5:
         reasons.add("OWNERSHIP_STALE")
@@ -497,6 +504,38 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
     if capabilities.bp_semantics != observation.bp_semantics:
         reasons.add("BP_SEMANTICS_MISMATCH")
     return reasons
+
+
+def project_account_evidence(observation: BrokerAccountObservation, ownership: OrdersOwnershipEvidence,
+                             *, _financial_archive=False) -> AccountReconciliationEvidence:
+    if not observation.uses_position_subscription:
+        return reconcile_account(observation, ownership, _financial_archive=_financial_archive)
+    require(observation.execution_target == ownership.execution_target, "EXECUTION_TARGET_CHANGED",
+            "Broker and Orders evidence scopes must match exactly.")
+    reasons = set(ownership.quality_reasons)
+    if not _financial_archive:
+        reasons.update(set(observation.quality_reasons) - set(observation.advisory_quality_reasons or []))
+    if not observation.positions_complete:
+        reasons.add("POSITIONS_INCOMPLETE")
+    if not ownership.complete:
+        reasons.add("OWNERSHIP_INCOMPLETE")
+    if ownership.unresolved_order_refs:
+        reasons.add("UNRESOLVED_ORDERS")
+    if observation.unresolved_positions:
+        reasons.add("UNRESOLVED_POSITION_IDENTITY")
+    if observation.bp_semantics == "UNKNOWN" or observation.option_buying_power is None:
+        reasons.add("BP_SEMANTICS_UNKNOWN")
+    lifecycle = sorted({item.revision_ref for item in observation.lifecycle_events
+                        if item.revision_ref not in ownership.allocated_lifecycle_refs})
+    if lifecycle:
+        reasons.add("UNALLOCATED_LIFECYCLE")
+    unowned = sorted(observation.unowned_order_refs)
+    if unowned:
+        reasons.add("UNOWNED_ORDERS")
+    return AccountReconciliationEvidence(observation=observation, ownership=ownership,
+        checkpoint=digest({"broker": observation.model_dump(mode="json"), "orders": ownership.model_dump(mode="json")}),
+        complete=not reasons, position_diffs=[], unallocated_lifecycle=lifecycle,
+        unowned_order_refs=unowned, blocking_reasons=sorted(reasons))
 
 
 def reconcile_account(observation: BrokerAccountObservation, ownership: OrdersOwnershipEvidence, *, _financial_archive=False) -> AccountReconciliationEvidence:

@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 from pydantic import Field, ValidationError, ValidationInfo, model_validator
 
-from .account_evidence import account_key, AccountReconciliationEvidence, OptionAccountCapabilities, account_readiness_reasons, reconcile_account
+from .account_evidence import account_key, AccountReconciliationEvidence, OptionAccountCapabilities, account_readiness_reasons, project_account_evidence
 from .account_fees import AccountFeePage
 from .canonical import digest, utc_datetime
 from .errors import OptionDomainError, require
@@ -23,7 +23,7 @@ class AccountEvidenceSnapshot(AccountReconciliationEvidence):
         require(self.capabilities.execution_target == self.observation.execution_target == self.ownership.execution_target,
                 "EXECUTION_TARGET_CHANGED", "Account evidence sources disagree on execution context.")
         archive=(info.context or {}).get('closed_archive_financial_evidence') is True
-        expected = reconcile_account(self.observation, self.ownership,_financial_archive=archive)
+        expected = project_account_evidence(self.observation, self.ownership, _financial_archive=archive)
         mandatory = set(expected.blocking_reasons) | account_readiness_reasons(
             self.observation, self.ownership, self.capabilities, utc_datetime(self.recorded_at))
         if archive:
@@ -44,7 +44,7 @@ class AccountEvidenceSnapshot(AccountReconciliationEvidence):
         if self.blocking_reasons != sorted(set(self.blocking_reasons)):
             mismatches.append('REASON_ORDER')
         require(not mismatches,"ACCOUNT_EVIDENCE_INVALID",
-            "Account reconciliation differs from its retained inputs: "+';'.join(mismatches))
+            "Account evidence differs from its retained inputs: "+';'.join(mismatches))
         require(self.complete == (not self.blocking_reasons), "ACCOUNT_EVIDENCE_INVALID", "Account completeness contradicts its reasons.")
         require(self.checkpoint == digest({"evidence": expected.checkpoint, "capabilities": self.capabilities.model_dump(mode="json"),
             "account_sequence": self.account_sequence, "blocking_reasons": self.blocking_reasons}),
@@ -59,8 +59,9 @@ class AccountEvidenceSnapshot(AccountReconciliationEvidence):
         now = now or datetime.now(timezone.utc)
         require(now.tzinfo is not None and utc_datetime(self.recorded_at) <= now,
                 "TIME_INVALID", "Evidence must be recorded before the admission decision.")
-        position_times = (item.broker_as_of for item in self.observation.positions
-                          if contract_ids is None or item.contract.contract_id in contract_ids)
+        position_times = (() if self.observation.uses_position_subscription else
+                          (item.broker_as_of for item in self.observation.positions
+                           if contract_ids is None or item.contract.contract_id in contract_ids))
         for value in (self.observation.as_of, self.ownership.as_of, *position_times):
             require(0 <= (now - utc_datetime(value)).total_seconds() <= 5,
                     "ACCOUNT_SNAPSHOT_STALE", "Admission requires fresh independent account and ownership evidence.")
