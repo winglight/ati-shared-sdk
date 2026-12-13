@@ -1,0 +1,117 @@
+{
+  "workflowId": "source",
+  "taskTemplateId": "run_template.default",
+  "startTime": "2020-01-02T15:30:00Z",
+  "endTime": "2020-02-02T16:00:00Z",
+  "timeframe": "5m",
+  "timeframes": [
+    "5m"
+  ],
+  "symbols": [
+    "MNQ"
+  ],
+  "exitEngine": {
+    "source": "spec",
+    "overrideId": null,
+    "scenarioType": null,
+    "scenarioParams": null,
+    "compiledSpec": null,
+    "evaluationFrequency": "on_bar_close"
+  },
+  "parameters": {
+    "workflowVariables": {},
+    "nodeOverrides": {},
+    "strategyInputs": {}
+  },
+  "risk": {
+    "enabled": false,
+    "reason": "research_backtest_strategy_execution_only",
+    "mode": "disabled",
+    "spec": null
+  },
+  "dataSource": {
+    "type": "market_data_service"
+  },
+  "execution": {
+    "sourceExecutionContract": {
+      "schemaVersion": "pine-ema-reclaim.v1",
+      "sourceHash": "ad71408260cc688413b66fc341059ac5b0261d4d05455fddc26dc993c8f55c0f",
+      "sourceCodeHash": "0f4e98c09228ff32e877b12671205d34337108cae71386cb82a2dc7a7fb684d2",
+      "executionMode": "historical_standard_ohlc.v1",
+      "entrySemantics": "pine-ema-reclaim-defaults.v1",
+      "evaluationPolicy": "historical_bar_close_no_fill_recalculation.v1",
+      "processOrdersOnClose": true,
+      "calcOnEveryTick": true,
+      "calcOnOrderFills": false,
+      "useBarMagnifier": false,
+      "emaTrendLength": 100,
+      "emaFastLength": 21,
+      "rsiLength": 14,
+      "rsiLongMin": 52,
+      "rsiShortMax": 48,
+      "atrLength": 14,
+      "atrAlgorithm": "pine_rma_tr_true.v1",
+      "stopAtrMultiple": 1.2,
+      "targetAtrMultiple": 1.6,
+      "useTrail": false,
+      "useVWAP": false,
+      "useSession": true,
+      "session": "0930-1600",
+      "sessionTimezone": "America/Chicago",
+      "sessionTimezoneBasis": "instrument_exchange",
+      "instrumentId": "future.MNQ",
+      "quantity": 1,
+      "initialCapital": 10000,
+      "commissionModel": "cash_per_contract",
+      "commissionPerContract": 0.5,
+      "longEntryId": "Long",
+      "shortEntryId": "Short",
+      "longExitId": "L-Exit",
+      "shortExitId": "S-Exit",
+      "priceBasis": "pre_fill_position_average",
+      "bracketUpdate": "replace_both_at_evaluation"
+    },
+    "sourceExecutionHistoryBinding": {
+      "schemaVersion": "source-execution-history-binding.v1",
+      "historyOrigin": "2020-01-02T15:30:00Z",
+      "historySourceVersionId": "s1",
+      "sourceManifestHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "contractHash": "557960dcdb54b90a698fa9c732b3a6101cac9b062e96a6809933382f5f8d1c59",
+      "atrSeedPolicy": "full_history_origin.v1"
+    },
+    "sourceScoringContract": {
+      "schemaVersion": "source-prefix-scoring.v1",
+      "historyBindingHash": "3165a1dcf26c2019791a1da9646a3dba9e1d39535af8591632930dc79ccc00fb",
+      "frozenAuthorizationHash": "b4902c1053b94fa63c0edb993ccbf0da88cef5272c6173da6fc94554da316f17",
+      "scope": "DEVELOPMENT",
+      "sourceCalendarHash": null,
+      "authorizedReadStart": "2020-01-01T00:00:00Z",
+      "authorizedReadEndExclusive": "2020-03-01T00:00:00Z",
+      "historyOrigin": "2020-01-02T15:30:00Z",
+      "scoreStart": "2020-02-01T15:30:00Z",
+      "scoreEndExclusive": "2020-02-02T16:00:00Z",
+      "accountingBasis": "ACTUAL_OPEN_MTM_TO_ACTUAL_CLOSE_MTM"
+    },
+    "initialCash": 10000,
+    "defaultQuantity": 1,
+    "currency": "USD",
+    "commissionModel": "cash_per_contract",
+    "commissionPerContract": 0.5,
+    "slippageModel": {
+      "type": "fixed_ticks",
+      "ticks": 0,
+      "tickSize": 0.25
+    },
+    "fillModel": {
+      "type": "bar_close"
+    },
+    "allowPyramiding": false,
+    "flattenAtEnd": false,
+    "maxHoldingBars": 0,
+    "researchEvaluationWindow": {
+      "stageKey": "R05",
+      "startTime": "2020-02-01T15:30:00Z",
+      "endTime": "2020-02-02T16:00:00Z"
+    }
+  }
+}

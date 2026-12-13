@@ -164,6 +164,17 @@ enum IndicatorKernel {
 }
 
 impl IndicatorKernel {
+    fn session_vwap(source: &str, params: &BTreeMap<String, Value>) -> Result<Self> {
+        if params.len() != 2 {
+            return Err(invalid("invalid historical session VWAP parameters"));
+        }
+        let timezone = params.get("sessionTimezone").and_then(Value::as_str)
+            .ok_or_else(|| invalid("historical session VWAP requires sessionTimezone"))?;
+        let reset = params.get("resetTime").and_then(Value::as_str)
+            .ok_or_else(|| invalid("historical session VWAP requires resetTime"))?;
+        Ok(Self::SessionVwap(technical::SessionVwap::new(source, timezone, reset)?))
+    }
+
     fn compile(indicator: &Indicator, width: i64) -> Result<Self> {
         let params = &indicator.params;
         let length = |key: &str, default| -> Result<u32> {
@@ -280,7 +291,7 @@ impl ComputationIdentity {
 
 enum FeatureComputation {
     Cash(cash_features::Kernel),
-    Indicator { kernel: IndicatorKernel, source: usize, outputs: Vec<usize> },
+    Indicator { kernel: IndicatorKernel, source: Option<usize>, outputs: Vec<usize> },
     Formula { inputs: Vec<usize>, program: ScalarFormula },
     PineAtr(technical::PineAtr),
     Obv { kernel: technical::Obv, close: usize, volume: usize },
@@ -380,14 +391,10 @@ impl Features {
                 else { indicator.inputs.get("source").map(String::as_str).unwrap_or("close") };
             let source = source.strip_prefix("bar.").or_else(|| source.strip_prefix("feature.")).unwrap_or(source);
             let (kernel, source) = if indicator.kind == "session_vwap" {
-                if indicator.inputs.keys().any(|key| key != "source") || indicator.params.len() != 2 {
+                if indicator.inputs.keys().any(|key| key != "source") {
                     return Err(invalid("invalid historical session VWAP parameters"));
                 }
-                let timezone = indicator.params.get("sessionTimezone").and_then(Value::as_str)
-                    .ok_or_else(|| invalid("historical session VWAP requires sessionTimezone"))?;
-                let reset = indicator.params.get("resetTime").and_then(Value::as_str)
-                    .ok_or_else(|| invalid("historical session VWAP requires resetTime"))?;
-                (IndicatorKernel::SessionVwap(technical::SessionVwap::new(source, timezone, reset)?), None)
+                (IndicatorKernel::session_vwap(source, &indicator.params)?, None)
             } else {
                 let slot = field_slot(&names.iter().map(String::as_str).collect::<Vec<_>>(), source)?;
                 (IndicatorKernel::compile(&indicator, width)?, Some(slot))
@@ -520,6 +527,16 @@ impl Features {
                     return Err(invalid("historical v3 formula requires one output"));
                 }
                 (FeatureComputation::Formula { inputs, program }, vec![output.clone()])
+            } else if !transform && indicator && implementation == "session_vwap" {
+                // The shared kernel consumes the observed bar directly, including volume and clock.
+                let source = input("source")?;
+                if computation.inputs.len() != 2 || source["type"] != "series" || !raw_inputs(&["volume"]) {
+                    return Err(invalid("historical session VWAP requires a price series and bar.volume"));
+                }
+                let price = source["ref"].as_str().and_then(|name| name.strip_prefix("bar."))
+                    .ok_or_else(|| invalid("historical session VWAP requires the original market bar"))?;
+                let kernel = IndicatorKernel::session_vwap(price, &serde_json::from_value(computation.parameters)?)?;
+                (FeatureComputation::Indicator { kernel, source: None, outputs: vec![0] }, one_output()?)
             } else if indicator && implementation == "pine_atr" {
                 if computation.inputs.len() != 4 || !raw_inputs(&["high", "low", "close", "timestamp"]) {
                     return Err(invalid("historical Pine ATR requires the original closed source row"));
@@ -589,7 +606,7 @@ impl Features {
                     params: serde_json::from_value(computation.parameters)?,
                 };
                 let kernel = IndicatorKernel::compile(&spec, width)?;
-                (FeatureComputation::Indicator { kernel, source, outputs: selectors }, outputs)
+                (FeatureComputation::Indicator { kernel, source: Some(source), outputs: selectors }, outputs)
             } else {
                 return Err(invalid("unsupported historical v3 computation implementation"));
             };
@@ -691,7 +708,7 @@ impl Features {
             match &mut computation.kernel {
                 FeatureComputation::Cash(kernel) => kernel.append(bar,&mut row)?,
                 FeatureComputation::Indicator { kernel, source, outputs } => {
-                    let values = kernel.values(bar, numeric(&row[*source]));
+                    let values = kernel.values(bar, source.and_then(|slot| numeric(&row[slot])));
                     row.extend(outputs.iter().map(|&port| values[port].map_or(ScalarValue::Null, ScalarValue::Number)));
                 }
                 FeatureComputation::Formula { inputs, program } => {
@@ -2275,7 +2292,8 @@ impl<'workflow> Program<'workflow> {
                 None
             }
         };
-        lifecycle::Ledger::compile(workflow, score_start, run_id, execution, risk_enabled, self.feedback, exit_override)
+        lifecycle::Ledger::compile(workflow, Some(self.timeframe), score_start, run_id, execution,
+            risk_enabled, self.feedback, exit_override)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2612,6 +2630,77 @@ impl<'workflow> Program<'workflow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn v3_session_vwap() -> Value {
+        json!({"version":"indicator_pack.v3", "computations":[{
+            "id":"session_vwap", "kind":"indicator",
+            "implementation":{"name":"session_vwap", "version":"1.0.0"},
+            "inputs":{"source":{"ref":"bar.hlc3", "type":"series"},
+                      "volume":{"ref":"bar.volume", "type":"series"}},
+            "parameters":{"resetTime":"18:00:00", "sessionTimezone":"America/New_York"},
+            "outputs":{"value":"vwapValue"}, "condition":{"type":"always"}
+        }]})
+    }
+
+    #[test]
+    fn v3_session_vwap_matches_v2_on_closed_bars_across_evening_reset() {
+        for (source, offset) in [("hlc3", 0.0), ("close", 1.0)] {
+            let mut config = v3_session_vwap();
+            let computation = &mut config["computations"][0];
+            computation["inputs"]["source"]["ref"] = json!(format!("bar.{source}"));
+            let legacy = json!({"version":"indicator_pack.v2", "features":[{
+                "type":"session_vwap", "inputs":{"source":source}, "outputs":["vwapValue"],
+                "params":computation["parameters"]
+            }]});
+            let mut v2 = Features::compile(&legacy, 300).unwrap();
+            let mut v3 = Features::compile(&config, 300).unwrap();
+            assert_eq!(v3.names.last().unwrap(), "vwapValue");
+            let rows = [
+                ("2025-03-07T22:55:00Z", 100.0, 10.0, Some(100.0)),
+                ("2025-03-07T23:00:00Z", 110.0, 0.0, None),
+                ("2025-03-07T23:05:00Z", 120.0, 10.0, Some(120.0)),
+                ("2025-03-07T23:10:00Z", 140.0, 30.0, Some(135.0)),
+                ("2025-03-10T21:55:00Z", 150.0, 5.0, Some(150.0)),
+                ("2025-03-10T22:00:00Z", 160.0, 5.0, Some(160.0)),
+            ];
+            for (index, (timestamp, price, volume, expected)) in rows.into_iter().enumerate() {
+                let start = DateTime::parse_from_rfc3339(timestamp).unwrap().timestamp();
+                let bar = Bar { start, end: start + 300, open: price, high: price + 4.0,
+                    low: price - 5.0, close: price + 1.0, ny_close_second: 0, volume, source_flags: 0 };
+                let clock = Clock::new(bar, "MNQ", "5m").unwrap();
+                let value = numeric(&v3.step(bar, &clock, index).unwrap()[RAW_FIELDS.len()]);
+                assert_eq!(value, expected.map(|price| price + offset));
+                assert_eq!(value, numeric(&v2.step(bar, &clock, index).unwrap()[RAW_FIELDS.len()]));
+            }
+        }
+    }
+
+    #[test]
+    fn v3_session_vwap_refuses_unbound_sources_and_invalid_parameters() {
+        for (path, value) in [
+            ("/inputs/source/ref", json!("bar.open")),
+            ("/inputs/source/ref", json!("feature.close")),
+            ("/inputs/source/type", json!("constant")),
+            ("/inputs/volume/ref", json!("bar.close")),
+            ("/inputs/volume/type", json!("constant")),
+            ("/parameters/resetTime", json!("18:00")),
+            ("/parameters/sessionTimezone", json!("Not/AZone")),
+            ("/outputs/value", json!("close")),
+        ] {
+            let mut config = v3_session_vwap();
+            *config["computations"][0].pointer_mut(path).unwrap() = value;
+            assert!(Features::compile(&config, 300).is_err(), "{path}");
+        }
+        let mut config = v3_session_vwap();
+        config["computations"][0]["inputs"].as_object_mut().unwrap().remove("volume");
+        assert!(Features::compile(&config, 300).is_err());
+        let mut config = v3_session_vwap();
+        config["computations"][0]["parameters"]["offset"] = json!(1);
+        assert!(Features::compile(&config, 300).is_err());
+        let mut config = v3_session_vwap();
+        config["version"] = json!("computation_transform.v1");
+        assert!(Features::compile_computations(&config, 300, vec![], true).is_err());
+    }
 
     #[test]
     fn v2_session_vwap_uses_hlc3_and_resets_at_local_open() {

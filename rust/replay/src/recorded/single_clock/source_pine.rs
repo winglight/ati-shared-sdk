@@ -161,6 +161,10 @@ impl Contract {
         Ok(owner)
     }
 
+    pub(super) fn score_bounds(&self) -> Option<(i64, i64, i64)> {
+        self.score.as_ref().map(|score| (self.origin, score.start, score.end))
+    }
+
     pub(in crate::recorded) fn check(self, workflow: &Value, start: i64, plan: &Plan) -> Result<()> {
         Ledger::source_owned(workflow, start, plan, &self)?;
         Ok(())

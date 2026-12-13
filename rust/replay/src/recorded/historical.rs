@@ -749,13 +749,13 @@ fn check_task(mut source: impl Read, mode: ModelReplay) -> Result<()> {
     if let Some(owner) = source_execution(&plan, true)? {
         let start = plan.start;
         let width = single_clock_width(&plan.request).expect("validated source timeframe");
-        let (_, _, _, workflow, terms) = prepare_single_clock(plan, width, true)?;
+        let (_, _, _, workflow, terms) = prepare_single_clock(plan, width, true, Some(&owner))?;
         return owner.check(&workflow, start, &terms);
     }
     if let Some(width) = native_workflow_width(&plan)? {
         #[cfg(feature = "studio-script")]
         let coded_indicator_metadata = plan.coded_indicator_metadata.take();
-        let (start, _, _, workflow, plan) = prepare_single_clock(plan, width, true)?;
+        let (start, _, _, workflow, plan) = prepare_single_clock(plan, width, true, None)?;
         let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         #[cfg(feature = "studio-script")]
         program.bind_coded_indicator_metadata(coded_indicator_metadata)?;
@@ -773,7 +773,8 @@ fn check_task(mut source: impl Read, mode: ModelReplay) -> Result<()> {
     Ok(())
 }
 
-fn prepare_single_clock(plan: Plan, width: i64, admission: bool) -> Result<(i64, i64, bool, Value, single_clock::report::Plan)> {
+fn prepare_single_clock(plan: Plan, width: i64, admission: bool, source: Option<&single_clock::source_pine::Contract>)
+    -> Result<(i64, i64, bool, Value, single_clock::report::Plan)> {
     let execution_start = plan.execution_start.unwrap_or(plan.start);
     let chart = plan.chart.map(|chart| single_clock::report::Chart {
         points: chart.points, window_ends: chart.window_ends,
@@ -783,6 +784,7 @@ fn prepare_single_clock(plan: Plan, width: i64, admission: bool) -> Result<(i64,
         plan.kind, plan.run_id, plan.request, plan.request_identity, plan.risk_spec, chart, plan.backtest_metadata, plan.instrument,
         plan.account_configuration, plan.fixed_risk_calendar, plan.entry_day_calendars, plan.market_close_clocks,
         plan.cash_session_closes, plan.cash_feature_calendar, plan.daily_clock_owner, plan.observed_bar_day_policy_hash, admission,
+        source,
     )?;
     Ok((execution_start, plan.end, plan.report_only, plan.workflow, report))
 }
@@ -1055,7 +1057,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
     if let Some(owner) = source_execution(&plan, false)? {
         let start = plan.start;
         let width = single_clock_width(&plan.request).expect("validated source timeframe");
-        let (_, end, report_only, workflow, terms) = prepare_single_clock(plan, width, false)?;
+        let (_, end, report_only, workflow, terms) = prepare_single_clock(plan, width, false, Some(&owner))?;
         let symbol = terms.request["symbols"][0].as_str().expect("validated source symbol");
         let timeframe = terms.request["timeframe"].as_str().expect("validated source timeframe");
         let capture = single_clock::report::Capture::new(output, &terms, start, end, report_only, trace_limit)?;
@@ -1070,7 +1072,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
     if let Some(width) = native_workflow_width(&plan)? {
         #[cfg(feature = "studio-script")]
         let coded_indicator_metadata = plan.coded_indicator_metadata.take();
-        let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width, false)?;
+        let (start, end, report_only, workflow, plan) = prepare_single_clock(plan, width, false, None)?;
         let mut program = single_clock::compile_for_request(&workflow, &plan.request, matches!(task, Task::Simulation))?;
         #[cfg(feature = "studio-script")]
         program.bind_coded_indicator_metadata(coded_indicator_metadata)?;
@@ -1268,7 +1270,7 @@ mod tests {
             let plan: Plan = serde_json::from_value(json!({"schemaVersion": PLAN_VERSION,
                 "kind": "backtest", "runId": "admission", "start": 0, "end": 300,
                 "workflow": {}, "request": request, "reportOnly": false})).unwrap();
-            prepare_single_clock(plan, 300, true).map(|(_, _, _, _, report)| report)
+            prepare_single_clock(plan, 300, true, None).map(|(_, _, _, _, report)| report)
         };
         assert_eq!(prepare(&request).expect("baseline preparation").request, request);
         request["execution"]["costStressProfileName"] = json!("base");
@@ -1279,6 +1281,56 @@ mod tests {
         request["execution"].as_object_mut().unwrap().remove("unexpectedFillOverride");
         request["execution"]["costStressProfileName"] = json!({"ticks": 0});
         assert!(prepare(&request).is_err());
+    }
+
+    #[test]
+    fn source_prefix_evaluation_window_matches_only_the_authorized_score() {
+        // Synthetic DEVELOPMENT request projected by the original Audit source-prefix contract.
+        let request: Value = serde_json::from_str(include_str!("studio/contracts/source-prefix-request.json")).unwrap();
+        let source = &request["execution"]["sourceExecutionContract"];
+        let hash = &request["execution"]["sourceExecutionHistoryBinding"]["contractHash"];
+        let workflow = json!({"workflowId":request["workflowId"], "metadata":{
+            "sourceExecutionContract":source, "sourceExecutionContractHash":hash},
+            "runtimeSpecs":{"eeSpec":{"rules":[{
+                "ruleId":"source-pine-atr-bracket", "layer":"state", "enabled":true,
+                "semantic":"source_execution.pine_atr_bracket.v1", "triggerParams":{
+                    "schemaVersion":source["schemaVersion"], "sourceHash":source["sourceHash"],
+                    "sourceCodeHash":source["sourceCodeHash"], "contractHash":hash,
+                    "instrumentId":source["instrumentId"]}
+            }]}}});
+        let admit = |request: &Value| {
+            let epoch = |field: &str| DateTime::parse_from_rfc3339(request[field].as_str().unwrap()).unwrap().timestamp();
+            let data = serde_json::to_vec(&json!({"schemaVersion":PLAN_VERSION, "kind":"backtest",
+                "runId":"admission", "start":epoch("startTime"), "end":epoch("endTime"),
+                "request":request, "workflow":workflow, "reportOnly":false})).unwrap();
+            let mut packet = (data.len() as u32).to_le_bytes().to_vec();
+            packet.extend(data);
+            check(&packet[..])
+        };
+        admit(&request).expect("replay starts at origin and scoring starts later");
+        let mut offset = request.clone();
+        offset["execution"]["researchEvaluationWindow"]["startTime"] = json!("2020-02-01T10:30:00-05:00");
+        admit(&offset).expect("equivalent instant");
+        let mut absent = request.clone();
+        absent["execution"].as_object_mut().unwrap().remove("researchEvaluationWindow");
+        admit(&absent).expect("optional evaluation window");
+        for (path, value) in [
+            ("/execution/researchEvaluationWindow/startTime", request["startTime"].clone()),
+            ("/execution/researchEvaluationWindow/startTime", json!("2020-02-01T15:30:00.001Z")),
+            ("/execution/researchEvaluationWindow/endTime", json!("2020-02-02T15:59:59Z")),
+            ("/execution/researchEvaluationWindow/stageKey", json!("R08")),
+            ("/startTime", json!("2020-01-02T15:29:59Z")),
+            ("/endTime", json!("2020-02-02T15:59:59Z")),
+            ("/execution/sourceScoringContract/authorizedReadEndExclusive", json!("2020-02-02T15:59:59Z")),
+            ("/execution/sourceScoringContract/historyBindingHash", json!("0".repeat(64))),
+            ("/execution/sourceScoringContract/scope", json!("HOLDOUT")),
+            ("/execution/sourceExecutionContract", Value::Null),
+            ("/execution/sourceScoringContract", Value::Null),
+        ] {
+            let mut altered = request.clone();
+            *altered.pointer_mut(path).unwrap() = value;
+            assert!(admit(&altered).is_err(), "{path}");
+        }
     }
 
     #[test]
@@ -1302,11 +1354,14 @@ mod tests {
             let plan: Plan = serde_json::from_value(json!({"schemaVersion": PLAN_VERSION,
                 "kind": "backtest", "runId": "admission", "start": 1735689600, "end": 1735776000,
                 "workflow": {}, "request": request, "reportOnly": false})).unwrap();
-            prepare_single_clock(plan, 60, true).map(|(_, _, _, _, report)| report)
+            prepare_single_clock(plan, 60, true, None).map(|(_, _, _, _, report)| report)
         };
         assert_eq!(prepare(&request).expect("legacy metadata").request, request);
         let mut invalid = request.clone();
         invalid["execution"]["accountProfileRef"] = json!("unrelated-template");
+        assert!(prepare(&invalid).is_err());
+        let mut invalid = request.clone();
+        invalid["execution"]["researchEvaluationWindow"]["startTime"] = json!("2025-01-01T01:00:00Z");
         assert!(prepare(&invalid).is_err());
         request["execution"]["researchEvaluationWindow"]["endTime"] = json!("2025-01-01T23:59:00Z");
         assert!(prepare(&request).is_err());
@@ -1322,7 +1377,7 @@ mod tests {
                 "kind": "simulation", "runId": "audit-r10-parity", "start": 0, "end": 300,
                 "workflow": {}, "request": request, "reportOnly": false,
                 "riskSpec": {"schemaVersion":"strategy-risk-runtime.v3", "enabled":false}})).unwrap();
-            prepare_single_clock(plan, 300, admission).map(|(_, _, _, _, report)| report)
+            prepare_single_clock(plan, 300, admission, None).map(|(_, _, _, _, report)| report)
         };
 
         assert!(prepare(&request, true).is_ok());

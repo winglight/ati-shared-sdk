@@ -1211,7 +1211,7 @@ impl<'a> Ledger<'a> {
             super::SignalTraceTask::Backtest { run_id } => Some(run_id),
             super::SignalTraceTask::Simulation { .. } => None,
         };
-        let mut ledger = Self::compile(workflow, start, run_id, plan.execution, false, false, Some(&exit))?;
+        let mut ledger = Self::compile(workflow, None, start, run_id, plan.execution, false, false, Some(&exit))?;
         ledger.execution = Some(ReportExecution::new(plan.execution.initial_cash));
         ledger.bind_policy(plan)?;
         ledger.prepaid_source_fee = Some(owner.fee_per_side);
@@ -1316,8 +1316,9 @@ impl<'a> Ledger<'a> {
         accounting
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn compile(
-        workflow: &Value, score_start: i64, run_id: Option<&'a str>, terms: Execution,
+        workflow: &Value, primary_timeframe: Option<&str>, score_start: i64, run_id: Option<&'a str>, terms: Execution,
         risk_enabled: bool, feedback_enabled: bool, exit_override: Option<&Value>,
     ) -> Result<Self> {
         let config = exit_override.unwrap_or(&workflow["runtimeSpecs"]["eeSpec"]);
@@ -1353,8 +1354,17 @@ impl<'a> Ledger<'a> {
                     && params["mode"] == "atr_multiple" && realtime
                     && (params["unit"].is_null() || params["unit"] == "atr")
                     && params.as_object().is_some_and(|map| map.keys().all(|key| {
-                        matches!(key.as_str(), "atrPeriod" | "mode" | "unit" | "value" | "triggerMode")
+                        matches!(key.as_str(), "atrPeriod" | "mode" | "unit" | "value" | "triggerMode" | "timeframe")
                     })) => {
+                    // RollingTrueRange consumes primary bars. A profile alone cannot select another clock.
+                    if let Some(timeframe) = params.get("timeframe") {
+                        let profile = workflow["executionProfile"].get("timeframe");
+                        if primary_timeframe.is_none() || timeframe.as_str() != primary_timeframe
+                            || profile.is_some_and(|value| value != timeframe)
+                        {
+                            return Err(invalid("historical ATR hard stop requires the primary market timeframe"));
+                        }
+                    }
                     let period = positive_integer(params, "atrPeriod")?;
                     if period > 10_000 {
                         return Err(invalid("single-clock ATR period exceeds retained bar limit"));
@@ -3286,6 +3296,54 @@ mod tests {
         }
     }
 
+    fn atr_stop_workflow() -> Value {
+        json!({"executionProfile":{"timeframe":"5m"}, "runtimeSpecs":{"eeSpec":{
+            "schemaVersion":"strategy-exit-lifecycle.v3",
+            "rules":[{"ruleId":"stop", "enabled":true, "layer":"risk",
+                "semantic":"hard_stop.atr_multiple",
+                "triggerParams":{"atrPeriod":14, "mode":"atr_multiple", "timeframe":"5m", "value":1}}]
+        }}})
+    }
+
+    #[test]
+    fn atr_stop_explicit_primary_timeframe_uses_the_existing_exit_atr() {
+        let mut workflow = atr_stop_workflow();
+        for explicit in [true, false] {
+            if !explicit {
+                workflow["runtimeSpecs"]["eeSpec"]["rules"][0]["triggerParams"]
+                    .as_object_mut().unwrap().remove("timeframe");
+            }
+            let mut ledger = Ledger::compile(&workflow, Some("5m"), 0, None,
+                Execution::default(), false, false, None).unwrap();
+            assert_eq!(ledger.atr_period, 14);
+            assert_eq!(ledger.observe_candidate_atr(bar(0, 300, 12.0, 10.0)), None);
+            let atr = ledger.observe_candidate_atr(bar(300, 600, 16.0, 15.0));
+            let (_, stop) = ledger.exit.stop.unwrap();
+            assert_eq!(stop.distance(16.0, atr), Some(4.0));
+        }
+    }
+
+    #[test]
+    fn atr_stop_refuses_missing_or_conflicting_market_clock_and_unknown_fields() {
+        let mut workflow = atr_stop_workflow();
+        let compile = |workflow: &Value, frame: Option<&str>| {
+            Ledger::compile(workflow, frame, 0, None, Execution::default(), false, false, None)
+        };
+        assert!(compile(&workflow, Some("1m")).is_err());
+        assert!(compile(&workflow, None).is_err());
+        workflow["executionProfile"]["timeframe"] = json!("1m");
+        assert!(compile(&workflow, Some("5m")).is_err());
+        workflow.as_object_mut().unwrap().remove("executionProfile");
+        assert!(compile(&workflow, Some("5m")).is_ok());
+        for value in [json!("15m"), json!(""), json!(300), Value::Null] {
+            workflow["runtimeSpecs"]["eeSpec"]["rules"][0]["triggerParams"]["timeframe"] = value;
+            assert!(compile(&workflow, Some("5m")).is_err());
+        }
+        let mut workflow = atr_stop_workflow();
+        workflow["runtimeSpecs"]["eeSpec"]["rules"][0]["triggerParams"]["other"] = json!(true);
+        assert!(compile(&workflow, Some("5m")).is_err());
+    }
+
     #[test]
     fn frozen_reference_stop_can_omit_redundant_mode() {
         let mut workflow = json!({"runtimeSpecs":{"eeSpec":{
@@ -3294,12 +3352,12 @@ mod tests {
                 "semantic":"hard_stop.reference_price",
                 "triggerParams":{"reference":"structureStop", "tickSize":0.25, "offsetTicks":2}}]
         }}});
-        let ledger = Ledger::compile(&workflow, 0, None, Execution::default(), false, false, None).unwrap();
+        let ledger = Ledger::compile(&workflow, Some("5m"), 0, None, Execution::default(), false, false, None).unwrap();
         let (_, stop) = ledger.exit.stop.unwrap();
         assert_eq!(stop.reference(&json!({"structureStop":100.0}), Side::Long), Some(99.5));
         assert_eq!(stop.reference(&json!({"structureStop":100.0}), Side::Short), Some(100.5));
         workflow["runtimeSpecs"]["eeSpec"]["rules"][0]["triggerParams"]["mode"] = json!("fixed_points");
-        assert!(Ledger::compile(&workflow, 0, None, Execution::default(), false, false, None).is_err());
+        assert!(Ledger::compile(&workflow, Some("5m"), 0, None, Execution::default(), false, false, None).is_err());
     }
 
     #[test]

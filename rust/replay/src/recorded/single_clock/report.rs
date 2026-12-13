@@ -124,7 +124,7 @@ fn mnq_commission(execution: &Value, quantity: f64) -> Result<f64> {
 impl Plan {
     pub(super) fn load(path: &Path) -> Result<Self> {
         let plan: Self = serde_json::from_slice(&std::fs::read(path)?)?;
-        plan.validate(false, false)
+        plan.validate(false, false, None)
     }
 
     pub(in crate::recorded) fn prepared(
@@ -135,6 +135,7 @@ impl Plan {
         market_close_clocks: Option<super::market_close::Rules>,
         cash_session_closes: Option<Vec<i64>>, cash_feature_calendar: Option<Vec<(i64,i64)>>,
         daily_clock_owner: Option<super::daily_clock::Owner>, observed_bar_day_policy_hash: Option<String>, admission: bool,
+        source: Option<&super::source_pine::Contract>,
     ) -> Result<Self> {
         let cash_session = cash_session_closes.map(|closes| {
             let end = DateTime::parse_from_rfc3339(request["endTime"].as_str()
@@ -151,10 +152,10 @@ impl Plan {
             entry_geometry: false, same_open_reentry: false, entry_capacity: None, cash_session,
             next_open_schedule: None, daily_clock_owner, observed_bar_day_policy_hash,
             fixed_risk_calendar, entry_day_calendars, entry_budget: None, market_close_clocks,
-        }.validate(true, admission)
+        }.validate(true, admission, source)
     }
 
-    fn validate(mut self, prepared: bool, admission: bool) -> Result<Self> {
+    fn validate(mut self, prepared: bool, admission: bool, source: Option<&super::source_pine::Contract>) -> Result<Self> {
         let plan = &self;
         let task = plan.task()?;
         let request = &plan.request;
@@ -392,11 +393,22 @@ impl Plan {
                     && value["mode"] == "CURRENT_READABLE_SOURCE_V1",
                 "accountProfileRef" => value == &request["taskTemplateId"],
                 "researchEvaluationWindow" => {
+                    if value["stageKey"] != "R05" {
+                        return false;
+                    }
+                    // Replay the authorized source prefix for state, but measure only the frozen score window.
+                    // Only a validated source owner carries these bounds, never request metadata alone.
+                    if let Some((origin, start, end)) = source.and_then(super::source_pine::Contract::score_bounds) {
+                        let clock = super::source_score::clock;
+                        return clock(&request["startTime"]).ok() == Some(origin)
+                            && clock(&request["endTime"]).ok() == Some(end)
+                            && clock(&value["startTime"]).ok() == Some(start)
+                            && clock(&value["endTime"]).ok() == Some(end);
+                    }
                     let time = |field: &Value| field.as_str().and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok());
-                    value["stageKey"] == "R05"
-                        && ["startTime", "endTime"].into_iter().all(|bound| {
-                            time(&value[bound]).is_some_and(|stamp| time(&request[bound]) == Some(stamp))
-                        })
+                    ["startTime", "endTime"].into_iter().all(|bound| {
+                        time(&value[bound]).is_some_and(|stamp| time(&request[bound]) == Some(stamp))
+                    })
                 }
                 _ => false,
             }
