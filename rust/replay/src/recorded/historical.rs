@@ -994,9 +994,9 @@ fn bind_independent_sources(
             let context_width = single_clock::timeframe_width(frame).expect("validated ASOF timeframe");
             if (symbol, frame) == primary {
                 let mut input = if plan.daily_clock_owner.is_some() {
-                    Bars::owned_daily(&mut *source, end, plan.tick_size())
+                    Bars::owned_daily(&mut *source, end, plan.market_bar_price_tick())
                 } else {
-                    Bars::instrument(&mut *source, context_width, end, plan.tick_size())
+                    Bars::instrument(&mut *source, context_width, end, plan.market_bar_price_tick())
                 }.with_identity(primary).with_chart_fields();
                 let frames = std::iter::from_fn(|| input.next_frame()).collect::<Result<Vec<_>>>()?;
                 let rows = frames.iter().map(|frame| frame.bar).collect::<Arc<[_]>>();
@@ -1062,7 +1062,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         let timeframe = terms.request["timeframe"].as_str().expect("validated source timeframe");
         let capture = single_clock::report::Capture::new(output, &terms, start, end, report_only, trace_limit)?;
         ready(format!("READY {timeframe}\n").as_bytes())?;
-        let bars = Bars::instrument(&mut source, width, end, terms.tick_size()).with_identity((symbol, timeframe));
+        let bars = Bars::instrument(&mut source, width, end, terms.market_bar_price_tick()).with_identity((symbol, timeframe));
         let mut input = owner.replay(workflow, bars, &terms, capture, start, plan_digest)?;
         input.spec.simulation_order_reference = simulation_order_reference;
         input.spec.simulation_execution_calibration = simulation_execution_calibration;
@@ -1084,7 +1084,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         let buffered_primary = bind_independent_sources(&mut program, &plan, end, &mut source)?;
         let empty_simulation_shadow = matches!(task, Task::Simulation) && !plan.request["unifiedRuntimeShadow"].is_null();
         if counterfactual || overlay.is_some() || empty_simulation_shadow {
-            let frames = model_primary_frames(buffered_primary, &mut source, primary, width, end, plan.tick_size())?;
+            let frames = model_primary_frames(buffered_primary, &mut source, primary, width, end, plan.market_bar_price_tick())?;
             let rows: Vec<_> = frames.iter().map(|frame| frame.bar).collect();
             let mut projection = if let Some(overlay) = overlay {
                 if overlay["schemaVersion"].as_str().is_some_and(|schema| schema.starts_with("ml-candidate-decision-overlay.")) {
@@ -1166,10 +1166,10 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         let mut input = if let Some(rows) = buffered_primary {
             program.replay_report(&workflow, rows.into_iter().map(Ok), ledger, capture, &plan, start, plan_digest, None)?
         } else if plan.daily_clock_owner.is_some() {
-            let mut bars = Bars::owned_daily(&mut source,end,plan.tick_size()).with_identity(primary).with_chart_fields();
+            let mut bars = Bars::owned_daily(&mut source,end,plan.market_bar_price_tick()).with_identity(primary).with_chart_fields();
             program.replay_report(&workflow, std::iter::from_fn(||bars.next_frame()), ledger, capture, &plan, start, plan_digest, None)?
         } else {
-            let mut bars = Bars::instrument(&mut source, width, end, plan.tick_size()).with_identity(primary).with_chart_fields();
+            let mut bars = Bars::instrument(&mut source, width, end, plan.market_bar_price_tick()).with_identity(primary).with_chart_fields();
             program.replay_report(&workflow, std::iter::from_fn(||bars.next_frame()), ledger, capture, &plan, start, plan_digest, None)?
         };
         input.spec.simulation_order_reference = simulation_order_reference;
@@ -1504,6 +1504,27 @@ mod tests {
         assert_eq!(bars.next().unwrap().unwrap().end, 120);
         assert!(bars.next().unwrap().is_err());
         assert!(bars.next().is_none());
+    }
+
+    #[test]
+    fn subcent_market_bar_prices_are_preserved_without_skipping_ohlc_validation() {
+        let wire = |close: f64| {
+            let mut bytes = Vec::new();
+            frame(&mut bytes, 60);
+            let close_offset = 4 + 12 + 3 * 8;
+            bytes[close_offset..close_offset + 8].copy_from_slice(&close.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes
+        };
+        let observed = wire(100.1315);
+        let mut stream = observed.as_slice();
+        let bars = Bars::instrument(&mut stream, 60, 900, 0.0).collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(bars[0].close, 100.1315);
+        let mut stream = observed.as_slice();
+        assert!(Bars::instrument(&mut stream, 60, 900, 0.25).next().unwrap().is_err());
+        let invalid = wire(101.0015);
+        let mut stream = invalid.as_slice();
+        assert!(Bars::instrument(&mut stream, 60, 900, 0.0).next().unwrap().is_err());
     }
 
     #[test]

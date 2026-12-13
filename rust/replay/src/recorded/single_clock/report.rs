@@ -538,7 +538,15 @@ impl Plan {
         }))
     }
 
-    pub(in crate::recorded) fn tick_size(&self) -> f64 { self.execution.tick_size }
+    pub(in crate::recorded) fn market_bar_price_tick(&self) -> f64 {
+        // Consolidated stock and ETF bars include valid sub-cent executions.
+        // The frozen order tick still applies to slippage and order pricing.
+        if self.instrument.as_ref().is_some_and(|instrument| instrument.asset_class.as_deref() == Some("STK")) {
+            0.0
+        } else {
+            self.execution.tick_size
+        }
+    }
 
     pub(in crate::recorded) fn risk_enabled(&self) -> bool {
         self.kind == "simulation" || self.request["risk"]["enabled"] == true
