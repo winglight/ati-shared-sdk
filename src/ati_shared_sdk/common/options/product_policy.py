@@ -11,6 +11,7 @@ STATUS_READS = frozenset({
     'workbench/source-events',
     'workbench/notifications',
     'workbench/notifications/events',
+    'workbench/review/monthly',
 })
 # Observations needed to inspect owned exposure and recover original receipts.
 RETAINED_GET=re.compile(r'^(?:execution-context|accounts/current(?:/(?:snapshot|limits))?|events|notifications(?:/[^/]+)?|audit(?:/[^/]+)?|calendar(?:/[^/]+)?|performance(?:/.*)?|operations(?:/.*)?|direct/(?:orders|order-list|order-events)(?:/.*)?|workbench/(?:orders|trades|execution-intents)(?:/.*)?|rounds(?:/.*)?|controls/[^/]+|grants/[^/]+|baskets(?:/[^/]+(?:/(?:rounds|writer|control-commands/[^/]+|fees/pending|calendar|execution|lifecycle)(?:/.*)?)?)?)$')

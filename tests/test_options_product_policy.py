@@ -5,6 +5,8 @@ from ati_shared_sdk.common.options.product_policy import requires_product
  ('GET','execution-context',None,False),('GET','accounts/current/snapshot',None,False),
  ('GET','workbench/source-events',None,False),('GET','workbench/notifications',None,False),
  ('GET','workbench/notifications/events',None,False),
+ ('GET','workbench/review/monthly',None,False),('POST','workbench/review/monthly',{},True),
+ ('GET','workbench/review/monthly/research',None,True),
  ('GET','workbench/notifications/events/research',None,True),('POST','workbench/source-events',{},True),
  ('GET','workbench/chain',None,True),('GET','research/underlying-quotes',None,True),
  ('GET','research/chain',None,True),('POST','research/scan',{},True),
