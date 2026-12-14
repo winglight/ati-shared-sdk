@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 from ati_shared_sdk.common.options import latency
 from ati_shared_sdk.common.options.latency import LOG_PREFIX, mark, record
 
@@ -41,6 +43,33 @@ def test_timing_sample_uses_configured_service_logging_once(capfd, caplog):
     assert sample.name == logger.name
     assert sample.getMessage().startswith(LOG_PREFIX)
     assert not capfd.readouterr().err
+
+
+@pytest.mark.parametrize('level', ['WARNING', 'INFO'])
+def test_timing_samples_survive_process_restart_in_configured_rotating_log(tmp_path, level):
+    script = '''
+import logging
+import sys
+from ati_shared_sdk.app_logging import LoggingConfig, setup_logging
+
+setup_logging(LoggingConfig(module_name='orders', log_dir=sys.argv[1], level=sys.argv[2],
+                            handler_logger_name='orders.options'))
+from ati_shared_sdk.common.options.latency import mark, record
+
+log = logging.getLogger('orders.options.inbox')
+log.info('ordinary info')
+record(log, sys.argv[3], 'EXECUTION_RETAINED', mark(), environment='PAPER')
+'''
+    for identity in ('before-restart', 'after-restart'):
+        result = subprocess.run([sys.executable, '-c', script, str(tmp_path), level, identity],
+                                capture_output=True, text=True, check=True)
+        assert result.stderr.count(LOG_PREFIX) == int(level == 'WARNING')
+
+    messages = [json.loads(line)['message'] for line in (tmp_path / 'orders.log').read_text().splitlines()]
+    identities = [json.loads(message.removeprefix(LOG_PREFIX))['trace_id']
+                  for message in messages if message.startswith(LOG_PREFIX)]
+    assert identities == ['before-restart', 'after-restart']
+    assert ('ordinary info' in messages) == (level == 'INFO')
 
 
 def test_monotonic_identity_uses_boot_and_offset_across_time_namespaces(tmp_path, monkeypatch):

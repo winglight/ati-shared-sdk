@@ -16,6 +16,9 @@ from .context import ContextRequestIdManager, RequestIdFilter
 
 __all__ = ["setup_logging"]
 
+OPTION_TIMING_LOGGER = "ati_shared_sdk.common.options.latency.records"
+OPTION_TIMING_RECORD = "_ati_option_timing"
+
 
 class JSONFormatter(logging.Formatter):
     """A minimal JSON formatter for structured logging."""
@@ -124,6 +127,23 @@ class StaticFieldFilter(logging.Filter):
         return True
 
 
+class RetainedServiceLogFilter(logging.Filter):
+    """Retain option timing alongside ordinary logs at their configured level."""
+
+    def __init__(self, level: int) -> None:
+        super().__init__()
+        self.level = level
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not getattr(record, OPTION_TIMING_RECORD, False):
+            return record.levelno >= self.level
+        # The same handler can be reached through the service and root loggers.
+        if getattr(record, "_ati_option_timing_retained", False):
+            return False
+        record._ati_option_timing_retained = True  # type: ignore[attr-defined]
+        return True
+
+
 def _coerce_level(level: Any) -> int:
     if isinstance(level, str):
         return logging._nameToLevel.get(level.upper(), logging.INFO)
@@ -188,7 +208,8 @@ def setup_logging(config: LoggingConfig) -> logging.Logger:
             datefmt=config.formatter_kwargs.get("datefmt"),
         )
     handler.setFormatter(formatter)
-    handler.setLevel(level)
+    handler.setLevel(min(level, logging.INFO))
+    handler.addFilter(RetainedServiceLogFilter(level))
 
     handler._algo_trader_managed = True  # type: ignore[attr-defined]
 
@@ -222,6 +243,12 @@ def setup_logging(config: LoggingConfig) -> logging.Logger:
                 pass
 
     root_logger.addHandler(handler)
+
+    option_timing = logging.getLogger(OPTION_TIMING_LOGGER)
+    for existing in list(option_timing.handlers):
+        if getattr(existing, "_algo_trader_managed", False):
+            option_timing.removeHandler(existing)
+    option_timing.addHandler(handler)
 
     stream_handler: logging.Handler | None = None
     if config.stream:
