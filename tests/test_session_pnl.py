@@ -73,9 +73,14 @@ def test_overnight_marks_roll_forward_and_unknown_marks_do_not_invent_income():
     assert daily_portfolio_pnl([missing_observation], {}).incomplete_days == 1
 
 
-def test_ordinary_native_partial_close_and_option_session_share_one_portfolio_result():
+def test_ordinary_native_partial_close_and_option_session_share_one_portfolio_result(tmp_path, monkeypatch, capsys):
+    import hashlib
+    import json
+    import sys
+
     from ati_shared_sdk.common.accounting.execution_sessions import ClosingPrice, ExecutionSession, ledger_session_series
     from ati_shared_sdk.common.accounting.performance import PerformanceLedger
+    from ati_shared_sdk.common.accounting.portfolio_report import main, report
 
     first, closing, unused = DAYS
     sessions = [ExecutionSession(day, datetime.fromisoformat(f'{day}T14:30:00Z'),
@@ -108,3 +113,36 @@ def test_ordinary_native_partial_close_and_option_session_share_one_portfolio_re
     missing_mark = ledger_session_series(ledger, source_id='ordinary/version-42', owner='strategy-a', version_id=42,
         sessions=sessions, complete_days=set(DAYS), closing_prices={})
     assert [missing_mark.results[day].net for day in DAYS] == [None, None, D(0)]
+
+    account = hashlib.sha256(b'fixture').hexdigest()
+    bundle = {
+        'schema': 'ati.portfolio-evidence/v1', 'portfolio_id': 'controlled-fixture', 'environment': 'PAPER',
+        'ordinary': [{
+            'account_fingerprint': account, 'source_id': 'ordinary/version-42', 'environment': 'PAPER',
+            'owner': 'strategy-a', 'version_id': 42,
+            'ledger': ledger.to_read_model() | {'accountScope': {'fingerprint': account, 'adapterId': 'ibkr_paper'}},
+            'observed_days': [day.isoformat() for day in DAYS],
+            'sessions': [{'day': window.day.isoformat(), 'opens_at': window.opens_at.isoformat(),
+                          'closes_at': window.closes_at.isoformat()} for window in sessions],
+            'closing_prices': {first.isoformat(): {'stock:X': {'price': '115', 'as_of': sessions[0].closes_at.isoformat()}}},
+        }],
+        'options': [{
+            'account_fingerprint': account, 'strategy_version': 'qqq-plan-1',
+            'source_id': 'options/version-1', 'environment': 'PAPER',
+            'planned_days': [first.isoformat(), closing.isoformat()],
+            'observations': [{'day': day.isoformat(), 'known_net_cash': str(item.known_net), 'net_cash': str(item.net)}
+                             for day, item in options.results.items()],
+        }],
+        'operating_costs': {day.isoformat(): '2' for day in DAYS},
+    }
+    path = tmp_path / 'portfolio.json'
+    path.write_text(json.dumps(bundle))
+    monkeypatch.setattr(sys, 'argv', ['portfolio_report', str(path)])
+    main()
+    statement = json.loads(capsys.readouterr().out)
+    assert (statement['planned_days'], statement['net'], statement['after_all_costs']) == (3, '106', '100')
+    assert statement['evidence_sha256'] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+    bundle['options'][0]['environment'] = 'LIVE'
+    with pytest.raises(ValueError, match='portfolio environment'):
+        report(bundle)
