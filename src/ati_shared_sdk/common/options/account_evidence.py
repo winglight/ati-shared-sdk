@@ -389,7 +389,8 @@ class BrokerAccountObservation(EvidenceModel):
     def uses_position_subscription(self) -> bool:
         inventory = self.stock_inventory
         return (self.execution_target.broker == "IBKR" and inventory is not None
-                and inventory.provider_id == "IBKR" and inventory.source == "IB_POSITION_SUBSCRIPTION")
+                and inventory.provider_id == "IBKR"
+                and inventory.source in {"IB_POSITION_SUBSCRIPTION", "IB_ACCOUNT_PORTFOLIO_STREAM"})
 
     @property
     def uses_broker_callbacks(self) -> bool:

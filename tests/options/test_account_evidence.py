@@ -88,9 +88,10 @@ def test_native_stock_inventory_preserves_unknown_empty_and_signed_quantity(pair
         copy(observation,stock_inventory=copy(empty,provider_id='another-provider').model_dump(mode='json'))
 
 
-def test_subscription_projection_preserves_source_facts_and_blocks_unknown_ownership(pair):
+@pytest.mark.parametrize('source', ['IB_POSITION_SUBSCRIPTION', 'IB_ACCOUNT_PORTFOLIO_STREAM'])
+def test_subscription_projection_preserves_source_facts_and_blocks_unknown_ownership(pair, source):
     observation, ownership = pair
-    subscribed = StockInventoryEvidence(source="IB_POSITION_SUBSCRIPTION", provider_id="IBKR", positions=[],
+    subscribed = StockInventoryEvidence(source=source, provider_id="IBKR", positions=[],
         complete=True, reason_codes=[], as_of=observation.as_of, received_at=observation.received_at, raw_ref="e" * 64)
     current = copy(observation, stock_inventory=subscribed.model_dump(mode="json"),
                    orders_complete=False, open_order_refs=["callback-reference"])
