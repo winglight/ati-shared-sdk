@@ -125,18 +125,25 @@ def require_delivery_account(evidence, proof=None, *, now, inventory=True):
             'DELIVERY_CLOSE_STALE', 'Delivery quantity proof needs refresh.')
     if not inventory:
         return
-    stocks = evidence.observation.stock_inventory
-    require(stocks is not None and stocks.complete and not stocks.reason_codes,
-            'STOCK_INVENTORY_UNAVAILABLE', 'Delivery exit requires complete independent native stock inventory.')
-    require(0 <= (now - utc_datetime(stocks.as_of)).total_seconds() <= 5,
-            'STOCK_INVENTORY_STALE', 'Delivery exit requires fresh stock inventory.')
     allocation = proof.allocation
-    matches = [item for item in stocks.positions if item.instrument_id == allocation.instrument_id]
-    require(len(matches) == 1 and matches[0].symbol == allocation.symbol and matches[0].currency == 'USD',
-            'STOCK_INVENTORY_UNAVAILABLE', 'Qualified stock must match the native inventory identity.')
+    native = require_stock_position(evidence, allocation.instrument_id, now=now, symbol=allocation.symbol)
+    require(native * allocation.signed_quantity < 0 and abs(native) >= allocation.quantity,
+            'DELIVERY_REDUCE_ONLY_REQUIRED', 'The requested stock exit must reduce current native inventory without crossing zero.')
+
+
+def require_stock_position(evidence, instrument_id, *, now, symbol=None):
+    stocks = evidence.observation.stock_inventory
+    callback = (stocks is not None and stocks.provider_id == 'ALPACA'
+                and stocks.source == 'ALPACA_STOCK_CALLBACK'
+                and stocks.reason_codes == ['ALPACA_STOCK_CALLBACKS_PARTIAL'])
+    require(stocks is not None and ((stocks.complete and not stocks.reason_codes) or callback),
+            'STOCK_INVENTORY_UNAVAILABLE', 'Delivery exit requires current native stock position evidence.')
+    require(0 <= (now - utc_datetime(stocks.as_of)).total_seconds() <= 5,
+            'STOCK_INVENTORY_STALE', 'Native stock inventory needs refresh.')
+    matches = [item for item in stocks.positions if item.instrument_id == instrument_id]
+    require(len(matches) == 1 and (symbol is None or matches[0].symbol == symbol) and matches[0].currency == 'USD',
+            'STOCK_INVENTORY_UNAVAILABLE', 'Qualified stock must match an explicitly observed native position.')
     position = matches[0]
     require(0 <= (now - utc_datetime(position.broker_as_of)).total_seconds() <= 5,
             'STOCK_INVENTORY_STALE', 'Native stock position needs refresh.')
-    native = decimal_value(position.signed_quantity)
-    require(native * allocation.signed_quantity < 0 and abs(native) >= allocation.quantity,
-            'DELIVERY_REDUCE_ONLY_REQUIRED', 'The requested stock exit must reduce current native inventory without crossing zero.')
+    return decimal_value(position.signed_quantity)

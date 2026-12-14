@@ -37,7 +37,8 @@ class ExposureClient(OptionServiceHttpClient):
         result = Reservation.model_validate(payload)
         require(account_key(result.execution_target) == account_key(target) and (reservation_id is None or result.reservation_id == reservation_id),
                 "EXECUTION_TARGET_CHANGED", "Risk returned another reservation context.")
-        require(decimal_value(result.held_bp_cash) >= decimal_value(result.remaining_bp_cash) >= 0 and decimal_value(result.held_risk_cash) >= 0,
+        held, remaining = decimal_value(result.held_bp_cash), decimal_value(result.remaining_bp_cash)
+        require(held >= remaining >= 0 and decimal_value(result.held_risk_cash) >= 0,
                 "EXPOSURE_RECEIPT_CONFLICT", "Reservation has inconsistent financial amounts.")
         if result.status == "HELD":
             require(result.expires_at is not None and utc_datetime(result.expires_at) > utc_datetime(result.created_at) and
@@ -48,8 +49,13 @@ class ExposureClient(OptionServiceHttpClient):
                             else (result.bound_legacy_order_id, result.bound_order_group_id))
             require(bound is not None and other is None and result.expires_at is None and result.resource_version >= 2,
                     "EXPOSURE_RECEIPT_CONFLICT", "Committed reservation requires a unique order binding.")
-        if result.status in {"REFLECTED", "RELEASED", "EXPIRED"}:
-            require(decimal_value(result.remaining_bp_cash) == 0, "EXPOSURE_RECEIPT_CONFLICT", "Final or reflected reservation cannot retain buying power.")
+        if result.status in {"RELEASED", "EXPIRED"}:
+            require(remaining == 0, "EXPOSURE_RECEIPT_CONFLICT", "Released or expired reservations must have zero remaining buying power.")
+        if result.status == "REFLECTED":
+            # A cash callback settles executed quantities with the original
+            # reserve intact. Legacy booked receipts can also carry zero.
+            valid = {0} if result.owner_domain == "OPTIONS" else {0, held}
+            require(remaining in valid, "EXPOSURE_RECEIPT_CONFLICT", "Unexpected remaining buying power for a settled reservation.")
         return result
 
     @staticmethod
@@ -129,7 +135,7 @@ class ExposureClient(OptionServiceHttpClient):
         payload = await self._response(self._path_for(reservation_id) + "/reflect", checked.context, checked.model_dump(mode="json"))
         try:
             result = self._checked(payload, checked.context, reservation_id)
-            require(result.status == "REFLECTED", "EXPOSURE_RECEIPT_CONFLICT", "Risk did not reconcile duplicate cash occupancy.")
+            require(result.status == "REFLECTED", "EXPOSURE_RECEIPT_CONFLICT", "Risk did not confirm cash settlement.")
         except (ValidationError, OptionDomainError) as exc:
             raise self._invalid() from exc
         return result

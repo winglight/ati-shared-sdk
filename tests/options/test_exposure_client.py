@@ -119,3 +119,26 @@ def test_reconnect_does_not_hide_or_relabel_a_retained_financial_reservation():
     for changes in ({'account_id':'foreign'},{'environment':'LIVE'},{'broker':'foreign-provider'}):
         with pytest.raises(OptionDomainError):
             ExposureClient._checked(original,current.model_copy(update=changes),'reservation')
+
+
+@pytest.mark.parametrize(("owner", "status", "remaining", "valid"), [
+    ("LEGACY", "REFLECTED", "12.000000000001", True),
+    ("MANUAL", "REFLECTED", "12.000000000001", True),
+    ("LEGACY", "REFLECTED", "0", True),
+    ("LEGACY", "REFLECTED", "1", False),
+    ("OPTIONS", "REFLECTED", "12.000000000001", False),
+    ("OPTIONS", "REFLECTED", "0", True),
+    ("LEGACY", "RELEASED", "12.000000000001", False),
+    ("MANUAL", "EXPIRED", "12.000000000001", False),
+])
+def test_callback_settlement_preserves_cash_hold_without_weakening_terminal_checks(owner, status, remaining, valid):
+    command = request()
+    retained = receipt(command) | dict(owner_domain=owner, status=status, remaining_bp_cash=remaining,
+        bound_order_group_id="order" if owner == "OPTIONS" else None,
+        bound_legacy_order_id=None if owner == "OPTIONS" else "order", expires_at=None, resource_version=3)
+    if valid:
+        result = ExposureClient._checked(retained, command.claim.execution_target)
+        assert result.remaining_bp_cash == remaining
+    else:
+        with pytest.raises(OptionDomainError, match="EXPOSURE_RECEIPT_CONFLICT"):
+            ExposureClient._checked(retained, command.claim.execution_target)
