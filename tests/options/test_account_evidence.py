@@ -102,6 +102,25 @@ def test_subscription_projection_preserves_source_facts_and_blocks_unknown_owner
     assert not unresolved.complete and "OWNERSHIP_INCOMPLETE" in unresolved.blocking_reasons
 
 
+def test_alpaca_callback_account_preserves_unknown_coverage_without_comparing_ledgers(pair):
+    observation, ownership = pair
+    source = 'ALPACA_TRADE_UPDATES'
+    target = copy(observation.execution_target, broker='ALPACA')
+    partial = dict(result_source=source, positions_complete=False, orders_complete=False,
+                   executions_complete=False, lifecycle_complete=False)
+    callback = copy(observation, execution_target=target, **partial)
+    current_orders = copy(ownership, execution_target=target, lots=[])
+    projected = project_account_evidence(callback, current_orders)
+    assert projected.observation.positions == observation.positions
+    assert projected.observation.model_dump(mode='json')['result_source'] == source
+    assert projected.blocking_reasons == ['POSITIONS_INCOMPLETE'] and not projected.complete
+    assert not projected.position_diffs
+    with pytest.raises(ValidationError, match='ACCOUNT_SOURCE_IDENTITY_MISMATCH'):
+        copy(observation, **partial)
+    with pytest.raises(ValidationError, match='ACCOUNT_SOURCE_IDENTITY_MISMATCH'):
+        copy(callback, positions_complete=True)
+
+
 def test_external_inventory_is_not_auto_assigned(pair):
     observation, ownership = pair
     evidence = reconcile_account(observation, copy(ownership, lots=[]))

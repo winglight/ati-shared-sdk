@@ -59,7 +59,7 @@ class AccountEvidenceSnapshot(AccountReconciliationEvidence):
         now = now or datetime.now(timezone.utc)
         require(now.tzinfo is not None and utc_datetime(self.recorded_at) <= now,
                 "TIME_INVALID", "Evidence must be recorded before the admission decision.")
-        position_times = (() if self.observation.uses_position_subscription else
+        position_times = (() if self.observation.uses_broker_callbacks else
                           (item.broker_as_of for item in self.observation.positions
                            if contract_ids is None or item.contract.contract_id in contract_ids))
         for value in (self.observation.as_of, self.ownership.as_of, *position_times):

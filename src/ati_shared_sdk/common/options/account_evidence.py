@@ -383,12 +383,17 @@ class BrokerAccountObservation(EvidenceModel):
     stock_inventory: StockInventoryEvidence | None = None
     position_cost_required: bool = True
     advisory_quality_reasons: list[str] | None = Field(default=None, max_length=1000)
+    result_source: Literal["ALPACA_TRADE_UPDATES"] | None = None
 
     @property
     def uses_position_subscription(self) -> bool:
         inventory = self.stock_inventory
         return (self.execution_target.broker == "IBKR" and inventory is not None
                 and inventory.provider_id == "IBKR" and inventory.source == "IB_POSITION_SUBSCRIPTION")
+
+    @property
+    def uses_broker_callbacks(self) -> bool:
+        return self.uses_position_subscription or self.result_source == 'ALPACA_TRADE_UPDATES'
 
     @model_serializer(mode="wrap")
     def preserve_legacy_wire(self, handler):
@@ -397,6 +402,8 @@ class BrokerAccountObservation(EvidenceModel):
             wire.pop('recovery_context', None)
         if self.advisory_quality_reasons is None:
             wire.pop("advisory_quality_reasons", None)
+        if self.result_source is None:
+            wire.pop("result_source", None)
         if self.position_cost_required:
             wire.pop('position_cost_required', None)
         if self.stock_inventory is None:
@@ -423,6 +430,11 @@ class BrokerAccountObservation(EvidenceModel):
     @model_validator(mode="after")
     def validate_evidence(self):
         require(utc_datetime(self.as_of) <= utc_datetime(self.received_at), "TIME_INVALID", "Account observation cannot precede broker time.")
+        if self.result_source == 'ALPACA_TRADE_UPDATES':
+            require(self.execution_target.broker == 'ALPACA' and
+                    not any((self.positions_complete, self.orders_complete, self.executions_complete,
+                             self.lifecycle_complete, self.fees_complete)), 'ACCOUNT_SOURCE_IDENTITY_MISMATCH',
+                    'Alpaca trading updates are a partial observation of the verified account.')
         if self.recovery_context is not None:
             from .connection_recovery import check_recovery_targets
             check_recovery_targets(self.execution_target, self.recovery_context)
@@ -494,7 +506,7 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
         if not broker_permission_reason(reason)} - set(capabilities.advisory_reasons or [])
     if (now - utc_datetime(observation.as_of)).total_seconds() > 5:
         reasons.add("ACCOUNT_SNAPSHOT_STALE")
-    if (not observation.uses_position_subscription
+    if (not observation.uses_broker_callbacks
             and any((now - utc_datetime(p.broker_as_of)).total_seconds() > 5 for p in observation.positions)):
         reasons.add("POSITION_SNAPSHOT_STALE")
     if (now - utc_datetime(ownership.as_of)).total_seconds() > 5:
@@ -508,7 +520,7 @@ def account_readiness_reasons(observation: BrokerAccountObservation, ownership: 
 
 def project_account_evidence(observation: BrokerAccountObservation, ownership: OrdersOwnershipEvidence,
                              *, _financial_archive=False) -> AccountReconciliationEvidence:
-    if not observation.uses_position_subscription:
+    if not observation.uses_broker_callbacks:
         return reconcile_account(observation, ownership, _financial_archive=_financial_archive)
     require(observation.execution_target == ownership.execution_target, "EXECUTION_TARGET_CHANGED",
             "Broker and Orders evidence scopes must match exactly.")
