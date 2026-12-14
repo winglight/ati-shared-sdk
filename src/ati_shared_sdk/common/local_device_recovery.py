@@ -24,7 +24,8 @@ def recover_device(identity, manager, client):
     response = client.get(prefix + "identity", headers={"Authorization": "Bearer " + identity["credential"]})
     if response.is_success:
         return None
-    if response.status_code != 401 or response.json().get("detail") != "DEVICE_BINDING_CHANGED":
+    detail = response.json().get("detail") if response.status_code == 401 else None
+    if not isinstance(detail, dict) or detail.get("code") != "DEVICE_BINDING_CHANGED":
         raise ValueError("DEVICE_RECOVERY_REQUIRES_CHANGED_BINDING")
 
     payload = {name: identity[name] for name in ("installId", "fingerprint", "proof")}

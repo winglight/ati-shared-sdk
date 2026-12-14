@@ -22,7 +22,7 @@ def test_restore_requires_original_installation_and_returns_only_device_receipt(
     def respond(request):
         calls.append((request.url.path, request.headers["Authorization"]))
         if request.url.path.endswith("/identity"):
-            return httpx.Response(401, json={"detail": "DEVICE_BINDING_CHANGED"})
+            return httpx.Response(401, json={"detail": {"code": "DEVICE_BINDING_CHANGED"}})
         if request.headers["Authorization"] == "Bearer old-runtime-bearer":
             return httpx.Response(401)
         assert request.headers["Authorization"] == "Bearer new-runtime-bearer"
@@ -47,7 +47,7 @@ def test_explicit_device_revocation_is_not_recovered():
     identity = {"environmentId": "environment", "installId": "install", "fingerprint": "hash",
                 "proof": "proof", "credential": "revoked"}
     client = Mock()
-    client.get.return_value = httpx.Response(401, json={"detail": "DEVICE_AUTHENTICATION_REQUIRED"})
+    client.get.return_value = httpx.Response(401, json={"detail": {"code": "DEVICE_AUTHENTICATION_REQUIRED"}})
     with pytest.raises(ValueError, match="DEVICE_RECOVERY_REQUIRES_CHANGED_BINDING"):
         recover_device(identity, manager, client)
     client.post.assert_not_called()
