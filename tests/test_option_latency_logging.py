@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from ati_shared_sdk.common.options import latency
 from ati_shared_sdk.common.options.latency import LOG_PREFIX, mark, record
 
 
@@ -40,3 +41,45 @@ def test_timing_sample_uses_configured_service_logging_once(capfd, caplog):
     assert sample.name == logger.name
     assert sample.getMessage().startswith(LOG_PREFIX)
     assert not capfd.readouterr().err
+
+
+def test_monotonic_identity_uses_boot_and_offset_across_time_namespaces(tmp_path, monkeypatch):
+    monkeypatch.setattr(latency, 'Path', lambda path: tmp_path / path.removeprefix('/proc/'))
+    boot = tmp_path / 'sys/kernel/random/boot_id'
+    boot.parent.mkdir(parents=True)
+    boot.write_text('first-boot\n')
+    namespace = tmp_path / 'self/ns/time'
+    namespace.parent.mkdir(parents=True)
+    namespace.symlink_to('time:[100]')
+    offsets = tmp_path / 'self/timens_offsets'
+    offsets.write_text('monotonic 0 0\nboottime 0 0\n')
+    first = latency._clock_id()
+
+    namespace.unlink()
+    namespace.symlink_to('time:[200]')
+    offsets.write_text('boottime 60 0\nmonotonic       0  0\n')
+    assert latency._clock_id() == first
+
+    offsets.write_text('monotonic -1 999999999\nboottime 0 0\n')
+    assert latency._clock_id() != first
+
+    offsets.write_text('monotonic 0 0\nboottime 0 0\n')
+    boot.write_text('next-boot\n')
+    assert latency._clock_id() != first
+
+
+def test_unknown_offset_preserves_namespace_isolation(tmp_path, monkeypatch):
+    monkeypatch.setattr(latency, 'Path', lambda path: tmp_path / path.removeprefix('/proc/'))
+    boot = tmp_path / 'sys/kernel/random/boot_id'
+    boot.parent.mkdir(parents=True)
+    boot.write_text('first-boot\n')
+    namespace = tmp_path / 'self/ns/time'
+    namespace.parent.mkdir(parents=True)
+    namespace.symlink_to('time:[100]')
+    (tmp_path / 'self/timens_offsets').write_text('monotonic 0 invalid\n')
+    first = latency._clock_id()
+    assert latency._clock_id() == first
+
+    namespace.unlink()
+    namespace.symlink_to('time:[200]')
+    assert latency._clock_id() != first

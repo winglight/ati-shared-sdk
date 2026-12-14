@@ -12,13 +12,23 @@ from .canonical import digest, utc_string
 
 
 def _clock_id():
-    # Linux containers share the host's monotonic clock unless they run in a
-    # separate time namespace. On other platforms use a per-process identity.
     try:
         boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-        namespace = Path('/proc/self/ns/time').readlink()
-        return sha256(f'{boot}:{namespace}'.encode()).hexdigest()
-    except OSError:
+        if not boot:
+            raise ValueError('Missing kernel boot identity')
+        try:
+            offsets = Path('/proc/self/timens_offsets').read_text().splitlines()
+            rows = (line.split() for line in offsets)
+            seconds, nanoseconds = next(row[1:] for row in rows if row[:1] == ['monotonic'])
+            nanos = int(nanoseconds)
+            if not 0 <= nanos < 1_000_000_000:
+                raise ValueError('Invalid monotonic offset')
+            # Separate time namespaces on this boot can use the same clock offset.
+            domain = f'monotonic-offset:{int(seconds) * 1_000_000_000 + nanos}'
+        except (OSError, StopIteration, ValueError):
+            domain = str(Path('/proc/self/ns/time').readlink())
+        return sha256(f'{boot}:{domain}'.encode()).hexdigest()
+    except (OSError, ValueError):
         return uuid4().hex
 
 
