@@ -94,7 +94,7 @@ class CashCloseSettlement(EvidenceModel):
     @model_validator(mode="after")
     def exact_close(self):
         native = self.closing.native_evidence.state
-        require(self.closing.query.context == self.allocation.context
+        require(self.closing.native_evidence.command.original.context == self.allocation.context
                 and self.closing.query.order_id == self.allocation.order_id
                 and self.closing.order_payload_hash == self.allocation.order_payload_hash
                 and native.query.side == "SELL" and native.query.instrument_id == self.allocation.instrument_id

@@ -2,7 +2,7 @@
 
 from pydantic import Field, model_validator, model_serializer
 
-from .account_evidence import EvidenceModel, Hash, Identifier
+from .account_evidence import EvidenceModel, Hash, Identifier, account_key
 from .canonical import digest, utc_datetime
 from .errors import require
 from .entry_preflight import EntryPreflightEvidence
@@ -118,7 +118,8 @@ class ResearchRoundEvidence(EvidenceModel):
                     and (item.leg_id, item.contract_id) == (lots[item.source_option_lot_id].leg_id, lots[item.source_option_lot_id].contract_id)
                     for item in self.delivery_lots)
                 and len({item.request.command_id for item in self.delivery_exits}) == len(self.delivery_exits)
-                and all(item.request.context == query.context and (item.request.basket_id, item.request.round_id) ==
+                and all(account_key(item.request.context) == account_key(query.context)
+                    and (item.request.basket_id, item.request.round_id) ==
                     (query.basket_id, query.round_id) for item in self.delivery_exits),
                 'PERFORMANCE_STOCK_INVALID', 'Delivery balances and executions must belong to this exact round.')
         executions = [fill for item in self.delivery_exits for fill in item.executions]

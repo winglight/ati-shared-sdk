@@ -133,3 +133,42 @@ def test_research_history_accepts_an_older_orders_peer_on_the_same_request():
             assert not (await client.research_snapshot(query)).group_history
         assert calls == [RESEARCH_GROUP_HISTORY_MEDIA_TYPE, '*/*']
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("target_change", [{"expected_generation": 2}, {"account_id": "other"}, {"environment": "LIVE"}])
+def test_research_preserves_delivery_execution_context_after_reconnect(target_change):
+    from pydantic import ValidationError
+    from ati_shared_sdk.common.options.delivery_close import DeliveryCloseRequest
+    from ati_shared_sdk.common.options.delivery_lots import OwnedDeliveryLot
+    from ati_shared_sdk.common.options.protection import ProtectionOrdersQuery
+    from ati_shared_sdk.common.options.research_evidence import ResearchRoundEvidence
+    from ati_shared_sdk.common.options.round_cashflows import DeliveryExitFacts, project_round_cashflows
+
+    current = TARGET.model_copy(update=target_change)
+    query = ProtectionOrdersQuery(context=current, protection_session_id="session", basket_id="basket",
+        round_id="round", plan_hash="a" * 64)
+    lot = OwnedDeliveryLot(lot_id=digest("delivery-lot"), delivery_event_id=digest("delivery"),
+        event_ref=digest("event"), revision=1, source_option_lot_id="option-lot", basket_id=query.basket_id,
+        round_id=query.round_id, leg_id="leg", contract_id="contract", underlying="SPY", currency="USD",
+        source="IB_ACCOUNT", signed_delivered_shares=1, cash_delta="-19", effective_at=EVIDENCE.as_of,
+        effective_date=None, allocated_at=EVIDENCE.as_of, financial_sequence=1, closed_shares=1)
+    owned = dict(lot_id=lot.source_option_lot_id, contract_id=lot.contract_id, signed_remaining_contracts=0)
+    ownership = EVIDENCE.model_dump(mode="json", exclude={"execution_target", "lots"}) | dict(
+        execution_target=current.model_dump(mode="json"), lots=[dict(**owned, basket_id=lot.basket_id,
+            round_id=lot.round_id, source_ref="native-option")])
+    protection = dict(query=query.model_dump(mode="json"), ownership=ownership, financial_sequence=1,
+        raw_sequence=1, groups=[], lots=[dict(**owned, leg_id=lot.leg_id, reserved_close_contracts=0)])
+    delivery = DeliveryExitFacts(request=DeliveryCloseRequest(context=TARGET, command_id="delivery-exit",
+        basket_id=lot.basket_id, round_id=lot.round_id, lot_id=lot.lot_id, event_ref=lot.event_ref,
+        quantity=1, limit_price="20"), lot=lot, order_id=1, phase="SETTLED", closed_shares=1,
+        settlement_ref=digest("settlement"), executions=[dict(fill_id="stock-1", broker_execution_id="native-exit",
+            quantity=1, price="20", effective_at=EVIDENCE.as_of, fee_cash=None, fee_status="UNKNOWN")])
+    wire = dict(protection=protection | {"checkpoint": digest(protection)}, fills=[], fee_revisions=[],
+        delivery_lots=[lot.model_dump(mode="json")], delivery_exits=[delivery.model_dump(mode="json")])
+    if account_key(current) != account_key(TARGET):
+        with pytest.raises((OptionDomainError, ValidationError), match="PERFORMANCE_STOCK_INVALID"):
+            ResearchRoundEvidence.model_validate(wire | {"checkpoint": digest(wire)})
+    else:
+        evidence = ResearchRoundEvidence.model_validate(wire | {"checkpoint": digest(wire)})
+        assert evidence.delivery_exits[0].request.context == TARGET
+        assert project_round_cashflows(evidence).delivery_exit_cashflow == 20
