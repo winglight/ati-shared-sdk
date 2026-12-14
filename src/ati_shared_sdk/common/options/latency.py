@@ -1,6 +1,7 @@
 """Correlate option decisions across services sharing a monotonic clock."""
 
 import json
+import logging
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -23,6 +24,11 @@ def _clock_id():
 
 CLOCK_ID = _clock_id()
 LOG_PREFIX = 'option_decision_latency '
+_TIMING_LOG = logging.getLogger(f'{__name__}.records')
+_TIMING_LOG.setLevel(logging.INFO)
+_TIMING_LOG.propagate = False
+if not _TIMING_LOG.handlers:
+    _TIMING_LOG.addHandler(logging.StreamHandler())
 
 
 def exit_trace(intent_id):
@@ -41,4 +47,7 @@ def mark():
 def record(logger, trace_id, point, timestamp, **facts):
     """Emit one sample with no account identifiers, order payload, or prices."""
     sample = {'trace_id': trace_id, 'point': point, **timestamp, **facts}
-    logger.info('%s%s', LOG_PREFIX, json.dumps(sample, separators=(',', ':'), allow_nan=False))
+    # Uvicorn configures its own INFO loggers while service modules can still
+    # inherit root WARNING. Keep these samples visible without raising verbosity.
+    sink = logger if logger.isEnabledFor(logging.INFO) else _TIMING_LOG
+    sink.info('%s%s', LOG_PREFIX, json.dumps(sample, separators=(',', ':'), allow_nan=False))
