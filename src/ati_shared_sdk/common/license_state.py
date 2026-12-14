@@ -1807,7 +1807,8 @@ class LocalLicenseManager:
         if not cloud_authorization.get("enabled") or not environment_id:
             return self.snapshot()
         resolved_base_url = default_cloud_gateway_url()
-        resolved_token = str(cloud_authorization.get("session_token") or "").strip()
+        stored_session_token = str(cloud_authorization.get("session_token") or "").strip()
+        resolved_token = stored_session_token
         if not session_only and not resolved_token:
             resolved_token = default_cloud_session_token()
         runtime_access_token = None if session_only else _usable_runtime_access_token(cloud_authorization)
@@ -1825,6 +1826,8 @@ class LocalLicenseManager:
                 **auth_kwargs,
             )
         except PermissionError as exc:
+            if runtime_access_token and stored_session_token and self._is_cloud_unauthorized(exc):
+                return self.revalidate_cloud_binding(session_only=True)
             detail = str(exc)
             if session_only or (
                 "cloud_request_failed:403:" not in detail
@@ -1871,22 +1874,38 @@ class LocalLicenseManager:
         cloud_lease_id = str((state.get("runtime_lease") or {}).get("cloud_lease_id") or "")
         if cloud_license_sync_enabled(state) and cloud_lease_id:
             resolved_base_url = default_cloud_gateway_url()
-            resolved_token = str(cloud_authorization.get("session_token") or default_cloud_session_token())
+            stored_session_token = str(cloud_authorization.get("session_token") or "").strip()
+            resolved_token = stored_session_token or default_cloud_session_token()
             runtime_access_token = _usable_runtime_access_token(cloud_authorization)
-            auth_kwargs = (
-                {"runtime_access_token": runtime_access_token}
-                if runtime_access_token
-                else {}
-            )
-            try:
-                response = self._cloud_request(
-                    "POST",
-                    f"/cloud/license/runtime-lease/{cloud_lease_id}/renew",
-                    base_url=resolved_base_url,
-                    session_token=resolved_token,
-                    json_payload={},
-                    **auth_kwargs,
+
+            def renew(runtime_token: str | None) -> dict[str, Any]:
+                return self._cloud_request(
+                    "POST", f"/cloud/license/runtime-lease/{cloud_lease_id}/renew",
+                    base_url=resolved_base_url, json_payload={}, session_token=resolved_token,
+                    runtime_access_token=runtime_token,
                 )
+
+            try:
+                try:
+                    response = renew(runtime_access_token)
+                except PermissionError as exc:
+                    if not (runtime_access_token and stored_session_token and self._is_cloud_unauthorized(exc)):
+                        raise
+                    verified = self.revalidate_cloud_binding(session_only=True)
+                    if (verified.get("environment_id") != state.get("environment_id")
+                            or (verified.get("runtime_lease") or {}).get("cloud_lease_id") != cloud_lease_id):
+                        return verified
+                    current = self.load_state()
+                    current_auth = current.get("cloud_authorization") or {}
+                    if (current.get("environment_id") != state.get("environment_id")
+                            or (current.get("runtime_lease") or {}).get("cloud_lease_id") != cloud_lease_id
+                            or current_auth.get("session_token") != stored_session_token
+                            or _usable_runtime_access_token(current_auth) != runtime_access_token):
+                        return self._snapshot_from_state(current)
+                    state = current
+                    response = renew(None)
+                    if not response.get("runtimeToken"):
+                        raise ValueError("cloud_runtime_token_missing")
             except PermissionError as exc:
                 if not self._is_explicit_cloud_unbind_error(exc):
                     raise
@@ -1897,6 +1916,8 @@ class LocalLicenseManager:
             lease = response.get("lease")
             if not isinstance(lease, Mapping):
                 raise ValueError("cloud_lease_missing")
+            if lease.get("id") != cloud_lease_id or lease.get("environmentId") != state.get("environment_id"):
+                raise ValueError("cloud_runtime_lease_binding_mismatch")
             environment = {
                 "id": state.get("environment_id"),
                 "tenantId": (state.get("runtime_lease") or {}).get("tenant_id"),
