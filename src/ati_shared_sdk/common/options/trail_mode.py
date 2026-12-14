@@ -7,6 +7,7 @@ from pydantic import Field, model_serializer, model_validator
 
 from .account_evidence import EvidenceModel, Identifier
 from .canonical import decimal_string as S, decimal_value as D, utc_datetime
+from .economics import liquidation_has_depth
 from .errors import require
 from .models import ExecutionTarget
 
@@ -69,11 +70,11 @@ class OptionTrailMode(EvidenceModel):
             **self.quote_times, **{quote.contract_id: quote.as_of for quote in quotes}}})
 
 
-def trail_next_levels(mode, leg_id, *, price, stop, target, long):
+def trail_next_levels(mode, leg_id, *, price, stop, target, long, allow_profit=True):
     """Check the armed levels first, then move the lines for the next quote."""
     hit_stop = price <= stop if long else price >= stop
-    hit_target = price >= target if long else price <= target
-    if hit_stop or hit_target or not mode.enabled:
+    hit_target = allow_profit and (price >= target if long else price <= target)
+    if hit_stop or hit_target or not mode.enabled or not allow_profit:
         return stop, target, hit_stop, hit_target
 
     distances = mode.distances[leg_id]
@@ -102,6 +103,10 @@ def change_trail_mode(details, *, enabled, quotes, net_value=None):
     previous = details.trail_mode
     if (previous is None and not enabled) or (previous is not None and previous.enabled == enabled):
         return {}
+    held = {leg.leg_id: leg.signed_contracts for leg in details.session.actual_legs if leg.signed_contracts}
+    if enabled:
+        require(liquidation_has_depth(details.spec.legs, quotes, held), 'TRAIL_QUOTE_UNAVAILABLE',
+                'The displayed liquidation side must cover each held leg to anchor a trail.')
     if policy.rule is None or policy.rule.mode not in {'any', 'trailLeg'}:
         distance = None
         if enabled:
@@ -113,7 +118,6 @@ def change_trail_mode(details, *, enabled, quotes, net_value=None):
                                net_distance=distance if enabled else previous.net_distance)
         return dict(trail_mode=mode.observed(quotes) if enabled else mode,
                     trail_revision=details.trail_revision + 1, trailing_active=enabled)
-    held = {leg.leg_id: leg.signed_contracts for leg in details.session.actual_legs if leg.signed_contracts}
     bindings = {binding.leg_id: binding.min_tick for binding in details.spec.bindings}
     prices = {quote.contract_id: quote for quote in quotes}
     contracts = {leg.leg_id: leg.contract.contract_id for leg in details.spec.legs}

@@ -51,7 +51,7 @@ def after_target_stop(peak, premium, risk, effective_stop, *, profit_lock=False)
     return max(effective_stop, peak - Decimal('1.75') * risk)
 
 
-def follow_profit_target(mode, decision, *, value, premium, initial_stop, can_activate, quotes):
+def follow_profit_target(mode, decision, *, value, premium, initial_stop, can_activate, quotes, allow_peak=True):
     """Keep native stops and priority exits, only replacing the fixed TP trigger."""
     if value is None or decision.action not in {'HOLD', 'CLOSE'} or (
             decision.action == 'CLOSE' and decision.reason not in {'TAKE_PROFIT', 'STOP'}):
@@ -60,7 +60,7 @@ def follow_profit_target(mode, decision, *, value, premium, initial_stop, can_ac
     state = decision.state
     if mode.stop is not None and price <= max(state.effective_stop, D(mode.stop)):
         return ExitDecision('CLOSE', 'STOP', state), None
-    if decision.reason == 'STOP' or not mode.enabled:
+    if decision.reason == 'STOP' or not mode.enabled or not allow_peak:
         return decision, None
 
     with localcontext() as context:

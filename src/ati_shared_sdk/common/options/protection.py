@@ -13,8 +13,7 @@ from .reprice import OptionReplaceRequest
 from .recovery import OptionRecovery
 from .canonical import decimal_string, decimal_value, digest, utc_datetime
 from .contract import content_hash
-from .economics import split_inventory
-from .economics import quote_value, signed_net
+from .economics import liquidation_has_depth, quote_value, signed_net, split_inventory
 from .exit_evaluator import ExitDecision, ExitState, evaluate_exit
 from .underlying_market import UnderlyingSnapshot
 from .market import OptionMarketEvidence
@@ -631,10 +630,10 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
     spec, state = details.spec, details.session
     trail_mode = getattr(details, 'trail_mode', None)
     profit_target_trail = getattr(details, 'profit_target_trail', None)
+    actual = {leg.leg_id: leg.signed_contracts for leg in state.actual_legs}
     value, reasons = None, []
     if market is not None:
         managed=getattr(details,'managed_leg_exits',False)
-        actual={leg.leg_id:leg.signed_contracts for leg in state.actual_legs}
         live_legs=[l.model_copy(update={'ratio':1 if l.ratio>0 else -1}) for l in spec.legs if actual.get(l.leg_id)] if managed else spec.legs
         live_bindings=[b for b in spec.bindings if b.leg_id in {l.leg_id for l in live_legs}]
         scoped=(market.query.legs==spec.legs and market.query.bindings==spec.bindings or managed and
@@ -664,12 +663,15 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         value = None
         reasons.append('OWNERSHIP_REVIEW_REQUIRED')
     premium = opening_premium(spec, details.orders_evidence)
-    inventory = split_inventory(spec.legs, {leg.leg_id: leg.signed_contracts for leg in state.actual_legs})
+    inventory = split_inventory(spec.legs, actual)
     residual = bool(inventory.residual) and not getattr(details,'managed_leg_exits',False)
     residual |= "DELIVERY_REVIEW" in details.health_reasons
     if not any(leg.signed_contracts for leg in state.actual_legs):
         value = None
         reasons.append("NO_MATCHED_EXPOSURE")
+    allow_profit = value is not None and liquidation_has_depth(spec.legs, market.quotes, actual)
+    if value is not None and not allow_profit:
+        reasons.append('PROFIT_QUOTE_DEPTH_INSUFFICIENT')
     exit_state = ExitState(decimal_value(state.effective_stop_value),
         decimal_value(state.highwater_value) if state.highwater_value is not None else None, details.trailing_active,
         {key: decimal_value(value) for key, value in details.leg_stops.items()},
@@ -691,7 +693,7 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         reasons.append("ENTRY_PREMIUM_UNKNOWN")
         policy = type(policy).model_validate({**policy.model_dump(mode="json"), "trailing_enabled": False,
             "trailing_activation_profit": None, "trailing_distance": None})
-    if policy.profit_gate is not None and value is not None and not residual:
+    if policy.profit_gate is not None and allow_profit and not residual:
         from .profit_gate import gated_stop
         stop,reason=gated_stop(spec,policy,details.orders_evidence,value,premium)
         if reason:reasons.append(reason)
@@ -714,7 +716,8 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         live_policy=OptionExitPolicy.model_validate(raw)
         quotes={leg.leg_id:{'bid':q.bid,'ask':q.ask} for leg in spec.legs if leg.leg_id in live
             for q in market.quotes if q.contract_id==leg.contract.contract_id}
-        decision=evaluate_rule(live_policy,exit_state,value,quotes,None,per_leg_only=True,trail_mode=trail_mode)
+        decision=evaluate_rule(live_policy,exit_state,value,quotes,None,per_leg_only=True,trail_mode=trail_mode,
+                               allow_profit=allow_profit)
         if details.close_reason=='USER' and decision.action!='CLOSE':decision=ExitDecision('CLOSE','MANUAL_CLOSE',decision.state)
         return decision,value,premium,sorted(set(reasons))
     partial_user_close = partial_user_close_pending(details, inventory=inventory)
@@ -724,11 +727,12 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         manual_close=details.close_reason == "USER" and not partial_user_close,
         leg_quotes={leg.leg_id: {'bid': quote.bid, 'ask': quote.ask} for leg in spec.legs for quote in market.quotes
             if quote.contract_id == leg.contract.contract_id} if value is not None else None,
-        underlying_price=spot, trail_mode=trail_mode)
+        underlying_price=spot, trail_mode=trail_mode, allow_profit=allow_profit)
     if profit_target_trail is not None and value is not None:
         decision, trail_reason = follow_profit_target(profit_target_trail, decision, value=value, premium=premium,
             initial_stop=spec.exit_policy.initial_stop_value, quotes=market.quotes,
-            can_activate=details.active_close_intent_id is None and not details.residual_exit and not details.recovery)
+            can_activate=details.active_close_intent_id is None and not details.residual_exit and not details.recovery,
+            allow_peak=allow_profit)
         if trail_reason:
             reasons.append(trail_reason)
     # A limited manual exit stays actionable while a fresh protective trigger
@@ -736,7 +740,7 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
     if partial_user_close and decision.action in {"HOLD", "RECONCILE"}:
         decision = ExitDecision("CLOSE", "MANUAL_CLOSE", decision.state)
     gate=policy.profit_gate
-    if (decision.action=='HOLD' and gate is not None and gate.stage_close_groups is not None
+    if (allow_profit and decision.action=='HOLD' and gate is not None and gate.stage_close_groups is not None
             and not details.profit_stage_completed and details.active_close_intent_id is None
             and inventory.matched_groups>gate.stage_close_groups):
         from .profit_gate import gated_stop

@@ -1,9 +1,11 @@
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
 from ati_shared_sdk.common.options.canonical import decimal_string, digest, utc_datetime, utc_string
+from ati_shared_sdk.common.options.economics import liquidation_has_depth
 from ati_shared_sdk.common.options.market import OptionMarketEvidence
 from ati_shared_sdk.common.options.models import OptionExitPolicy
 from ati_shared_sdk.common.options.protection import evaluate_protection, partial_user_close_pending
@@ -28,11 +30,11 @@ def pending_exit(*, trail=False):
     return now, details
 
 
-def bbo(details, now, bid):
+def bbo(details, now, bid, *, bid_size=10):
     raw = details.market_evidence.model_dump(mode="json", exclude={"snapshot_hash"})
     raw.update(observed_at=utc_string(now), expires_at=utc_string(now + timedelta(seconds=3)))
     raw["quotes"][0].update(bid=decimal_string(Decimal(bid)), ask=decimal_string(Decimal(bid) + Decimal("0.01")),
-        as_of=utc_string(now), received_at=utc_string(now))
+        bid_size=bid_size, as_of=utc_string(now), received_at=utc_string(now))
     return OptionMarketEvidence(**raw, snapshot_hash=digest(raw))
 
 
@@ -42,7 +44,6 @@ def test_after_target_trail_uses_actual_entry_r_and_preserves_priorities():
     details.session = details.session.model_copy(update={'effective_stop_value': '1.40', 'highwater_value': '9'})
     details.spec = details.spec.model_copy(update={'exit_policy': details.spec.exit_policy.model_copy(
         update={'initial_stop_value': '1.40'})})
-    from types import SimpleNamespace
     leg_id = details.spec.legs[0].leg_id
     details.orders_evidence.opening_fills = [SimpleNamespace(is_bust=False, leg_id=leg_id, contracts=2, price='1.80')]
 
@@ -69,6 +70,52 @@ def test_after_target_trail_uses_actual_entry_r_and_preserves_priorities():
     details.session = details.session.model_copy(update={'effective_stop_value': active.stop})
     assert evaluate('2.29', later).reason == 'STOP'
     assert evaluate('2.90', later).reason == 'TAKE_PROFIT'
+
+
+@pytest.mark.parametrize("after_target", [False, True])
+def test_thin_bid_cannot_trigger_profit_or_advance_the_after_target_trail(after_target):
+    now, details = pending_exit()
+    details.active_close_intent_id = details.close_reason = None
+    details.session = details.session.model_copy(update={'effective_stop_value': '1.4', 'highwater_value': '2'})
+    details.spec = details.spec.model_copy(update={'exit_policy': details.spec.exit_policy.model_copy(
+        update={'initial_stop_value': '1.4'})})
+    leg = details.spec.legs[0].leg_id
+    details.orders_evidence.opening_fills = [SimpleNamespace(is_bust=False, leg_id=leg, contracts=2, price='1.8')]
+    if after_target:
+        details.profit_target_trail = ProfitTargetTrail(enabled=True)
+
+    thin, _, _, reasons = evaluate_protection(details, bbo(details, now, '2.6', bid_size=1), now=now)
+    assert thin.action == 'HOLD' and thin.state.highwater == Decimal('2')
+    assert thin.state.profit_target_trail is None
+    assert 'PROFIT_QUOTE_DEPTH_INSUFFICIENT' in reasons
+
+    full, *_ = evaluate_protection(details, bbo(details, now, '2.6', bid_size=2), now=now)
+    if after_target:
+        assert full.state.profit_target_trail.peak == '2.6'
+        details.profit_target_trail = full.state.profit_target_trail
+        details.session = details.session.model_copy(update={
+            'effective_stop_value': full.state.profit_target_trail.stop, 'highwater_value': '2.6'})
+        later = now + timedelta(milliseconds=1)
+        spike, *_ = evaluate_protection(details, bbo(details, later, '3.8', bid_size=1), now=later)
+        assert spike.state.highwater == Decimal('2.6')
+        assert spike.state.effective_stop == full.state.effective_stop
+        assert spike.state.profit_target_trail is None
+    else:
+        assert full.reason == 'TAKE_PROFIT'
+
+    stop, *_ = evaluate_protection(details, bbo(details, now, '1.55', bid_size=1), now=now)
+    assert stop.reason == 'STOP'
+
+
+def test_profit_depth_uses_the_owned_quantity_and_the_closing_side_of_each_leg():
+    _, details = scenario()
+    long, short = details.spec.legs
+    long_quote, short_quote = details.market_evidence.quotes
+    actual = {long.leg_id: 2, short.leg_id: -3}
+    short_quote = short_quote.model_copy(update={'bid_size': 99, 'ask_size': 2})
+    assert not liquidation_has_depth(details.spec.legs, [long_quote, short_quote], actual)
+    actual[short.leg_id] = -2
+    assert liquidation_has_depth(details.spec.legs, [long_quote, short_quote], actual)
 
 
 @pytest.mark.parametrize(("bid", "expected"), [("1.56", "STOP"), ("2.16", "TAKE_PROFIT")])

@@ -159,6 +159,22 @@ def quote_value(legs: Iterable[EconomicLeg], quotes: Iterable[Quote], *, now: da
     return QuoteValue(value, tuple(sorted(set(reasons))), tuple(sorted(set(warnings))), min(times) if times else None)
 
 
+def liquidation_has_depth(legs, quotes, actual):
+    """Check displayed depth on the side that would reduce each held leg."""
+    by_contract = {quote.contract_id: quote for quote in quotes}
+    for leg in legs:
+        held = actual.get(leg.leg_id, 0)
+        if not held:
+            continue
+        quote = by_contract.get(leg.contract.contract_id)
+        if quote is None:
+            return False
+        price, size = (quote.bid, quote.bid_size) if held > 0 else (quote.ask, quote.ask_size)
+        if price is None or D(price) <= 0 or size is None or size < abs(held):
+            return False
+    return True
+
+
 @dataclass(frozen=True)
 class ExpiryRisk:
     max_loss_cash: Decimal | None
