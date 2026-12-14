@@ -146,3 +146,44 @@ def test_ordinary_native_partial_close_and_option_session_share_one_portfolio_re
     bundle['options'][0]['environment'] = 'LIVE'
     with pytest.raises(ValueError, match='portfolio environment'):
         report(bundle)
+
+
+@pytest.mark.parametrize('evidence_kind', ['unversioned_fill', 'unresolved_entry_link'])
+def test_native_order_with_unknown_version_keeps_its_deployment_month_partial(evidence_kind):
+    from ati_shared_sdk.common.accounting.execution_sessions import ExecutionSession, ledger_session_series
+    from ati_shared_sdk.common.accounting.performance import PerformanceLedger
+
+    first, issue_day, closing = DAYS
+    sessions = [ExecutionSession(day, datetime.fromisoformat(f'{day}T14:30:00Z'),
+                                datetime.fromisoformat(f'{day}T18:00:00Z')) for day in DAYS]
+
+    def fill(identity, day, side, price, **fields):
+        return dict(adapter_execution_id=str(identity), order_id=identity, adapter_id='ibkr_paper',
+                    account='fixture', instrument_id='stock:X', symbol='X', sec_type='STK', currency='USD',
+                    commission_currency='USD', side=side, quantity=1, price=price, commission=1,
+                    metrics_owner_id='spec-deployment:6', fill_time=f'{day}T15:00:00Z',
+                    package_version_id=42) | fields
+
+    if evidence_kind == 'unversioned_fill':
+        unknown = fill(1, issue_day, 'BUY', 100, package_version_id=None)
+    else:
+        unknown = fill(1, issue_day, 'SELL', 100, package_version_id=None,
+                       entry_order_links=[{'order_id': 999, 'quantity': 1}])
+    later = [fill(2, closing, 'BUY', 100), fill(3, closing, 'SELL', 120,
+             entry_order_links=[{'order_id': 2, 'quantity': 1}])]
+
+    def project(fills):
+        return ledger_session_series(PerformanceLedger(fills), source_id='ordinary/42',
+                                     owner='spec-deployment:6', version_id=42, sessions=sessions,
+                                     complete_days=set(DAYS), closing_prices={})
+
+    result = project([unknown, *later])
+    assert result.results[first] == session()
+    assert result.results[issue_day].net is None
+    assert result.results[closing] == SessionPnl(D(18), None)
+    assert daily_portfolio_pnl([result], {}).average_net is None
+
+    # An execution or issue with a different proven version is outside this report.
+    other = project([unknown | {'package_version_id': 43}, *later])
+    assert other.results[issue_day] == session()
+    assert other.results[closing] == session(18)

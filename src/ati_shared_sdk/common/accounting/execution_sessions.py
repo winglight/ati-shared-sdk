@@ -53,12 +53,12 @@ def ledger_session_series(
     if not sessions:
         return SessionSeries(source_id, planned, {})
 
-    def relevant(event):
-        return event.get('owner') == owner and event.get('versionId') == version_id
+    def possibly_in_scope(event):
+        return event.get('owner') == owner and event.get('versionId') in (version_id, None)
 
-    events = iter(event for event in ledger.events if relevant(event))
+    events = iter(event for event in ledger.events if possibly_in_scope(event))
     event = next(events, None)
-    issues = [issue for issue in ledger.issues if relevant(issue) or issue.get('owner') is None]
+    issues = [issue for issue in ledger.issues if possibly_in_scope(issue) or issue.get('owner') is None]
     positions: dict[str, tuple[str, Position]] = {}
     results = {}
     inventory_unknown = False
@@ -90,7 +90,7 @@ def ledger_session_series(
         # Executions preceding the first reporting window establish the opening
         # inventory but never contribute cashflows to the selected report.
         while event is not None and event['at'] < sessions[0].opens_at:
-            inventory_unknown |= not apply_execution(event)
+            inventory_unknown |= event.get('versionId') is None or not apply_execution(event)
             event = next(events, None)
         previous = opening_mark if positions or inventory_unknown else ZERO
         for session in sessions:
@@ -100,6 +100,9 @@ def ledger_session_series(
                 if event['at'] < session.opens_at:
                     # An execution in a gap cannot silently disappear from the
                     # period or use a different venue's trading day.
+                    inventory_unknown = True
+                elif event.get('versionId') is None:
+                    # The deployment is known, but this lot cannot be attributed to a version.
                     inventory_unknown = True
                 elif apply_execution(event):
                     realized += event['gross']
