@@ -93,7 +93,7 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
             "ORDER_RECONCILIATION_REQUIRED", "Prior orders must be reconciled before another close.")
     require(sum(item.dispatch_attempted for item in orders.groups if item.order_group.intent_id == details.active_close_intent_id)
             < spec.order_policy.max_attempts, "MAX_ORDER_ATTEMPTS", "The exit intent exhausted its confirmed native attempt limit.")
-    from .protection import require_current_round_orders
+    from .protection import protection_quotes_in_order, require_current_round_orders
     require_current_round_orders(orders, now=now)
     if replacement is not None:
         require(replacement.orders.query == orders.query and (residual or replacement.previous_group.intent_id == details.active_close_intent_id)
@@ -106,6 +106,8 @@ def build_close_authorization(details, *, now, group_id, command_id, permit_id, 
     require(market is not None and market.executable and utc_datetime(market.observed_at) <= now < utc_datetime(market.expires_at)
             and market.query.context == state.execution_target and market.query.legs == legs and market.query.bindings == bindings,
             "EXIT_BLOCKED_PRICE", "Closing needs a fresh executable snapshot for the frozen legs.")
+    require(protection_quotes_in_order(details, market.quotes), "EXIT_BLOCKED_PRICE",
+            "Closing needs quotes at least as recent as the last priced observation for each leg.")
     require(market.execution_shape is not None, "NATIVE_OPERATION_UNAVAILABLE", "Closing needs a supported native execution shape.")
     shape = option_from_payload(OptionShapeCapability, market.execution_shape)
     require(shape.structure == execution_structure(legs, closing=True) and shape.route == "NATIVE"

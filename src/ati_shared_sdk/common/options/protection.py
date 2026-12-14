@@ -462,6 +462,7 @@ class ProtectionDetails(EvidenceModel):
     account_evidence: AccountEvidenceSnapshot | None = None
     market_evidence: OptionMarketEvidence | None = None
     last_evaluation: ProtectionEvaluation | None = None
+    priced_quote_times: dict[Identifier, str] = Field(default_factory=dict, max_length=4)
     trailing_active: bool = False
     profit_stage_completed: bool = False
     profit_stage_intent_id: Identifier | None = None
@@ -517,7 +518,7 @@ class ProtectionDetails(EvidenceModel):
         if not self.managed_leg_exits:wire.pop('managed_leg_exits',None)
         if not self.selected_close_retry:wire.pop('selected_close_retry',None)
         for key in ('leg_stops', 'leg_targets', 'underlying_stop', 'underlying_evidence', 'exit_policy_override', 'effective_due_at',
-                    'overnight_review', 'overnight_approval', 'intraday_close_requested_at'):
+                    'overnight_review', 'overnight_approval', 'intraday_close_requested_at', 'priced_quote_times'):
             if not wire.get(key): wire.pop(key, None)
         if self.trail_mode is None:
             wire.pop('trail_mode', None)
@@ -608,6 +609,24 @@ def partial_user_close_pending(details, *, inventory=None):
     return not inventory.residual and 0 < details.requested_groups < inventory.matched_groups
 
 
+def protection_quote_times(details, accepted_quotes=()):
+    times = getattr(details, 'priced_quote_times', {})
+    # Existing sessions can recover the source clock from the last successful valuation.
+    if not times:
+        market = getattr(details, 'market_evidence', None)
+        evaluation = getattr(details, 'last_evaluation', None)
+        if (market is not None and evaluation is not None and evaluation.liquidation_value is not None
+                and evaluation.market_snapshot_hash == market.snapshot_hash):
+            times = {quote.contract_id: quote.as_of for quote in market.quotes}
+    return times | {quote.contract_id: quote.as_of for quote in accepted_quotes}
+
+
+def protection_quotes_in_order(details, quotes):
+    times = protection_quote_times(details)
+    return all(quote.contract_id not in times or utc_datetime(quote.as_of) >= utc_datetime(times[quote.contract_id])
+               for quote in quotes)
+
+
 def evaluate_protection(details, market, *, now, global_halt=False, underlying=None, observation_only=False):
     spec, state = details.spec, details.session
     trail_mode = getattr(details, 'trail_mode', None)
@@ -625,7 +644,8 @@ def evaluate_protection(details, market, *, now, global_halt=False, underlying=N
         reasons.extend(market.quality_reasons)
         if not market.executable or now >= utc_datetime(market.expires_at):
             reasons.append("MARKET_DATA_UNAVAILABLE")
-        elif ((trail_mode is not None and not trail_mode.accepts(market.quotes)) or
+        elif (not protection_quotes_in_order(details, market.quotes) or
+              (trail_mode is not None and not trail_mode.accepts(market.quotes)) or
               (profit_target_trail is not None and not profit_target_trail.accepts(market.quotes))):
             reasons.append('TRAIL_QUOTE_OUT_OF_ORDER')
         else:

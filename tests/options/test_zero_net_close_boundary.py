@@ -85,6 +85,16 @@ def test_certified_zero_route_keeps_zero_and_does_not_require_a_credit():
     assert authorize(now,details).command.order_group.signed_limit=='0'
 
 
+def test_close_authority_refuses_an_older_quote_for_even_one_leg():
+    now, details = scenario()
+    contract = details.market_evidence.quotes[0].contract_id
+    details.priced_quote_times = {contract: utc_string(now + timedelta(milliseconds=1))}
+    with pytest.raises(OptionDomainError, match='EXIT_BLOCKED_PRICE'):
+        authorize(now + timedelta(milliseconds=2), details)
+    details.priced_quote_times[contract] = details.market_evidence.quotes[0].as_of
+    assert authorize(now, details).command.quote_snapshot_hash == details.market_evidence.snapshot_hash
+
+
 def test_confirmed_open_closes_using_only_its_orders_lots():
     now, details = scenario()
     details.account_evidence = None
@@ -234,7 +244,9 @@ def test_explicit_zero_reprice_remains_exact_and_cannot_be_silently_changed():
     now,details=scenario()
     details.session=details.session.model_copy(update={'active_close_group_id':'synthetic-previous'})
     details.replacement_receipt=N(request=N(purpose='CLOSE_REPLACE',order_group_id='synthetic-previous'),
-        previous_group=N(intent_id=details.active_close_intent_id),orders=N(query=details.orders_evidence.query,
+        previous_group=N(intent_id=details.active_close_intent_id,
+                         legs=[N(leg_id=leg.leg_id, ratio_qty=abs(leg.ratio)) for leg in details.spec.legs]),
+        orders=N(query=details.orders_evidence.query,
         lots=details.orders_evidence.lots, opening_fills=details.orders_evidence.opening_fills),
         remaining_groups=details.spec.groups,reprice_request=N(new_signed_limit='0'))
     with pytest.raises(OptionDomainError,match='ZERO_NET_PRICE_UNSUPPORTED'):authorize(now,details)
