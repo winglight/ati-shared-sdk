@@ -1,9 +1,6 @@
-"""Official statement upload, separate from strategy and order contracts."""
+"""Evidence and bounded coverage for retained broker statements."""
 
-import base64
-import binascii
 from datetime import date, datetime, timedelta
-from hashlib import sha256
 from typing import Literal
 
 from pydantic import Field, model_validator
@@ -11,35 +8,7 @@ from pydantic import Field, model_validator
 from .account_evidence import EvidenceModel
 from .errors import require
 from .models import ExecutionTarget
-from .canonical import digest, strict_json_loads, utc_datetime
-
-
-async def read_flex_upload(chunks):
-    body = bytearray()
-    async for chunk in chunks:
-        require(len(body) + len(chunk) <= 12 * 1024 * 1024, "FLEX_FILE_INVALID", "Statement upload exceeds the request size limit.")
-        body.extend(chunk)
-    return FlexStatementImport.model_validate(strict_json_loads(bytes(body)))
-
-
-class FlexStatementImport(EvidenceModel):
-    context: ExecutionTarget
-    file_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-    xml_base64: str = Field(min_length=4, max_length=11184812)
-
-    def raw_bytes(self):
-        try:
-            raw = base64.b64decode(self.xml_base64, validate=True)
-        except (ValueError, binascii.Error):
-            require(False, "FLEX_FILE_INVALID", "Statement must be base64-encoded original XML bytes.")
-        require(0 < len(raw) <= 8 * 1024 * 1024 and sha256(raw).hexdigest() == self.file_hash,
-                "FLEX_FILE_INVALID", "Statement size or SHA-256 differs from the uploaded file.")
-        return raw
-
-    @model_validator(mode="after")
-    def validate_file(self):
-        self.raw_bytes()
-        return self
+from .canonical import digest, utc_datetime
 
 
 class FlexStatementReceipt(EvidenceModel):
