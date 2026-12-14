@@ -301,6 +301,14 @@ class OrderServiceClient:
         except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
             raise OrderServiceResponseError(502, "Orders service returned an invalid performance ledger") from exc
 
+    async def get_scoped_performance_ledger(self, *, as_of: str) -> Any:
+        """Read the retained native ledger with its proven account and environment."""
+        return await self._request(
+            "GET", "/orders/performance/v2/ledger",
+            params={"include_account_scope": "true", "as_of": as_of},
+            ensure_ready=False, retry_attempts=0,
+        )
+
     async def get_pnl_calendar_overview(self, params: Mapping[str, Any] | None = None) -> Any:
         """Fetch aggregated PnL calendar data from the downstream service."""
 
