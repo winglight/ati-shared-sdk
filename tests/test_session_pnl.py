@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 import pytest
@@ -71,3 +71,40 @@ def test_overnight_marks_roll_forward_and_unknown_marks_do_not_invent_income():
     assert unknown.known_net == D(40) and unknown.net is None
     missing_observation = SessionSeries('options/version-1', (first, closing), {first: opened})
     assert daily_portfolio_pnl([missing_observation], {}).incomplete_days == 1
+
+
+def test_ordinary_native_partial_close_and_option_session_share_one_portfolio_result():
+    from ati_shared_sdk.common.accounting.execution_sessions import ClosingPrice, ExecutionSession, ledger_session_series
+    from ati_shared_sdk.common.accounting.performance import PerformanceLedger
+
+    first, closing, unused = DAYS
+    sessions = [ExecutionSession(day, datetime.fromisoformat(f'{day}T14:30:00Z'),
+                                datetime.fromisoformat(f'{day}T{close}:00Z'))
+                for day, close in zip(DAYS, ('21:00', '18:00', '21:00'), strict=True)]
+
+    def trade(identity, day, side, quantity, price, fee, **fields):
+        return dict(adapter_execution_id=str(identity), order_id=identity, adapter_id='ibkr_paper', account='fixture',
+                    instrument_id='stock:X', symbol='X', sec_type='STK', currency='USD', commission_currency='USD',
+                    side=side, quantity=quantity, price=price, metrics_owner_id='strategy-a', commission=fee,
+                    fill_time=f'{day}T15:00:00Z', package_version_id=42) | fields
+
+    exit_fill = trade(3, closing, 'SELL', 2, 120, 2,
+                      entry_order_links=[{'order_id': 1, 'quantity': 1}, {'order_id': 2, 'quantity': 1}])
+    ledger = PerformanceLedger.from_read_model(PerformanceLedger([
+        trade(1, first, 'BUY', 1, 100, 1), trade(2, first, 'BUY', 1, 100, 1), exit_fill, exit_fill,
+        trade(4, closing, 'BUY', 1, 10, 0, metrics_owner_id='MANUAL'),
+        trade(5, unused, 'BUY', 1, 10, 0, package_version_id=43),
+    ]).to_read_model())
+    ordinary = ledger_session_series(ledger, source_id='ordinary/version-42', owner='strategy-a', version_id=42,
+        sessions=sessions, complete_days=set(DAYS),
+        closing_prices={first: {'stock:X': ClosingPrice(D(115), sessions[0].closes_at)}})
+    assert [ordinary.results[day].net for day in DAYS] == [D(28), D(8), D(0)]
+
+    options = SessionSeries('options/version-1', (first, closing), {first: session(100), closing: session(-30)})
+    portfolio = daily_portfolio_pnl([ordinary, options], dict.fromkeys(DAYS, D(2)))
+    assert [item.trading.net for item in portfolio.days] == [D(128), D(-22), D(0)]
+    assert portfolio.net == D(106) and portfolio.after_all_costs == D(100)
+
+    missing_mark = ledger_session_series(ledger, source_id='ordinary/version-42', owner='strategy-a', version_id=42,
+        sessions=sessions, complete_days=set(DAYS), closing_prices={})
+    assert [missing_mark.results[day].net for day in DAYS] == [None, None, D(0)]
