@@ -74,7 +74,7 @@ class QuoteValue:
 
 
 def quote_value(legs: Iterable[EconomicLeg], quotes: Iterable[Quote], *, now: datetime,
-                purpose: Literal["ENTRY", "LIQUIDATION", "RESEARCH"],
+                purpose: Literal["ENTRY", "CLOSE", "LIQUIDATION", "RESEARCH"],
                 max_age_ms: int = 3000, max_leg_skew_ms: int = 1000,
                 allowed_sources: frozenset[tuple[str, str]], actual: Mapping[str, int] | None = None,
                 execution_target: ExecutionTarget | None = None) -> QuoteValue:
@@ -84,13 +84,15 @@ def quote_value(legs: Iterable[EconomicLeg], quotes: Iterable[Quote], *, now: da
     allowlist prevents an indicative/research quote being silently upgraded.
     Reference pricing requires an explicit adapter declaration, retains its
     original quality and warns the caller. Account environment is not a feature gate.
-    Zero bids are allowed only as conservative liquidation/research values.
+    Liquidation and research may value a zero bid conservatively. A closing
+    order needs a positive bid on each leg it sells, or a positive ask on
+    each leg it buys.
     When actual is supplied, value is the liquidation premium for owned contract
     quantities, including residual/opposite exposure; flat legs need no quote.
     Multiply by the common contract multiplier to obtain liquidation cash.
     """
     require(now.tzinfo is not None, "TIME_INVALID", "Valuation clock must be timezone-aware.")
-    require(purpose in ("ENTRY", "LIQUIDATION", "RESEARCH"), "SPEC_INVALID", "Unknown valuation purpose.")
+    require(purpose in ("ENTRY", "CLOSE", "LIQUIDATION", "RESEARCH"), "SPEC_INVALID", "Unknown valuation purpose.")
     require(max_age_ms > 0 and max_leg_skew_ms >= 0, "SPEC_INVALID", "Invalid quote age limits.")
     legs = _legs(legs)
     if actual is not None:
@@ -136,7 +138,8 @@ def quote_value(legs: Iterable[EconomicLeg], quotes: Iterable[Quote], *, now: da
         if bid > ask or ask <= 0:
             reasons.append(f"QUOTE_CROSSED:{leg.leg_id}")
         if bid == 0:
-            (reasons if purpose == "ENTRY" else warnings).append(f"ZERO_BID:{leg.leg_id}")
+            requires_bid = purpose == "ENTRY" or (purpose == "CLOSE" and ratio > 0)
+            (reasons if requires_bid else warnings).append(f"ZERO_BID:{leg.leg_id}")
         if purpose != "RESEARCH" and (q.bid_size is None or q.ask_size is None or q.ask_size <= 0 or
                                        (bid > 0 and q.bid_size <= 0)):
             reasons.append(f"QUOTE_SIZE_MISSING:{leg.leg_id}")

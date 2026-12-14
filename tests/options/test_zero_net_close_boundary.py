@@ -197,9 +197,33 @@ def test_copilot_trail_freezes_reanchors_and_closes_only_remaining_owned_lots(ne
         'synthetic-long600': 1, 'synthetic-short605': 1}
 
 
-def test_single_zero_bid_remains_a_specific_native_price_wait():
-    now,details=scenario(single=True)
-    with pytest.raises(OptionDomainError,match='ZERO_NET_PRICE_UNSUPPORTED'):authorize(now,details)
+@pytest.mark.parametrize('single, zero_supported', [(True, False), (True, True), (False, True)])
+def test_zero_sell_bid_preserves_the_exit_intent_until_a_bid_returns(single, zero_supported):
+    now, details = scenario(single=single, zero_supported=zero_supported)
+    original_intent = details.active_close_intent_id
+    original_book = details.market_evidence.model_dump(mode='json', exclude={'snapshot_hash'})
+    original_book['quotes'][0].update(bid='0', bid_size=0)
+    details.market_evidence = OptionMarketEvidence(**original_book, snapshot_hash=digest(original_book))
+    with pytest.raises(OptionDomainError, match='EXIT_BLOCKED_PRICE'):
+        authorize(now, details)
+    assert details.active_close_intent_id == original_intent
+    assert details.session.active_close_group_id is None
+
+    later = now + timedelta(milliseconds=100)
+    original_book['quotes'][0].update(bid='0.01', bid_size=2, as_of=utc_string(later), received_at=utc_string(later))
+    original_book['observed_at'] = utc_string(later)
+    details.market_evidence = OptionMarketEvidence(**original_book, snapshot_hash=digest(original_book))
+    resumed = authorize(later, details).command
+    assert resumed.order_group.intent_id == original_intent
+    assert resumed.order_group.groups == details.spec.groups
+
+
+def test_buy_to_close_can_use_the_ask_when_its_bid_is_zero():
+    now, details = scenario(zero_supported=True)
+    book = details.market_evidence.model_dump(mode='json', exclude={'snapshot_hash'})
+    book['quotes'][1].update(bid='0', bid_size=0)
+    details.market_evidence = OptionMarketEvidence(**book, snapshot_hash=digest(book))
+    assert authorize(now, details).command.order_group.signed_limit == '0'
 
 
 def test_expired_source_cannot_be_replaced_with_a_conservative_price():
