@@ -62,61 +62,52 @@ def alpaca_rows(symbol: str, timeframe: str, start: datetime, end: datetime, fee
             client.close()
 
 
-async def ib_rows(symbol: str, timeframe: str, start: datetime, end: datetime, args, *, ib=None):
-    from ib_async import IB, Contract
-    from ib_async.wrapper import RequestError
-    # All contracts must be explicit, including stocks; never guess a futures roll.
+async def ib_rows(symbol: str, timeframe: str, start: datetime, end: datetime, args, *, runner=None):
+    import httpx
+
+    from .ibkr_runner import IbkrResearchClient, IbkrRunnerError
+
     contracts = json.loads(Path(args.ib_contracts).read_text()) if args.ib_contracts else {}
     spec = contracts.get(symbol)
-    if not isinstance(spec, dict) or not spec.get("conId") or not spec.get("exchange"):
-        raise LocalDataError("IB_requires_explicit_conId_and_exchange_per_symbol")
-    if set(spec) - {"conId", "exchange"}:
-        raise LocalDataError("IB_contract_file_accepts_only_conId_and_exchange")
-    requested_con_id = int(spec["conId"])
-    contract = Contract(conId=requested_con_id, exchange=str(spec["exchange"]))
-    own = ib is None
-    ib = ib or IB()
-    try:
-        if own:
-            # IB.connectAsync fetches positions even in readonly mode. The public
-            # transport handshake avoids account synchronization entirely.
-            ib.wrapper.clientId = args.ib_client_id
-            ib.RaiseRequestErrors = True
-            await ib.client.connectAsync(args.ib_host, args.ib_port, clientId=args.ib_client_id, timeout=20)
-        qualified = await ib.qualifyContractsAsync(contract)
-        if len(qualified) != 1 or qualified[0] is None or qualified[0].conId != requested_con_id:
-            raise LocalDataError("IB_contract_not_uniquely_qualified")
+    if not isinstance(spec, dict) or type(spec.get('conId')) is not int or spec['conId'] <= 0 or not spec.get('exchange'):
+        raise LocalDataError('IB_requires_explicit_conId_and_exchange_per_symbol')
+    if set(spec) - {'conId', 'exchange'}:
+        raise LocalDataError('IB_contract_file_accepts_only_conId_and_exchange')
+    contract = {'conId': spec['conId'], 'exchange': str(spec['exchange']), 'includeExpired': True}
+
+    async def download(peer):
+        details = await peer.contracts(contract)
+        qualified = details[0].get('contract') if len(details) == 1 and isinstance(details[0], dict) else None
+        if not isinstance(qualified, dict) or qualified.get('conId') != contract['conId']:
+            raise LocalDataError('IB_contract_not_uniquely_qualified')
         rows, cursor = [], end
         while cursor > start:
             lower = max(start, cursor - timedelta(days=1))
             try:
-                # Match the UTC page length even across DST. ib_async's internal
-                # timeout returns an empty list, so own the deadline here.
-                bars = await asyncio.wait_for(ib.reqHistoricalDataAsync(qualified[0], endDateTime=cursor,
-                    durationStr=f"{math.ceil((cursor - lower).total_seconds())} S",
-                    barSizeSetting=TIMEFRAMES[timeframe][1], whatToShow="TRADES",
-                    useRTH=False, formatDate=2, keepUpToDate=False, timeout=0), timeout=120)
-            except TimeoutError as exc:
-                raise LocalDataError("IB_historical_request_timeout") from exc
-            except RequestError as exc:
-                if exc.code != 162 or "hmds query returned no data" not in exc.message.lower():
-                    raise LocalDataError(f"IB_historical_request_error_{exc.code}") from exc
-                bars = []
+                bars = await peer.bars(contract, end=cursor, duration=f'{math.ceil((cursor - lower).total_seconds())} S',
+                                       bar_size=TIMEFRAMES[timeframe][1], use_rth=False)
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                raise LocalDataError('IB_historical_request_timeout') from exc
+            except IbkrRunnerError as exc:
+                if exc.provider_code is not None:
+                    raise LocalDataError(f'IB_historical_request_error_{exc.provider_code}') from exc
+                raise LocalDataError(f'IB_broker_runner_http_{exc.status}') from exc
             for bar in bars:
-                # Daily IB dates have no timezone/settlement convention. Do not invent UTC.
-                if not isinstance(bar.date, datetime) or bar.date.tzinfo is None:
-                    raise LocalDataError("IB_daily_date_requires_session_mapping_use_intraday")
-                timestamp = utc(bar.date)
+                if not isinstance(bar.time, datetime) or bar.time.tzinfo is None:
+                    raise LocalDataError('IB_daily_date_requires_session_mapping_use_intraday')
+                timestamp = utc(bar.time)
                 if lower <= timestamp < cursor:
-                    rows.append({"timestamp": timestamp, "open": bar.open, "high": bar.high,
-                                 "low": bar.low, "close": bar.close, "volume": bar.volume})
+                    rows.append({'timestamp': timestamp, 'open': bar.open, 'high': bar.high,
+                                 'low': bar.low, 'close': bar.close, 'volume': bar.volume})
             cursor = lower
             if cursor > start:
                 await asyncio.sleep(args.ib_pause)
-        return rows, {"conId": int(spec["conId"]), "exchange": str(spec["exchange"])}
-    finally:
-        if own:
-            ib.disconnect()
+        return rows, {'conId': contract['conId'], 'exchange': contract['exchange']}
+
+    if runner is not None:
+        return await download(runner)
+    async with httpx.AsyncClient(follow_redirects=False) as client:
+        return await download(IbkrResearchClient(client, args.ib_runner_url))
 
 
 def databento_quote(client, symbol: str, timeframe: str, start: datetime, end: datetime, dataset: str):
@@ -152,9 +143,7 @@ def parser(default_provider=None):
     p.add_argument("--max-cost", type=float, help="Maximum accepted quoted Databento USD cost, not a guaranteed invoice cap")
     p.add_argument("--confirm-cost", action="store_true", help="Explicitly confirm quoted purchase within --max-cost")
     p.add_argument("--ib-contracts", help="Local JSON: symbol -> {conId, exchange}; no credentials")
-    p.add_argument("--ib-host", default="127.0.0.1")
-    p.add_argument("--ib-port", type=int, default=4002)
-    p.add_argument("--ib-client-id", type=int, default=83)
+    p.add_argument("--ib-runner-url", help="HTTP Broker Runner address, defaults to ATI_IBKR_RESEARCH_RUNNER_URL")
     p.add_argument("--ib-pause", type=float, default=11.0)
     return p
 

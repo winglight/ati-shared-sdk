@@ -111,23 +111,27 @@ def test_pair_failure_does_not_stop_others_or_leak_provider_secret(tmp_path,monk
     assert cli.run(a,output=outputs.append)==1
     assert "secret" not in "".join(outputs) and local_bar_coverage(tmp_path)[0]["symbol"]=="SPY"
 
-def test_ib_explicit_contract_readonly_no_account_fetch(tmp_path,monkeypatch):
+def test_ib_explicit_contract_uses_only_broker_runner(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
-    import ib_async
-    f=tmp_path/"contracts.json";f.write_text(json.dumps({"SPY":{"conId":123,"exchange":"SMART"}}))
-    ib=Mock();ib.client.connectAsync=AsyncMock();ib.qualifyContractsAsync=AsyncMock(side_effect=lambda c:[c]);ib.reqHistoricalDataAsync=AsyncMock(return_value=[SimpleNamespace(date=T,open=2,high=5,low=1,close=3,volume=8)])
-    monkeypatch.setattr(ib_async,"IB",lambda:ib)
-    a=args(tmp_path,"--ib-contracts",str(f))
-    rows,source=asyncio.run(cli.ib_rows("SPY","1m",T,T+timedelta(hours=1),a))
-    assert len(rows)==1 and source["conId"]==123
-    assert ib.client.connectAsync.call_args.kwargs["clientId"]==83
-    ib.connectAsync.assert_not_called();ib.reqPositions.assert_not_called()
-    ib.placeOrder.assert_not_called();ib.reqOpenOrders.assert_not_called();ib.disconnect.assert_called_once()
+    from ati_shared_sdk.common.market_data import ibkr_runner
+
+    f = tmp_path / 'contracts.json'
+    f.write_text(json.dumps({'SPY': {'conId': 123, 'exchange': 'SMART'}}))
+    peer = Mock(contracts=AsyncMock(return_value=[{'contract': {'conId': 123}}]),
+                bars=AsyncMock(return_value=[SimpleNamespace(time=T, open=2, high=5, low=1, close=3, volume=8)]))
+    clients = Mock(return_value=peer)
+    monkeypatch.setattr(ibkr_runner, 'IbkrResearchClient', clients)
+    a = args(tmp_path, '--ib-contracts', str(f), '--ib-runner-url', 'http://runner:8115')
+    rows, evidence = asyncio.run(cli.ib_rows('SPY', '1m', T, T + timedelta(hours=1), a))
+    assert len(rows) == 1 and evidence['conId'] == 123
+    assert clients.call_args.args[1] == 'http://runner:8115'
+    peer.contracts.assert_awaited_once_with({'conId': 123, 'exchange': 'SMART', 'includeExpired': True})
+    assert peer.bars.await_args.kwargs['use_rth'] is False
 
 def test_ib_download_preserves_cross_midnight_bars_and_rerun_deduplicates(tmp_path, monkeypatch):
     from unittest.mock import AsyncMock
     from zoneinfo import ZoneInfo
-    import ib_async
+    from ati_shared_sdk.common.market_data import ibkr_runner
     from ati_shared_sdk.common.market_data.storage import HistoricalDataProvider
 
     ny = ZoneInfo("America/New_York")
@@ -138,25 +142,23 @@ def test_ib_download_preserves_cross_midnight_bars_and_rerun_deduplicates(tmp_pa
                    datetime(2026, 12, 7, 3, 54, tzinfo=ny).astimezone(UTC),
                    datetime(2026, 12, 7, 4, tzinfo=ny).astimezone(UTC),
                    datetime(2026, 12, 7, 19, 59, tzinfo=ny).astimezone(UTC)]
-    response = [SimpleNamespace(date=timestamp, open=2, high=5, low=1, close=3, volume=8)
+    response = [SimpleNamespace(time=timestamp, open=2, high=5, low=1, close=3, volume=8)
                 for timestamp in [start - timedelta(minutes=1), *actual_bars, end]]
     mapping = tmp_path / "contracts.json"
     mapping.write_text(json.dumps({"SPY": {"conId": 123, "exchange": "SMART"}}))
-    ib = Mock()
-    ib.client.connectAsync = AsyncMock()
-    ib.qualifyContractsAsync = AsyncMock(side_effect=lambda contract: [contract])
-    ib.reqHistoricalDataAsync = AsyncMock(return_value=response)
-    monkeypatch.setattr(ib_async, "IB", lambda: ib)
+    peer = Mock(contracts=AsyncMock(side_effect=lambda contract: [{"contract": contract}]),
+                bars=AsyncMock(return_value=response))
+    monkeypatch.setattr(ibkr_runner, 'IbkrResearchClient', lambda *_: peer)
     monkeypatch.setattr(cli.asyncio, "sleep", AsyncMock())
     params = args(tmp_path, "--provider", "ib", "--ib-contracts", str(mapping), "--execute",
                   "--start", start.isoformat(), "--end", end.isoformat())
 
     assert cli.run(params, output=lambda _: None) == 0
     assert cli.run(params, output=lambda _: None) == 0
-    requests = [call.kwargs for call in ib.reqHistoricalDataAsync.await_args_list]
-    assert [request["endDateTime"] for request in requests] == [end, page_boundary] * 2
-    assert [request["durationStr"] for request in requests] == ["86400 S", "3600 S"] * 2
-    assert all(request["useRTH"] is False and request["formatDate"] == 2 for request in requests)
+    requests = [call.kwargs for call in peer.bars.await_args_list]
+    assert [request["end"] for request in requests] == [end, page_boundary] * 2
+    assert [request["duration"] for request in requests] == ["86400 S", "3600 S"] * 2
+    assert all(request["use_rth"] is False for request in requests)
     stored = asyncio.run(HistoricalDataProvider(tmp_path).fetch_bars("SPY", "1m", start=start, end=end))
     assert [row["timestamp"] for row in stored] == actual_bars
 
@@ -165,8 +167,7 @@ def test_ib_download_preserves_cross_midnight_bars_and_rerun_deduplicates(tmp_pa
                                             (None, "IB_historical_request_error_162")])
 def test_ib_incomplete_download_preserves_existing_data(tmp_path, monkeypatch, fault, expected):
     from unittest.mock import AsyncMock
-    import ib_async
-    from ib_async.wrapper import RequestError
+    from ati_shared_sdk.common.market_data import ibkr_runner
 
     existing_source = {"provider": "ib", "symbol": "SPY", "timeframe": "1m", "conId": 123, "exchange": "SMART"}
     write_native_bars(tmp_path, "SPY", "1m", [bar()], existing_source)
@@ -174,18 +175,16 @@ def test_ib_incomplete_download_preserves_existing_data(tmp_path, monkeypatch, f
     original = parquet.read_bytes()
     mapping = tmp_path / "contracts.json"
     mapping.write_text(json.dumps({"SPY": {"conId": 123, "exchange": "SMART"}}))
-    ib = Mock()
-    ib.client.connectAsync = AsyncMock()
-    ib.qualifyContractsAsync = AsyncMock(side_effect=lambda contract: [contract])
-    ib.reqHistoricalDataAsync = AsyncMock(side_effect=fault if fault is not None else
-        RequestError(1, 162, "No market data permissions"))
-    monkeypatch.setattr(ib_async, "IB", lambda: ib)
+    peer = Mock(contracts=AsyncMock(side_effect=lambda contract: [{"contract": contract}]),
+                bars=AsyncMock(side_effect=fault if fault is not None else ibkr_runner.IbkrRunnerError(503,
+                                                                                                    'No market data permissions', 162)))
+    monkeypatch.setattr(ibkr_runner, 'IbkrResearchClient', lambda *_: peer)
     outputs = []
     params = args(tmp_path, "--provider", "ib", "--ib-contracts", str(mapping), "--execute")
     assert cli.run(params, output=outputs.append) == 1
     assert json.loads(outputs[-1])["code"] == expected
     assert parquet.read_bytes() == original
-    ib.disconnect.assert_called_once()
+    peer.bars.assert_awaited_once()
 
 
 def test_fixed_assets():
@@ -208,12 +207,8 @@ def test_unreadable_partition_not_empty_success(tmp_path,monkeypatch):
 def test_ib_qualification_cannot_mutate_frozen_contract_identity(tmp_path):
     from unittest.mock import AsyncMock
     f=tmp_path/'contracts.json';f.write_text(json.dumps({'SPY':{'conId':123,'exchange':'SMART'}}))
-    ib=Mock()
-    async def mutate(contract):
-        contract.conId=999
-        return [contract]
-    ib.qualifyContractsAsync=AsyncMock(side_effect=mutate)
-    a=args(tmp_path,'--ib-contracts',str(f))
-    with pytest.raises(ValueError,match='not_uniquely_qualified'):
-        asyncio.run(cli.ib_rows('SPY','1m',T,T+timedelta(hours=1),a,ib=ib))
-    ib.reqHistoricalDataAsync.assert_not_called()
+    peer = Mock(contracts=AsyncMock(return_value=[{'contract': {'conId': 999}}]), bars=AsyncMock())
+    a = args(tmp_path, '--ib-contracts', str(f))
+    with pytest.raises(ValueError, match='not_uniquely_qualified'):
+        asyncio.run(cli.ib_rows('SPY', '1m', T, T+timedelta(hours=1), a, runner=peer))
+    peer.bars.assert_not_called()
