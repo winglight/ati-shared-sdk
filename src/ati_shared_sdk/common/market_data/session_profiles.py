@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from ati_shared_sdk.common.workflow_timeframes import workflow_timeframe_seconds
 
 from .equity_calendar import (
     EQUITY_ETH_CALENDAR_VERSION, EQUITY_ETH_PROFILES, NEW_YORK, cash_sessions,
@@ -22,7 +23,7 @@ class ExactSessionProfile:
 
     @property
     def bounded_schedule(self) -> bool:
-        return self.schedule == "CME_EQUITY_GLOBEX" or self.name in EQUITY_ETH_PROFILES.values()
+        return self.schedule in {"CME_EQUITY_GLOBEX", "CRYPTO_24X7"} or self.name in EQUITY_ETH_PROFILES.values()
 
 
 # RTH in Studio research is the US cash-equity window, not CME Globex or
@@ -34,6 +35,12 @@ _CME_CASH_RTH_INSTRUMENTS = frozenset({"future.MNQ", "future.NQ", "future.MES", 
 def exact_session_profile(
     calendar_code: str, session: str, instrument_id: str, timeframe: str,
 ) -> ExactSessionProfile:
+    if (session == calendar_code == "CRYPTO_24X7"
+            and instrument_id.split(".", 1)[0] in {"crypto_spot", "crypto_future"}
+            and timeframe.endswith(("m", "h", "d"))):
+        seconds = workflow_timeframe_seconds(timeframe)
+        if seconds and 86_400 % seconds == 0:
+            return ExactSessionProfile("CRYPTO_24X7", "CRYPTO_24X7", "UTC", True)
     if session == "RTH" and calendar_code in EQUITY_ETH_PROFILES:
         return ExactSessionProfile("US_EQUITIES_RTH", "XNYS", "America/New_York", True)
     if (session == "ETH" and calendar_code in EQUITY_ETH_PROFILES
@@ -112,6 +119,15 @@ def exact_session_schedule(
            for value in (start, end)) or start >= end:
         raise ValueError("exact session schedule requires a valid aware datetime window")
     start, end = start.astimezone(UTC), end.astimezone(UTC)
+    if profile.schedule == "CRYPTO_24X7":
+        midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
+        sessions = []
+        while midnight < end:
+            closing = midnight + timedelta(days=1)
+            sessions.append({"date": midnight.date().isoformat(), "startTime": midnight,
+                             "endTime": closing, "sessionOpen": midnight, "sessionClose": closing})
+            midnight = closing
+        return {"sessions": sessions, "identity": {"calendarVersion": "crypto-24x7-utc.v1"}}
     if profile.name == "CME_EQUITY_GLOBEX_ETH":
         from ati_shared_sdk.common.market_data.cme_calendar import cme_equity_matching_sessions
 

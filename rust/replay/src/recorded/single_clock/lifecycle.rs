@@ -1143,6 +1143,7 @@ impl Lot {
 }
 
 pub(in crate::recorded) struct Ledger<'a> {
+    perpetual_replay: Option<&'a super::crypto::PerpetualReplay>,
     exit: ExitRules,
     risk: Vec<Risk>,
     position_risk: Vec<PositionRisk>,
@@ -1573,6 +1574,7 @@ impl<'a> Ledger<'a> {
         Ok(Self {
             exit: ExitRules { stop, target, break_even, trailing, staged, exits, partials, reverse_rule,
                 decision_spec_id:None, stop_order_type:None, target_order_type:None },
+            perpetual_replay: None,
             risk,
             position_risk,
             pending_risk,
@@ -1622,6 +1624,7 @@ impl<'a> Ledger<'a> {
     }
 
     pub(in crate::recorded) fn bind_policy(&mut self, plan: &'a super::report::Plan) -> Result<()> {
+        self.perpetual_replay = plan.perpetual_replay.as_ref();
         self.backtest_shadow = self.run_id.is_some() && !plan.request["unifiedRuntimeShadow"].is_null();
         let exit = &plan.request["exitEngine"]["compiledSpec"];
         self.exit.decision_spec_id = exit["eeSpecId"].as_str().map(str::to_owned);
@@ -2076,6 +2079,14 @@ impl<'a> Ledger<'a> {
         let stop = if trail_selected { trail_stop } else { initial_stop };
         let sized = self.terms.sizing.fill_quantity(self.terms.quantity, side, price, stop, self.terms.point_value, entry_equity)
             .and_then(|quantity| {
+                if let Some(market) = self.terms.crypto_market {
+                    if !market.perpetual && side == Side::Short { return Err("crypto_spot_short_unsupported"); }
+                    let notional = quantity * market.multiplier * price;
+                    if notional < market.minimum_notional { return Err("crypto_order_notional_below_minimum"); }
+                    let fee = self.terms.stock_fees.expect("spot fee profile").side(quantity, Some(price), false);
+                    let initial = self.perpetual_replay.map_or(notional, |perpetual| notional / perpetual.leverage);
+                    if initial + fee > self.cash { return Err("crypto_order_insufficient_collateral"); }
+                }
                 if self.terms.sizing.varies_at_fill() && self.exposure_limits.measures_exposure()
                     && let Some(reason) = self.exposure_limits.exposure_rejection(
                         entry_equity, 0.0, quantity * price * self.terms.point_value)
@@ -2090,10 +2101,12 @@ impl<'a> Ledger<'a> {
                 if self.run_id.is_some() {
                     result.entry_rejections.push(EntryRejection { time, price, reason: reason_code, sizing_side: Some(side) });
                 }
-                let state = if at_close { "REJECTED" } else { "FILLED" };
+                let state = if at_close || self.terms.crypto_market.is_some() { "REJECTED" } else { "FILLED" };
                 result.events.push(json!(["ORDER_TERMINAL", time, state, false, reason, order.id, order.source_key]));
                 if let Some(account) = &mut self.account {
-                    account.event(Step::EntryNotApplied { time, source_key: order.source_key, at_close });
+                    account.event(if self.terms.crypto_market.is_some() {
+                        Step::EntryRejected { time, source_key: order.source_key }
+                    } else { Step::EntryNotApplied { time, source_key: order.source_key, at_close } });
                 }
                 return Ok(false);
             }
@@ -2280,7 +2293,8 @@ impl<'a> Ledger<'a> {
                 if let Some(account) = &mut self.account { account.event(Step::AccountCancelled { time: bar.start, source_key: order.source_key }); }
             } else if order.next_open.is_some_and(|next| (bar.start as f64) < next.epoch) {
                 self.pending_entry = Some(order);
-            } else if order.next_open.is_some_and(|next| next.exact && bar.start as f64 > next.epoch) {
+            } else if order.next_open.is_some_and(|next| next.exact && bar.start as f64 > next.epoch)
+                || self.terms.crypto_market.is_some() && bar.start != order.source_time + (bar.end - bar.start) {
                 result.events.push(json!(["ORDER_TERMINAL", bar.start, "EXPIRED", false,
                     "exact_next_bar_open_unavailable", order.id, order.source_key]));
                 if let Some(account) = &mut self.account {
@@ -2672,6 +2686,24 @@ impl<'a> Ledger<'a> {
     fn close_sources(&mut self, bar: Bar, label: i64, daily: Option<super::daily_clock::Row>,
                      open: OpenBar, sources: Vec<SourceSignal<'_>>, last: bool) -> Result<Events> {
         let OpenBar {events:mut result, filled:filled_on_open} = open;
+        let marked_price = if let Some(perpetual) = self.perpetual_replay {
+            let mark = perpetual.mark(bar.start)?;
+            if let Some(lot) = self.lot.as_ref() {
+                let multiplier = self.terms.point_value;
+                let adverse = if lot.side == Side::Long { mark.low } else { mark.high };
+                let initial = lot.quantity * multiplier * lot.entry_price / perpetual.leverage;
+                let maintenance = lot.quantity * multiplier * adverse * perpetual.maintenance_rate;
+                let funding = super::crypto::Settlement::amount(
+                    perpetual.funding_between(lot.entry, bar.end, lot.quantity * lot.side.direction(), multiplier, true)?);
+                let equity = lot.mark(initial + funding, adverse, multiplier);
+                if equity <= maintenance {
+                    // A trade candle and independent mark extremes cannot establish which
+                    // protection or liquidation executed first within this interval.
+                    return Err(invalid("perpetual intrabar maintenance breach needs finer liquidation evidence"));
+                }
+            }
+            mark.close
+        } else { bar.close };
         let at_close = matches!(self.terms.fill, FillModel::BarClose);
         for source in &sources {
             result.events.push(json!(["SIGNAL", source.timestamp, self.scored_bars, source.action, source.symbol, source.key]));
@@ -2761,7 +2793,12 @@ impl<'a> Ledger<'a> {
                 }
             }
         }
-        let equity = self.lot.as_ref().map_or(self.cash, |lot| lot.mark(self.cash, bar.close, self.terms.point_value));
+        let equity = if let Some(lot) = self.lot.as_ref() {
+            let funding = self.perpetual_replay.map(|perpetual| {
+                perpetual.funding_between(lot.entry, bar.end, lot.quantity * lot.side.direction(), self.terms.point_value, false)
+            }).transpose()?.map_or(0.0, super::crypto::Settlement::amount);
+            lot.mark(self.cash + funding, marked_price, self.terms.point_value)
+        } else { self.cash };
         if self.research_equity {
             result.research_observation = Some(super::research_session::Observation {equity,cash:self.cash,exposed:self.lot.is_some(),terminal_start});
         }
@@ -3043,14 +3080,20 @@ impl<'a> Ledger<'a> {
                 let (action, rule) = if let Some(decision) = self.exit.terminal(lot, bar, atr, stop, sources, adjustment.as_ref(), self.terms.tick_size) {
                     let (action, quantity) = match decision.partial {
                         Some((level, ratio)) => {
-                            if let Some(level) = level { lot.triggered_partials.insert(level); }
                             let quantity = lot.quantity * ratio;
-                            let quantity = if self.terms.stock_fees.is_some() {
+                            let quantity = if let Some(spot) = self.terms.crypto_market {
+                                spot.partial(lot.quantity, ratio)
+                                    .ok_or_else(|| invalid("invalid crypto partial quantity grid"))?
+                            } else if self.terms.stock_fees.is_some() {
                                 quantity
                             } else {
                                 let nearest = quantity.round();
                                 if (quantity - nearest).abs() <= 1e-9 { nearest } else { quantity.floor() }
                             };
+                            if (self.terms.crypto_market.is_none() || quantity > 0.0 && self.pending_exit.is_none())
+                                && let Some(level) = level {
+                                lot.triggered_partials.insert(level);
+                            }
                             ("PARTIAL_EXIT", quantity)
                         }
                         None => ("EXIT_POSITION", lot.quantity),
@@ -3131,6 +3174,11 @@ impl<'a> Ledger<'a> {
         let lot = self.lot.as_mut().ok_or_else(|| invalid("single-clock settlement has no lot"))?;
         let quantity = quantity.unwrap_or(lot.quantity);
         if quantity <= 0.0 || quantity > lot.quantity { return Err(invalid("settlement exceeds the open lot quantity")); }
+        let remaining = match self.terms.crypto_market {
+            Some(spot) => spot.remaining(lot.quantity, quantity)
+                .ok_or_else(|| invalid("crypto settlement is outside its quantity grid"))?,
+            None => lot.quantity - quantity,
+        };
         let immediate_protection = time == lot.entry && (self.prepaid_source_fee.is_some() && bar.start >= lot.entry
             ||
             matches!(self.exit.target, Some((_, ProfitTarget::Reference(_))))
@@ -3143,8 +3191,15 @@ impl<'a> Ledger<'a> {
         if let Some(target) = protection.filter(|fill| fill.reason=="take_profit") {
             price = if lot.side==Side::Long { price.max(target.order_price) } else { price.min(target.order_price) };
         }
-        let gross = (price - lot.entry_price) * quantity * lot.side.direction() * self.terms.point_value;
-        let (entry_fee, exit_fee) = if let Some(fees) = self.terms.stock_fees {
+        let exact = if let Some(super::stock_fee::StockFees::Notional {rate, point_value}) = self.terms.stock_fees {
+            Some(super::crypto::Settlement::new(lot.entry_price, price, quantity, point_value, rate, lot.side.direction())
+                .ok_or_else(|| invalid("crypto settlement amounts exceed fixed precision"))?)
+        } else { None };
+        let gross = exact.map_or((price - lot.entry_price) * quantity * lot.side.direction() * self.terms.point_value,
+            |value| super::crypto::Settlement::amount(value.gross));
+        let (entry_fee, exit_fee) = if let Some(value) = exact {
+            (super::crypto::Settlement::amount(value.entry_fee), super::crypto::Settlement::amount(value.exit_fee))
+        } else if let Some(fees) = self.terms.stock_fees {
             fees.settlement_fees(lot.initial_quantity, quantity, lot.entry_price, price)
         } else if let Some(fee) = self.terms.sized_contract_fee {
             fee.settlement_fees(lot.initial_quantity, quantity)
@@ -3156,7 +3211,11 @@ impl<'a> Ledger<'a> {
             (entry_fee, exit_fee)
         };
         let fee = entry_fee + exit_fee;
-        let net = gross - fee;
+        let exact_funding = self.perpetual_replay.map(|perpetual| {
+            perpetual.funding_between(lot.entry, time, quantity * lot.side.direction(), self.terms.point_value, false)
+        }).transpose()?.unwrap_or_default();
+        let funding = super::crypto::Settlement::amount(exact_funding);
+        let net = gross - fee + funding;
         self.cash += net;
         if let Some(fee) = self.prepaid_source_fee {
             self.cash += fee;
@@ -3189,6 +3248,19 @@ impl<'a> Ledger<'a> {
             slippage_ticks: self.terms.slippage_ticks, net, gross, fee, mae: lot.mae, mfe: lot.mfe, reason, rule,
             initial_stop: lot.initial_stop, initial_risk: lot.initial_risk, protection,
         });
+        if let Some(exact) = exact {
+            trade["quantityDecimal"] = json!(quantity.to_string());
+            trade["remainingQuantityDecimal"] = json!(remaining.to_string());
+            trade["quantityUnit"] = json!(if self.perpetual_replay.is_some() { "CONTRACTS" } else { "BASE" });
+            trade["entryPriceDecimal"] = json!(lot.entry_price.to_string());
+            trade["exitPriceDecimal"] = json!(price.to_string());
+            trade["grossPnlDecimal"] = json!(super::crypto::Settlement::rendered(exact.gross));
+            trade["commissionDecimal"] = json!(super::crypto::Settlement::rendered(exact.entry_fee + exact.exit_fee));
+            trade["pnlDecimal"] = json!(super::crypto::Settlement::rendered(exact.gross - exact.entry_fee - exact.exit_fee + exact_funding));
+            if self.perpetual_replay.is_some() {
+                trade["fundingAmountDecimal"] = json!(super::crypto::Settlement::rendered(exact_funding));
+            }
+        }
         output.events.push(json!([kind, time, reason, rule, price, gross, fee, net, lot.order.id, trade["tradeId"], quantity, lot.order.source_key]));
         if self.run_id.is_none() || self.multilot || self.backtest_shadow {
             let mut timestamp = utc_clock(lot.order.source_time);
@@ -3237,7 +3309,7 @@ impl<'a> Ledger<'a> {
         }
         self.closed_trades += 1;
         output.trades.push(trade);
-        lot.quantity -= quantity;
+        lot.quantity = remaining;
         if lot.quantity == 0.0 { self.lot = None; }
         Ok(())
     }

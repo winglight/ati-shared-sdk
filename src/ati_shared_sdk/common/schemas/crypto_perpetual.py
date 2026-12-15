@@ -45,7 +45,7 @@ class PerpetualExecutionPolicyV1(UnifiedRuntimeModel):
     position_mode: Literal["ONE_WAY"] = Field(alias="positionMode")
     margin_mode: Literal["ISOLATED"] = Field(alias="marginMode")
     leverage_decimal: str = Field(alias="leverageDecimal")
-    settlement_currency: Literal["USDT"] = Field(alias="settlementCurrency")
+    settlement_currency: Literal["USDT", "USDC"] = Field(alias="settlementCurrency")
     allowed_instrument_ids: list[str] = Field(alias="allowedInstrumentIds", min_length=1)
     order_types: list[Literal["MARKET", "LIMIT"]] = Field(alias="orderTypes", min_length=1)
     time_in_force: list[Literal["GTC", "IOC"]] = Field(alias="timeInForce", min_length=1)
@@ -56,7 +56,7 @@ class PerpetualExecutionPolicyV1(UnifiedRuntimeModel):
         default="0.2",
         alias="liquidationDistanceBlockDecimal",
     )
-    live: Literal[False] = False
+    live: bool = False
 
     @field_validator(
         "execution_policy_id",
@@ -97,8 +97,10 @@ class PerpetualExecutionPolicyV1(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_policy(self) -> "PerpetualExecutionPolicyV1":
-        if Decimal(self.leverage_decimal) != Decimal("2"):
-            raise UnifiedRuntimeContractError("Phase 5 leverageDecimal must equal fixed 2x")
+        if not Decimal("1") <= Decimal(self.leverage_decimal) <= Decimal("125"):
+            raise UnifiedRuntimeContractError("Perpetual leverage must be between 1x and 125x")
+        if not self.live and self.leverage_decimal != "2":
+            raise UnifiedRuntimeContractError("The existing Demo policy uses fixed 2x leverage")
         block = Decimal(self.liquidation_distance_block_decimal)
         if block <= 0 or block >= 1:
             raise UnifiedRuntimeContractError(
@@ -140,7 +142,7 @@ class PerpetualPositionRiskV1(UnifiedRuntimeModel):
         alias="liquidationDistanceDecimal",
     )
     unrealized_pnl_decimal: str = Field(alias="unrealizedPnlDecimal")
-    settlement_currency: Literal["USDT"] = Field(alias="settlementCurrency")
+    settlement_currency: Literal["USDT", "USDC"] = Field(alias="settlementCurrency")
     maintenance_tier_id: str = Field(alias="maintenanceTierId")
     metadata_version: int = Field(alias="metadataVersion", ge=1)
     event_time: str = Field(alias="eventTime")
@@ -215,8 +217,8 @@ class PerpetualPositionRiskV1(UnifiedRuntimeModel):
 
     @model_validator(mode="after")
     def _validate_snapshot(self) -> "PerpetualPositionRiskV1":
-        if Decimal(self.leverage_decimal) != Decimal("2"):
-            raise UnifiedRuntimeContractError("Phase 5 position leverage must equal fixed 2x")
+        if not Decimal("1") <= Decimal(self.leverage_decimal) <= Decimal("125"):
+            raise UnifiedRuntimeContractError("Perpetual position leverage must be between 1x and 125x")
         if parse_utc_datetime(self.available_at) < parse_utc_datetime(self.event_time):
             raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
         if parse_utc_datetime(self.reconciled_at) < parse_utc_datetime(self.available_at):
@@ -283,11 +285,11 @@ class FundingLedgerEntryV1(UnifiedRuntimeModel):
     execution_target_id: str = Field(alias="executionTargetId")
     instrument_id: str = Field(alias="instrumentId")
     position_group_id: str | None = Field(default=None, alias="positionGroupId")
-    signed_contracts_decimal: str = Field(alias="signedContractsDecimal")
-    mark_notional_decimal: str = Field(alias="markNotionalDecimal")
-    funding_rate_decimal: str = Field(alias="fundingRateDecimal")
+    signed_contracts_decimal: str | None = Field(default=None, alias="signedContractsDecimal")
+    mark_notional_decimal: str | None = Field(default=None, alias="markNotionalDecimal")
+    funding_rate_decimal: str | None = Field(default=None, alias="fundingRateDecimal")
     amount_decimal: str = Field(alias="amountDecimal")
-    currency: Literal["USDT"]
+    currency: Literal["USDT", "USDC"]
     source: Literal["BROKER_ACTUAL", "SIMULATION", "BACKTEST"]
     event_time: str = Field(alias="eventTime")
     available_at: str = Field(alias="availableAt")
@@ -315,13 +317,13 @@ class FundingLedgerEntryV1(UnifiedRuntimeModel):
         mode="before",
     )
     @classmethod
-    def _normalize_decimals(cls, value: Any) -> str:
-        return _decimal(value)
+    def _normalize_decimals(cls, value: Any) -> str | None:
+        return _decimal(value) if value is not None else None
 
     @field_validator("mark_notional_decimal")
     @classmethod
-    def _validate_notional(cls, value: str) -> str:
-        return _non_negative(value, "markNotionalDecimal")
+    def _validate_notional(cls, value: str | None) -> str | None:
+        return _non_negative(value, "markNotionalDecimal") if value is not None else None
 
     @field_validator("event_time", "available_at", "reconciled_at", mode="before")
     @classmethod
@@ -334,7 +336,12 @@ class FundingLedgerEntryV1(UnifiedRuntimeModel):
             raise UnifiedRuntimeContractError("availableAt must not be earlier than eventTime")
         if parse_utc_datetime(self.reconciled_at) < parse_utc_datetime(self.available_at):
             raise UnifiedRuntimeContractError("reconciledAt must not be earlier than availableAt")
-        if Decimal(self.signed_contracts_decimal) == 0 and Decimal(self.amount_decimal) != 0:
+        if self.source != "BROKER_ACTUAL" and any(value is None for value in (
+            self.signed_contracts_decimal, self.mark_notional_decimal, self.funding_rate_decimal
+        )):
+            raise UnifiedRuntimeContractError("Modeled funding requires contracts, notional and funding rate")
+        if (self.signed_contracts_decimal is not None and Decimal(self.signed_contracts_decimal) == 0
+                and Decimal(self.amount_decimal) != 0):
             raise UnifiedRuntimeContractError(
                 "zero-contract funding entries must have zero amountDecimal"
             )

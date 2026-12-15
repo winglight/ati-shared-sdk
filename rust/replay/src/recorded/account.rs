@@ -28,12 +28,14 @@ pub(super) fn market_time_day(bar: Bar, epoch: i64) -> i64 {
 }
 
 pub(super) fn regular_hours(bar: Bar) -> bool {
+    if bar.source_flags & super::CRYPTO_UTC != 0 { return false; }
     let clock = local_open_clock(bar);
     (clock.div_euclid(DAY) + 3).rem_euclid(7) < 5
         && (34_200..57_600).contains(&clock.rem_euclid(DAY))
 }
 
 fn local_open_clock(bar: Bar) -> i64 {
+    if bar.source_flags & super::CRYPTO_UTC != 0 { return bar.start; }
     let offset = (bar.end.rem_euclid(DAY) - i64::from(bar.ny_close_second)).rem_euclid(DAY);
     bar.start - offset
 }
@@ -189,7 +191,8 @@ impl Clock {
         let open_iso = utc_clock(bar.start);
         Self {
             // The Chicago 17:00 reopen is New York 18:00 for this calendar.
-            day: (local_open_clock(bar) + 6 * 3600).div_euclid(DAY),
+            day: if bar.source_flags & super::CRYPTO_UTC != 0 { bar.start.div_euclid(DAY) }
+                else { (local_open_clock(bar) + 6 * 3600).div_euclid(DAY) },
             open_text: open_iso.replace('T', " "),
             close_text: utc_clock(bar.end).replace('T', " "),
             explicit_end: bar.source_flags & super::EXPLICIT_END != 0,

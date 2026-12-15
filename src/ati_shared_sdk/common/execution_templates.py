@@ -579,6 +579,20 @@ _ibkr_default_v2.update(
 _ibkr_default_v2["components"][0]["productRates"].update(MNQ="1.22", MES="1.22")
 FEE_PROFILE_IBKR_DEFAULT = FeeProfile.model_validate(_ibkr_default_v2)
 
+_CRYPTO_RESEARCH_FEES = tuple(
+    FeeProfile(
+        feeProfileId=f"fee_profile.crypto_{kind}_{currency.lower()}_dev_25bp.v1",
+        version="1",
+        name=f"Crypto {kind} DEV, 25 bp per side ({currency})",
+        currency=currency,
+        effectiveFrom=datetime(2026, 12, 15, tzinfo=UTC),
+        components=[FeeComponent(type="notional_rate", rate=Decimal("0.0025"),
+                                 label="REQ-193 research cost assumption", assetClasses=[asset_class])],
+    )
+    for currency in ("USDT", "USDC")
+    for kind, asset_class in (("spot", "CRYPTO_SPOT"), ("perpetual", "CRYPTO_PERPETUAL"))
+)
+
 
 SPEC_TEMPLATE_REGISTRY: dict[str, SpecTemplate] = {
     RISK_TOPSTEP_50K.template_id: RISK_TOPSTEP_50K,
@@ -587,7 +601,8 @@ SPEC_TEMPLATE_REGISTRY: dict[str, SpecTemplate] = {
 
 FEE_PROFILE_REGISTRY: dict[str, FeeProfile] = {
     profile.fee_profile_id: profile
-    for profile in (FEE_PROFILE_IBKR_DEFAULT_V1, FEE_PROFILE_IBKR_DEFAULT, FEE_PROFILE_TOPSTEP_MNQ, FEE_PROFILE_TOPSTEP_FUTURES, FEE_PROFILE_ALPACA_US_EQUITY_PAPER)
+    for profile in (FEE_PROFILE_IBKR_DEFAULT_V1, FEE_PROFILE_IBKR_DEFAULT, FEE_PROFILE_TOPSTEP_MNQ,
+                    FEE_PROFILE_TOPSTEP_FUTURES, FEE_PROFILE_ALPACA_US_EQUITY_PAPER, *_CRYPTO_RESEARCH_FEES)
 }
 
 # The registry retains superseded profiles so persisted historical runs remain
@@ -596,6 +611,7 @@ FEE_PROFILE_CATALOG_IDS = (
     FEE_PROFILE_IBKR_DEFAULT.fee_profile_id,
     FEE_PROFILE_TOPSTEP_FUTURES.fee_profile_id,
     FEE_PROFILE_ALPACA_US_EQUITY_PAPER.fee_profile_id,
+    *(profile.fee_profile_id for profile in _CRYPTO_RESEARCH_FEES),
 )
 
 RUN_TEMPLATE_DEFAULT_V1 = TaskTemplate(

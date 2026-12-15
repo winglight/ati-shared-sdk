@@ -151,7 +151,7 @@ pub(super) fn build(
     let (_, downside_dev) = moments(&downside);
     let adjusted = |deviation| {
         if deviation > 1e-12 {
-            (avg / deviation) * 252.0_f64.sqrt()
+            (avg / deviation) * input.spec.annual_days().sqrt()
         } else {
             0.0
         }
@@ -164,12 +164,12 @@ pub(super) fn build(
         };
         value.is_finite().then_some(value)
     });
-    let metric_basis = if data.research_session {
+    let metric_basis = if input.spec.crypto_market.is_some() || data.research_session {
         data.day_contract["observationBasis"].as_str().unwrap_or("frozen_exchange_sessions")
     } else { DAY_BASIS };
     let metric_version = data.day_contract["schemaVersion"].as_str().unwrap_or(DAY_VERSION);
     let mut execution = json!({"executionPriceVersion":PRICE_VERSION,"metricBasis":metric_basis,"metricVersion":metric_version,
-        "sessionCount":data.days.len(),"annualizationSessions":252,"initialCash":input.spec.initial_cash,"entryRejections":{},"endingEquity":data.ending,
+        "sessionCount":data.days.len(),"annualizationSessions":input.spec.annual_days() as u64,"initialCash":input.spec.initial_cash,"entryRejections":{},"endingEquity":data.ending,
         "totalReturn":total_pnl/input.spec.initial_cash,"annualizedReturn":data.annualized,"calmarRatio":calmar,"sharpeRatio":adjusted(dev),"sortinoRatio":adjusted(downside_dev),
         "totalPnl":total_pnl,"commissionToPnlRatio":if total_pnl.abs()>1e-9 {data.fees/total_pnl.abs()} else {0.0},
         "maxDrawdown":native.max_drawdown,"maxDrawdownPct":native.max_drawdown_pct,"commission":data.fees,
@@ -219,7 +219,7 @@ pub(super) fn build(
         .copied()
         .min_by(f64::total_cmp)
         .unwrap_or_default();
-    let summary = json!({"total":count,"initialStopRisk":risk_summary,"tradesPerYear":count as f64*252.0/data.days.len() as f64,
+    let summary = json!({"total":count,"initialStopRisk":risk_summary,"tradesPerYear":count as f64*input.spec.annual_days()/data.days.len() as f64,
         "expectancyPerTrade":mean(total_pnl,count),"winRate":mean(data.wins.len() as f64,count),"winCount":data.wins.len(),"lossCount":data.losses.len(),
         "avgWin":mean(profit,data.wins.len()),"avgLoss":mean(loss,data.losses.len()),
         "avgHoldingSeconds":mean(trades.iter().map(|trade|(trade.exit.time-trade.fill.time) as f64).sum(),count),
@@ -365,11 +365,13 @@ pub(super) fn build(
     let (prop_evaluation, prop_monte_carlo) = super::prop::backtest(input, request)?;
     let mut fields = json!({"runId":input.spec.run_id,"batchId":metadata["batchId"],"workflow":{"workflowId":request["workflowId"],"workflowVersion":request["workflowVersion"],"name":input.spec.workflow["name"],"specHash":metadata["specHash"],
             "auditProvenance":input.spec.workflow["metadata"]["auditProvenance"]},
-        "window":decorate(&window,json!({"timezone":MARKET_ZONE})),"universe":{"symbols":request["symbols"],"timeframe":request["timeframe"],"timeframes":request["timeframes"]},
+        "window":decorate(&window,json!({"timezone":if input.spec.crypto_market.is_some() { "UTC" } else { MARKET_ZONE }})),"universe":{"symbols":request["symbols"],"timeframe":request["timeframe"],"timeframes":request["timeframes"]},
         "execution":execution,"signals":{"count":signal_count,"entryCount":entries,"exitCount":exits,"reverseCount":0,"unclassifiedCount":unclassified,
           "evaluatedBars":native.bars,"firstSignalTime":first.map(utc_clock),"lastSignalTime":last.map(utc_clock),"entryRows":entry_rows},
         "orders":{"total":count*2,"filled":count*2,"rejected":0},"trades":summary,"exitEngine":{"variantId":metadata["eeVariantId"],"triggerCounts":data.trigger_counts,
-          "exitStats":data.exit_stats,"entrySessionStats":data.session_stats,"entrySessionDefinition":{"timezone":MARKET_ZONE,"rth":"weekdays 09:30-16:00","eth":"all entry times outside RTH"}},
+          "exitStats":data.exit_stats,"entrySessionStats":data.session_stats,"entrySessionDefinition":
+              if input.spec.crypto_market.is_some() { json!({"timezone":"UTC","session":"CRYPTO_24X7","rth":null,"eth":null}) }
+              else { json!({"timezone":MARKET_ZONE,"rth":"weekdays 09:30-16:00","eth":"all entry times outside RTH"}) }},
         "request":request,"tradeList":trades.iter().map(|t|&t.row).collect::<Vec<_>>(),"logs":[],"notes":[],"runtimeParityShadow":null,
         "taskTemplate":{"templateId":request["taskTemplateId"],"templateVersion":request["taskTemplateVersion"],"templateHash":request["taskTemplateHash"],"feeProfileId":request["execution"]["feeProfileId"]},
         "propFirmEvaluation":prop_evaluation,"propFirmMonteCarlo":prop_monte_carlo});

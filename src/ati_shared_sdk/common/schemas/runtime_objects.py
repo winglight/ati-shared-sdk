@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from decimal import Decimal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
+
+from .crypto_market import CryptoMarketContract
+from .unified_runtime import canonical_decimal_string
 
 
 class RuntimeTraceContext(BaseModel):
@@ -94,6 +98,57 @@ class ExitSignal(RuntimeEnvelope):
     target_quantity: float | None = Field(default=None, alias="targetQuantity", gt=0.0)
 
 
+OrderDecimal = Annotated[str, Field(pattern=r"^[0-9]{1,20}(?:\.[0-9]{1,18})?$", strict=True)]
+
+
+class CryptoOrderDetails(BaseModel):
+    """Exact business units for the crypto path of the existing order API."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+    instrument_id: str = Field(alias="instrumentId", min_length=1, max_length=191)
+    asset_class: Literal["CRYPTO_SPOT", "CRYPTO_PERPETUAL"] = Field(alias="assetClass")
+    quantity_unit: Literal["BASE", "CONTRACTS"] = Field(alias="quantityUnit")
+    quantity_decimal: OrderDecimal = Field(alias="quantityDecimal")
+    limit_price_decimal: OrderDecimal | None = Field(default=None, alias="limitPriceDecimal")
+    position_effect: Literal["OPEN", "CLOSE"] = Field(alias="positionEffect")
+    market: CryptoMarketContract | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_exact_order_shape(self, handler):
+        payload = handler(self)
+        if self.market is None:
+            payload.pop("market", None)
+        return payload
+
+    @field_validator("quantity_decimal", "limit_price_decimal")
+    @classmethod
+    def positive_decimal(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if Decimal(value) <= 0:
+            raise ValueError("crypto order quantities and prices must be positive")
+        return canonical_decimal_string(value)
+
+    @model_validator(mode="after")
+    def product_quantity_unit(self) -> "CryptoOrderDetails":
+        perpetual = self.asset_class == "CRYPTO_PERPETUAL"
+        expected_unit = "CONTRACTS" if perpetual else "BASE"
+        prefix = "crypto-perpetual:" if perpetual else "crypto-spot:"
+        if self.quantity_unit != expected_unit or not self.instrument_id.startswith(prefix):
+            raise ValueError("crypto instrument identity and quantity unit must match its asset class")
+        if self.market is not None:
+            if (self.market.instrument.instrument_id != self.instrument_id
+                    or self.market.instrument.asset_class != self.asset_class
+                    or self.market.quantity_unit != self.quantity_unit):
+                raise ValueError("crypto order differs from its signed instrument")
+            self.market.validate_quantity(self.quantity_decimal)
+            if self.position_effect == "OPEN" and self.market.fixed_quantity != self.quantity_decimal:
+                raise ValueError("crypto opening size differs from the signed fixed quantity")
+            if self.limit_price_decimal is not None and Decimal(self.limit_price_decimal) % Decimal(self.market.instrument.tick_size):
+                raise ValueError("crypto limit price is outside the signed price grid")
+        return self
+
+
 class OrderIntent(RuntimeEnvelope):
     intent_id: str = Field(alias="intentId")
     symbol: str
@@ -108,12 +163,39 @@ class OrderIntent(RuntimeEnvelope):
     contract_id: int | None = Field(default=None, alias="contractId")
     last_trade_date: str | None = Field(default=None, alias="lastTradeDate")
     reduce_only: bool = Field(default=False, alias="reduceOnly")
+    crypto_order: CryptoOrderDetails | None = Field(default=None, alias="cryptoOrder")
 
+    @model_serializer(mode="wrap")
+    def keep_legacy_payload(self, handler):
+        data = handler(self)
+        if self.crypto_order is None:
+            data.pop("cryptoOrder", None)
+            data.pop("crypto_order", None)
+        return data
 
     @model_validator(mode="after")
     def agent_origin(self):
         if self.source == "agent" and (self.metadata or self.trace.workflow_id is not None or self.trace.strategy_id is not None or self.trace.node_id is not None):
             raise ValueError("Agent orders have no system strategy/workflow/node or metadata override; use trace.runId for the Agent task run.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_crypto_order(self) -> "OrderIntent":
+        details = self.crypto_order
+        if details is None:
+            return self
+        if self.order_type not in {"market", "limit"} or self.stop_price is not None:
+            raise ValueError("crypto order requires market or limit semantics")
+        if float(details.quantity_decimal) != self.quantity:
+            raise ValueError("quantity must agree with the exact crypto quantity")
+        price = details.limit_price_decimal
+        if self.order_type == "limit":
+            if price is None or float(price) != self.limit_price:
+                raise ValueError("limitPrice must agree with the exact crypto price")
+        elif price is not None or self.limit_price is not None:
+            raise ValueError("crypto market orders do not carry a limit price")
+        if self.reduce_only != (details.asset_class == "CRYPTO_PERPETUAL" and details.position_effect == "CLOSE"):
+            raise ValueError("reduceOnly is required exactly for an explicit perpetual close")
         return self
 
 

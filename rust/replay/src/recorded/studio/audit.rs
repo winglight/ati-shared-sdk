@@ -688,14 +688,20 @@ impl Audit {
                         "settlement failed causal identity or chronology",
                     )?;
                     let price_delta = lot.exit.price - lot.fill.price;
-                    let gross = price_delta * quantity * lot.fill.side.direction() * input.spec.point_value;
+                    let mut gross = price_delta * quantity * lot.fill.side.direction() * input.spec.point_value;
+                    if let Some(super::super::single_clock::stock_fee::StockFees::Notional {rate, point_value}) = input.spec.stock_fees {
+                        let exact = super::super::single_clock::crypto::Settlement::new(lot.fill.price, lot.exit.price, quantity, point_value, rate, lot.fill.side.direction())
+                            .ok_or_else(|| invalid("crypto audit settlement exceeds fixed precision"))?;
+                        gross = super::super::single_clock::crypto::Settlement::amount(exact.gross);
+                    }
                     let expected_fee = input.spec.stock_fees.map_or(input.spec.round_trip_fee * quantity / input.spec.quantity,
                         |fees| fees.settlement(lot.fill.quantity,quantity,lot.fill.price,lot.exit.price));
                     require(
                         lot.exit.price > 0.0
                             && lot.exit.gross == gross
                             && (lot.exit.fee - expected_fee).abs() <= 1e-9
-                            && lot.exit.net == gross - lot.exit.fee,
+                            && lot.exit.net == gross - lot.exit.fee
+                                + lot.row["fundingAmountDecimal"].as_str().and_then(|amount|amount.parse::<f64>().ok()).unwrap_or_default(),
                         "settlement economics do not reconcile",
                     )?;
                     cash += lot.exit.net;
@@ -713,7 +719,10 @@ impl Audit {
                     sequence += 1;
                     journal.push(event(sequence,"settlement","realized_settlement",lot.row["exitTime"].as_str().expect("native exit clock").to_owned(),
                         json!({"sourceSignalKey":key,"settledTradeId":lot.row["tradeId"],"settledPnl":lot.exit.net,"settledQuantity":quantity,"balance":cash,"position":lot.position(quantity)})));
-                    let remaining = open_quantity - quantity;
+                    let remaining = if let Some(spot) = input.spec.crypto_market {
+                        spot.remaining(open_quantity, quantity)
+                            .ok_or_else(|| invalid("crypto report settlement does not align to its quantity grid"))?
+                    } else { open_quantity - quantity };
                     if let Some(index) = capacity_index {
                         if remaining > 0.0 { portfolio_lots[index].1 = remaining; } else { portfolio_lots.remove(index); }
                     } else {

@@ -9,6 +9,7 @@ pub(in crate::recorded) enum StockFees {
     Fixed { unit: f64, multiplier: f64 },
     Share { versioned: bool, multiplier: f64 },
     Alpaca { multiplier: f64 },
+    Notional { rate: f64, point_value: f64 },
 }
 
 impl StockFees {
@@ -56,6 +57,7 @@ impl StockFees {
                 (assessment + transaction) / 100.0 * multiplier
             }
             Self::Alpaca {..} => 0.0,
+            Self::Notional {rate, point_value} => (shares * point_value) * price.unwrap_or_default() * rate,
         }
     }
 

@@ -36,7 +36,11 @@ pub(super) struct Data {
 impl Data {
     pub fn new(input: &ReportInput, trades: &[Trade<'_>], simulation: bool) -> Result<Self> {
         let execution = &input.facts.execution;
-        let ordinary = observed_data_days(&execution.days, input.spec.initial_cash, execution.data_day_bars)?;
+        let mut ordinary = observed_data_days(&execution.days, input.spec.initial_cash, execution.data_day_bars)?;
+        if input.spec.crypto_market.is_some() {
+            ordinary.contract["timezone"] = json!("UTC");
+            ordinary.contract["observationBasis"] = json!("OBSERVED_PRIMARY_BAR_UTC_DATES");
+        }
         let research = match &input.replay {
             ReportReplay::SingleClock(report) => report.research_equity.as_ref(),
             _=>None,
@@ -84,13 +88,16 @@ impl Data {
             }
             if !simulation { fees += prepaid; }
             ending = marked;
+        } else if let ReportReplay::SingleClock(report) = &input.replay
+            && input.spec.crypto_market.is_some() && !report.open_entries.is_empty() {
+            ending = equity;
         } else if ending != equity && !(matches!(&input.replay,
             ReportReplay::SingleClock(report) if !report.open_entries.is_empty()) && !research_session) {
             return Err(invalid(
                 "settled cash does not reconcile with last data day",
             ));
         }
-        let (annualized, annualized_reason) = annualized_growth(input.spec.initial_cash, ending, days.len());
+        let (annualized, annualized_reason) = annualized_growth_with_year(input.spec.initial_cash, ending, days.len(), input.spec.annual_days());
         Ok(Self {
             days,
             day_contract,
@@ -177,11 +184,15 @@ impl Bucket {
 }
 
 pub(in crate::recorded) fn annualized_growth(initial: f64, ending: f64, days: usize) -> (Option<f64>, Option<&'static str>) {
+    annualized_growth_with_year(initial, ending, days, 252.0)
+}
+
+pub(in crate::recorded) fn annualized_growth_with_year(initial: f64, ending: f64, days: usize, year: f64) -> (Option<f64>, Option<&'static str>) {
     if days == 0 { return (Some(0.0), None); }
     if ending <= 0.0 { return (Some((ending - initial) / initial), None); }
     let ratio = ending / initial;
     let growth = if ratio.is_finite() && ratio > 0.0 { ratio.ln() } else { ending.ln() - initial.ln() };
-    let value = (growth * (252.0 / days as f64)).exp_m1();
+    let value = (growth * (year / days as f64)).exp_m1();
     if value.is_finite() { (Some(value), None) } else { (None, Some("ANNUALIZED_RETURN_NOT_REPRESENTABLE")) }
 }
 
@@ -237,7 +248,7 @@ pub(super) fn trade_metrics(
     let returns: Vec<_> = by_close_day.values().map(|pnl| pnl / input.spec.initial_cash).collect();
     let (avg, dev) = moments(&returns);
     let sharpe = if dev > 1e-12 {
-        avg / dev * 252.0_f64.sqrt()
+        avg / dev * input.spec.annual_days().sqrt()
     } else {
         0.0
     };
@@ -247,7 +258,7 @@ pub(super) fn trade_metrics(
         "closedTrades":count,"totalPnl":round(data.net_sum,6),"grossPnl":round(data.gross,6),"commission":round(data.fees,6),
         "winRate":round(mean(data.wins.len() as f64,count),6),"sharpeRatio":round(sharpe,6),"profitFactor":(loss>0.0).then(||round(gain/loss,6)),
         "expectancy":avg_pnl,"avgPnl":avg_pnl,"maxDrawdown":round(data.closed_drawdown,6),"maxDrawdownPct":input.facts.execution.max_drawdown_pct,
-        "tradesPerDay":round(daily,6),"tradesPerYear":round(daily*252.0,6),"avgHoldingBars":round(mean(holding_bars,count),6),
+        "tradesPerDay":round(daily,6),"tradesPerYear":round(daily*input.spec.annual_days(),6),"avgHoldingBars":round(mean(holding_bars,count),6),
         "avgHoldingSeconds":round(mean(holding_seconds,count),6),"zeroHoldingTrades":zero_holdings,
         "exitReasonCounts":data.exit_reasons,"exitReasonStats":data.exit_stats,"drawdownBasis":"SHARED_REPLAY_INTRADAY_EQUITY_PEAK_FRACTION"});
     if count > 0 {

@@ -1222,7 +1222,7 @@ fn run_task(output: &Path, source: impl Read, trace_limit: usize, mode: ModelRep
         ReportSpec {
             start: plan.execution_start.unwrap_or(plan.start), end: plan.end, primary_bar_seconds: 60, run_id: plan.run_id,
             initial_cash: cash, slippage_ticks,
-            quantity: 1.0, round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, stock_fees: None,
+            quantity: 1.0, round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, stock_fees: None, crypto_market: None,
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             request: Some(plan.request), request_identity: plan.request_identity,
             backtest_metadata: plan.backtest_metadata, simulation_order_reference, simulation_execution_calibration,
@@ -1390,6 +1390,162 @@ mod tests {
         request.as_object_mut().unwrap().remove("dataSource");
         request["marketDataAdjustmentView"] = json!("adjusted");
         assert!(prepare(&request, true).is_err());
+    }
+
+    #[test]
+    fn native_crypto_backtest_and_simulation_keep_weekend_and_exact_partial_lots() {
+        const START: i64 = 1741392000; // Saturday, UTC
+        const WIDTH: i64 = 21_600;
+        const QUANTITY: &str = "0.01234567";
+        let market = json!({
+            "schemaVersion":"crypto-market.v1","marketDataInstrumentId":"crypto_spot.BTC-USDC",
+            "nativeInstrumentId":"BTC-USDC","quantityUnit":"BASE","fixedQuantity":QUANTITY,
+            "instrument":{"schemaVersion":"instrument.v1","instrumentId":"crypto-spot:BTC-USDC:OKX",
+                "assetClass":"CRYPTO_SPOT","venue":"OKX","displaySymbol":"BTC/USDC","baseCurrency":"BTC",
+                "quoteCurrency":"USDC","settlementCurrency":"USDC","contractMultiplier":"1","tickSize":"0.1",
+                "quantityStep":"0.00000001","minimumQuantity":"0.00001","minimumNotional":"5",
+                "tradingCalendarId":"CRYPTO_24X7","valuationPolicyId":"spot.cash.v1","metadataVersion":1}
+        });
+        let workflow = json!({
+            "workflowId":"crypto-smoke","name":"Crypto spot smoke","outputNodeId":"output",
+            "executionProfile":{"symbol":"BTC-USDC","timeframe":"6h","timezone":"UTC","mode":"research"},
+            "workflowConfig":{"evaluationMode":"vectorized"},"metadata":{"cryptoMarket":market},
+            "runtimeSpecs":{"riskSpec":{"schemaVersion":"strategy-risk-overlay.v3","enabled":false,"rules":{}},
+                "eeSpec":{"schemaVersion":"strategy-exit-lifecycle.v3","rules":[
+                    {"ruleId":"stop","enabled":true,"layer":"risk","semantic":"hard_stop.fixed_points",
+                     "triggerParams":{"mode":"fixed_points","value":100}},
+                    {"ruleId":"partial","enabled":true,"layer":"profit","semantic":"partial_take_profit.rr_ladder",
+                     "triggerParams":{"levels":[{"atRR":1,"closePercent":0.5}]}}
+                ]}},
+            "nodes":[
+                {"nodeId":"bars","type":"source.market_bars","enabled":true,"config":{"symbol":"BTC-USDC","timeframe":"6h"}},
+                {"nodeId":"features","type":"feature.indicator_pack","enabled":true,"config":{"version":"indicator_pack.v2","derivedFeatures":{}}},
+                {"nodeId":"decision","type":"decision.signal_rule_engine","enabled":true,
+                 "config":{"version":"signal_rule_engine.dsl.v3","anchorInput":"features","direction":"long_only",
+                    "featureSets":[{"inputAlias":"features","entryCombine":"all","exitCombine":"any",
+                      "entryRules":[{"id":"entry","operator":"gt","left":{"type":"feature","ref":"close"},
+                          "right":{"type":"constant","value":1}}],"exitRules":[]}]}},
+                {"nodeId":"output","type":"execution.trade_signal_batch","enabled":true,"config":{}}
+            ],
+            "edges":[
+                {"fromNodeId":"bars","toNodeId":"features","toInputKey":"bars","fromPath":"$.data.bars"},
+                {"fromNodeId":"features","toNodeId":"decision","toInputKey":"features","toInputAlias":"features","fromPath":"$"},
+                {"fromNodeId":"decision","toNodeId":"output","toInputKey":"decision","fromPath":"$"}
+            ]
+        });
+        let root = std::env::temp_dir().join(format!("ati-crypto-replay-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Temp(root.clone());
+        for (perpetual, short) in [(false, false), (true, false), (true, true)] {
+            let mut market = market.clone();
+            let mut workflow = workflow.clone();
+            let mut leverage_evidence = Value::Null;
+            let asset = if perpetual { "CRYPTO_PERPETUAL" } else { "CRYPTO_SPOT" };
+            let quantity = if perpetual { "1.23" } else { QUANTITY };
+            let multiplier = if perpetual { 0.01 } else { 1.0 };
+            if perpetual {
+                market["marketDataInstrumentId"] = json!("crypto_future.BTC-USDC");
+                market["nativeInstrumentId"] = json!("BTC-USDC-SWAP");
+                market["quantityUnit"] = json!("CONTRACTS");
+                market["fixedQuantity"] = json!("1.23");
+                let instrument = &mut market["instrument"];
+                instrument["assetClass"] = json!(asset);
+                instrument["instrumentId"] = json!("crypto-perpetual:BTC-USDC:USDC:OKX");
+                instrument["perpetualContractKind"] = json!("LINEAR");
+                instrument["quantityStep"] = json!("0.01");
+                instrument["minimumQuantity"] = json!("0.01");
+                instrument["contractMultiplier"] = json!("0.01");
+                workflow["metadata"]["cryptoMarket"] = market.clone();
+                workflow["universeSpec"]["instrumentType"] = json!("crypto_future");
+                let marks = (-1..9).map(|index| json!({
+                    "startTime":crate::recorded::account::utc_clock(START + index * WIDTH),
+                    "markLow":"59000","markHigh":"62000","markClose":"60500","indexClose":"60500","confirmed":true,
+                })).collect::<Vec<_>>();
+                leverage_evidence = json!({
+                    "schemaVersion":"crypto-perpetual-replay.v1","nativeInstrumentId":"BTC-USDC-SWAP",
+                    "settlementCurrency":"USDC","startTime":crate::recorded::account::utc_clock(START - WIDTH),
+                    "endTimeExclusive":crate::recorded::account::utc_clock(START + 9 * WIDTH),
+                    "marginModel":"isolated_linear","leverageDecimal":"3","maintenanceMarginRateDecimal":"0.01",
+                    "markSourceVersionId":"test-marks","indexSourceVersionId":"test-index",
+                    "fundingSourceVersionId":"test-funding","marginTierSourceVersionId":"test-tier","fundingCoverageComplete":true,
+                    "markBars":marks,"funding":[{
+                        "eventTime":crate::recorded::account::utc_clock(START + 2 * WIDTH),
+                        "availableAt":crate::recorded::account::utc_clock(START + 2 * WIDTH + 60),
+                        "settlementMarkPrice":"60200","realizedRate":"0.0001",
+                    }],
+                });
+            }
+            if short {
+                workflow["nodes"][2]["config"]["direction"] = json!("short_only");
+            }
+            for (kind, base) in [("backtest", include_str!("studio/contracts/backtest-request.json")),
+                                 ("simulation", include_str!("studio/contracts/simulation-request.json"))] {
+                let mut request: Value = serde_json::from_str(base).unwrap();
+                request["workflowId"] = json!("crypto-smoke");
+                request["symbols"] = json!(["BTC-USDC"]);
+                request["timeframes"] = json!(["6h"]);
+                request["timeframe"] = json!("6h");
+                request["marketDataAdjustmentView"] = json!("raw");
+                request["startTime"] = json!("2025-03-08T00:00:00Z");
+                request["endTime"] = json!("2025-03-09T18:00:00Z");
+                request["postRunAnalyses"] = json!({});
+                if kind == "backtest" {
+                    request["risk"]["enabled"] = json!(false);
+                    request["risk"]["mode"] = json!("disabled");
+                }
+                let execution = &mut request["execution"];
+                execution["currency"] = json!("USDC");
+                execution["cryptoMarket"] = market.clone();
+                execution["defaultQuantity"] = json!(quantity.parse::<f64>().unwrap());
+                execution["researchQuantity"] = json!({"mode":"FIXED","fixed":quantity});
+                execution["marketSession"] = json!("CRYPTO_24X7");
+                execution["feeProfileId"] = json!(if perpetual {"fee_profile.crypto_perpetual_usdc_dev_25bp.v1"}
+                    else {"fee_profile.crypto_spot_usdc_dev_25bp.v1"});
+                if perpetual { execution["cryptoPerpetualReplay"] = leverage_evidence.clone(); }
+                execution["slippageModel"] = json!({"type":"fixed_ticks","ticks":0,"tickSize":0.1});
+                let packet = serde_json::to_vec(&json!({
+                    "schemaVersion":PLAN_VERSION,"kind":kind,"runId":format!("crypto-{kind}"),"workflow":workflow,"request":request,
+                    "start":START,"end":START+7*WIDTH,"reportOnly":true,
+                    "instrument":{"symbol":"BTC-USDC","assetClass":asset,"pointValue":multiplier,"tickSize":0.1,"feePerFill":0.0},
+                    "riskSpec":if kind == "simulation" { json!({"schemaVersion":"strategy-risk-runtime.v3","enabled":false,"rules":{}}) }
+                        else { Value::Null },
+                })).unwrap();
+                let mut input = (packet.len() as u32).to_le_bytes().to_vec();
+                input.extend(packet);
+                input.extend(8u32.to_le_bytes());
+                for i in 0..8i64 {
+                    let at = START + i * WIDTH;
+                    let price = 60_000.0 + (i as f64 * if short {-100.0} else {100.0});
+                    input.extend(at.to_le_bytes());
+                    input.extend(((at + WIDTH).rem_euclid(86_400) as i32).to_le_bytes());
+                    for value in [price, price + 10.0, price - 10.0, price, 100.0] {
+                        input.extend(value.to_le_bytes());
+                    }
+                    input.push(EXPLICIT_END | CLOSED);
+                }
+                input.extend(0u32.to_le_bytes());
+                let output = root.join(format!("{asset}-{kind}-{short}"));
+                run(&output, &input[..]).unwrap();
+                let report: Value = serde_json::from_slice(&std::fs::read(output.join("studio-report.json")).unwrap()).unwrap();
+                let trades = report["tradeList"].as_array().unwrap();
+                assert_eq!(trades.len(), 2);
+                assert_eq!(trades[0]["side"], if short {"SHORT"} else {"LONG"});
+                assert_eq!(trades[0]["entryTime"], "2025-03-08T06:00:00Z");
+                assert_eq!(trades[0]["quantityDecimal"], if perpetual {"0.61"} else {"0.00617283"});
+                assert_eq!(trades[1]["quantityDecimal"], if perpetual {"0.62"} else {"0.00617284"});
+                assert_eq!(trades[1]["remainingQuantityDecimal"], "0");
+                if perpetual {
+                    let funding = |index: usize| trades[index]["fundingAmountDecimal"].as_str().unwrap().parse::<f64>().unwrap();
+                    let sign = if short {1.0} else {-1.0};
+                    assert!((funding(0) - sign * 0.036722).abs() < 1e-12);
+                    assert!((funding(1) - sign * 0.037324).abs() < 1e-12);
+                }
+                assert!(trades.iter().all(|trade| trade["commissionDecimal"].is_string()));
+                assert_eq!(report["dataDayEquityContract"]["timezone"], "UTC");
+            }
+        }
     }
 
     #[test]

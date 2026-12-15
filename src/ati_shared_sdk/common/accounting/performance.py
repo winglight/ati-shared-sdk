@@ -121,7 +121,31 @@ class PerformanceLedger:
             raise ValueError("strategy_position_broker_quantity_unavailable")
         if remaining == 0:
             return []
-        rows = [(row, self._normalize(dict(row))) for row in self._source_rows]
+        def inventory_fact(source):
+            row = dict(source)
+            if instrument.startswith("crypto-spot:") and row.get("instrument_id") == instrument:
+                native = (decoded(row.get("adapter_metadata"), {}).get("native") or {})
+                quantity = decimal(native.get("fillQuantityDecimal"))
+                if quantity is None:
+                    # A float-only historical fill cannot prove exact inventory.
+                    row["quantity"] = None
+                    return row
+                fee = native.get("fee") or {}
+                base = instrument.split(":", 2)[1].split("-", 1)[0]
+                if fee.get("currency") == base:
+                    amount = decimal(fee.get("amount"))
+                    if amount is None or amount < 0:
+                        row["quantity"] = None
+                        return row
+                    side = str(row.get("side") or row.get("action") or "").upper()
+                    quantity += -amount if side in {"BUY", "BOT"} else amount
+                row["quantity"] = quantity
+            elif instrument.startswith("crypto-perpetual:") and row.get("instrument_id") == instrument:
+                native = (decoded(row.get("adapter_metadata"), {}).get("native") or {})
+                row["quantity"] = decimal(native.get("fillQuantityDecimal"))
+            return row
+
+        rows = [(row, self._normalize(row)) for row in map(inventory_fact, self._source_rows)]
         rows = [(row, fill) for row, fill in rows
                 if fill["account"] == account and (fill["instrument"] == instrument
                     or (instrument.startswith("conid:") and str(fill["contractId"]) == instrument[6:]))]

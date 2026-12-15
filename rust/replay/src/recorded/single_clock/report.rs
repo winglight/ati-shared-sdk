@@ -74,6 +74,8 @@ pub(in crate::recorded) struct Plan {
     #[serde(skip)]
     pub(in crate::recorded) execution: Execution,
     #[serde(skip)]
+    pub(super) perpetual_replay: Option<super::crypto::PerpetualReplay>,
+    #[serde(skip)]
     instrument: Option<Instrument>,
 }
 
@@ -145,6 +147,7 @@ impl Plan {
         Self {
             schema: "ati-local-single-clock-studio.v1".into(), kind, run_id, input_start: None,
             request, request_identity, risk_spec, chart, backtest_metadata, instrument, width: 0, execution: Execution::default(),
+            perpetual_replay: None,
             account_rules: None, account_configuration, research_session:None,
             cash_feature_calendar:cash_feature_calendar.map(super::cash_features::Calendar::compile).transpose()?,
             exposure_limits: HardLimits::default(), session_policy: None,
@@ -164,12 +167,20 @@ impl Plan {
         let simulation = matches!(task, Task::Simulation);
         let execution = &request["execution"];
         let symbol = request["symbols"][0].as_str().ok_or_else(|| invalid("missing Studio instrument"))?;
+        let crypto_market = super::crypto::Market::compile(&execution["cryptoMarket"], execution, symbol)?;
+        let perpetual_replay = if crypto_market.is_some_and(|market|market.perpetual) {
+            Some(super::crypto::PerpetualReplay::compile(request, &execution["cryptoMarket"], width)?)
+        } else if !execution["cryptoPerpetualReplay"].is_null() {
+            return Err(invalid("perpetual replay evidence was supplied for a different market"));
+        } else { None };
         let stock = self.instrument.as_ref().is_some_and(|instrument|instrument.asset_class.as_deref()==Some("STK"));
         let (point_value, tick_size) = match &self.instrument {
             Some(instrument) if instrument.symbol == symbol
                 && instrument.point_value.is_finite() && instrument.point_value > 0.0
                 && instrument.tick_size.is_finite() && instrument.tick_size > 0.0
-                && (instrument.asset_class.is_none() || stock && instrument.point_value == 1.0)
+                && (instrument.asset_class.is_none() && crypto_market.is_none() || stock && instrument.point_value == 1.0
+                    || crypto_market.is_some_and(|market| instrument.point_value == market.multiplier
+                        && instrument.asset_class.as_deref() == Some(if market.perpetual { "CRYPTO_PERPETUAL" } else { "CRYPTO_SPOT" })))
                 && instrument.fee_per_fill.is_finite() && instrument.fee_per_fill >= 0.0 => {
                 (instrument.point_value, instrument.tick_size)
             }
@@ -305,8 +316,12 @@ impl Plan {
         let valid_quantity = |value: &Value|value.as_f64()
             .filter(|value| *value > 0.0 && value.is_finite() && (stock || value.fract() == 0.0))
             .ok_or_else(||invalid(if stock {"RUST_STUDIO_STOCK_QUANTITY_INVALID"} else {"RUST_STUDIO_FUTURES_QUANTITY_INVALID"}));
-        let default_quantity=valid_quantity(&execution["defaultQuantity"])?;
-        let sizing = super::sizing::Sizing::compile(&execution["researchQuantity"], stock)?;
+        let default_quantity = match crypto_market {
+            Some(spot) => spot.quantity,
+            None => valid_quantity(&execution["defaultQuantity"])?,
+        };
+        let sizing = if crypto_market.is_some() { super::sizing::Sizing::Fixed(default_quantity) }
+            else { super::sizing::Sizing::compile(&execution["researchQuantity"], stock)? };
         let quantity = sizing.signal_quantity().unwrap_or(default_quantity);
         let multiplier = if simulation {
             execution["commissionMultiplier"].as_f64().filter(|value| (1.0..=10.0).contains(value))
@@ -318,7 +333,16 @@ impl Plan {
             Some(instrument) => instrument.fee_per_fill,
             None => mnq_commission(execution, quantity)?,
         };
-        let stock_fees = stock.then(|| super::stock_fee::StockFees::compile(execution, multiplier)).transpose()?;
+        let stock_fees = if let Some(market) = crypto_market {
+            let currency = execution["currency"].as_str().unwrap_or_default().to_ascii_lowercase();
+            let kind = if market.perpetual { "perpetual" } else { "spot" };
+            if execution["feeProfileId"] != format!("fee_profile.crypto_{kind}_{currency}_dev_25bp.v1")
+                || !execution["commissionPerContract"].is_null() || !matches!(currency.as_str(), "usdc" | "usdt")
+            {
+                return Err(invalid("unsupported crypto research fee profile"));
+            }
+            Some(super::stock_fee::StockFees::Notional { rate: 0.0025 * multiplier, point_value })
+        } else { stock.then(|| super::stock_fee::StockFees::compile(execution, multiplier)).transpose()? };
         let round_trip_fee = stock_fees.map_or((commission * multiplier) * 2.0,
             |fees|fees.round_trip(quantity,None,None));
         let unit_fee = match &self.instrument {
@@ -426,11 +450,11 @@ impl Plan {
         if plan.schema != "ati-local-single-clock-studio.v1" || plan.run_id.is_empty()
             || !valid_symbols || !valid_frames || !valid_adjustment || !valid_audit_metadata
             || !execution["flattenAtEnd"].is_null() && !execution["flattenAtEnd"].is_boolean()
-            || !(execution["currency"].is_null() || execution["currency"] == "USD")
+            || !(crypto_market.is_some() || execution["currency"].is_null() || execution["currency"] == "USD")
             || request["taskTemplateId"] != "run_template.default" && !prop_template
                 && !(stock && request["taskTemplateId"] == "run_template.alpaca_us_equity_paper")
             || execution.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(),
-                "initialCash" | "defaultQuantity" | "currency" | "commissionModel" | "feeProfileId" |
+                "initialCash" | "defaultQuantity" | "currency" | "commissionModel" | "feeProfileId" | "cryptoMarket" | "cryptoPerpetualReplay" |
                 "slippageModel" | "fillModel" | "allowPyramiding" | "flattenAtEnd" | "maxHoldingBars" |
                 "slippageTicks" | "commissionMultiplier" | "commissionPerContract" | "hardLimits" |
                 "strategySessionClose" | "noOvernightSessionWindows" | "noOvernightSessionProfile" | "marketSession" |
@@ -505,6 +529,7 @@ impl Plan {
         let max_holding_bars = if simulation && exit_engine.is_null() { 0 } else { max_holding_bars };
         let entry_capacity = super::lifecycle::capacity::CapacitySpec::compile(&execution["entryCapacitySpec"],quantity)?;
         self.width = width;
+        self.perpetual_replay = perpetual_replay;
         self.research_session = research_session;
         self.account_rules = account_rules;
         self.exposure_limits = exposure_limits;
@@ -516,7 +541,7 @@ impl Plan {
         self.next_open_schedule = next_open_schedule;
         self.entry_budget = super::entry_budget::Policy::compile(&self.request, self.entry_day_calendars.as_ref())?;
         self.execution = Execution { initial_cash, slippage_ticks, quantity, sizing, point_value, tick_size, round_trip_fee,
-            slice_fee_per_contract, sized_contract_fee, stock_fees, max_holding_bars, fill };
+            slice_fee_per_contract, sized_contract_fee, stock_fees, crypto_market, max_holding_bars, fill };
         Ok(self)
     }
 
@@ -746,6 +771,7 @@ impl<'a> Capture<'a> {
                 initial_cash: self.plan.execution.initial_cash, slippage_ticks: self.plan.execution.slippage_ticks,
                 quantity: self.plan.execution.quantity, round_trip_fee: self.plan.execution.round_trip_fee,
                 stock_fees: self.plan.execution.stock_fees,
+                crypto_market: self.plan.execution.crypto_market,
                 point_value: self.plan.execution.point_value, tick_size: self.plan.execution.tick_size,
                 request: Some(self.plan.request.clone()),
                 request_identity: self.plan.request_identity.clone(), backtest_metadata: self.plan.backtest_metadata.clone(),

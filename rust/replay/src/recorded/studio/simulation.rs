@@ -7,7 +7,7 @@ use super::{
     ReportInput, ReportReplay, Sources, Trade,
     audit::Audit,
     decorate,
-    metrics::{Data, annualized_growth, mean, round, trade_metrics},
+    metrics::{Data, annualized_growth_with_year, mean, round, trade_metrics},
     take_fields,
 };
 use crate::Result;
@@ -18,8 +18,8 @@ const TEMPLATE: &str = "deployment_readiness";
 const OBJECTIVE: &str = "balanced_activity";
 const DESCRIPTION: &str =
     "maximize risk-adjusted order/exit performance while preserving backtest-like trade activity";
-const YEAR: f64 = 365.25;
-const TRADING_YEAR: f64 = 250.0;
+pub(in crate::recorded) const YEAR: f64 = 365.25;
+pub(in crate::recorded) const TRADING_YEAR: f64 = 250.0;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,18 +77,18 @@ fn window_days(input: &ReportInput) -> f64 {
     ((input.spec.end - input.spec.start) as f64 / 86400.0).max(1.0 / 86400.0)
 }
 
-fn signals(sources: &Sources, days: f64, non_entry: usize) -> Value {
+fn signals(sources: &Sources, days: f64, non_entry: usize, trading_year: f64, calendar_year: f64) -> Value {
     let mut metrics = signal_statistics(sources.len() + non_entry,
-        sources.values().filter_map(|source| source.signal["action"].as_str()), days);
+        sources.values().filter_map(|source| source.signal["action"].as_str()), days, trading_year, calendar_year);
     metrics["replaySources"] = json!(["shared_historical_workflow_replay"]);
     metrics["countBasis"] = json!("complete_source_occurrences");
     metrics
 }
 
 pub(in crate::recorded) fn signal_statistics<'a>(
-    count: usize, sides: impl IntoIterator<Item = &'a str>, days: f64,
+    count: usize, sides: impl IntoIterator<Item = &'a str>, days: f64, trading_year: f64, calendar_year: f64,
 ) -> Value {
-    let annual = count as f64 * YEAR / days.max(1.0);
+    let annual = count as f64 * calendar_year / days.max(1.0);
     let (mut buys, mut sells, mut flips, mut repeats) = (0, 0, 0, 0);
     let mut previous = None;
     for side in sides {
@@ -106,7 +106,7 @@ pub(in crate::recorded) fn signal_statistics<'a>(
     let flip_ratio = round(flips as f64 / denominator, 4);
     let repeat_ratio = round(repeats as f64 / denominator, 4);
     json!({"signalCount":count,"windowDays":round(days.max(1.0),2),
-        "calendarDaysPerYear":YEAR,"tradingDaysPerYear":TRADING_YEAR,"annualizedSignals":round(annual,4),"avgSignalsPerDay":round(annual/TRADING_YEAR,4),
+        "calendarDaysPerYear":calendar_year,"tradingDaysPerYear":trading_year,"annualizedSignals":round(annual,4),"avgSignalsPerDay":round(annual/trading_year,4),
         "targetSignalsPerDay":null,"targetSignalsSource":"not_configured","targetSignalsComparable":true,"targetSignalsCompatibility":"comparable",
         "optimizationObjective":OBJECTIVE,"primaryObjective":DESCRIPTION,"signalTargetDeviationRatio":null,"excessSignalRatio":null,"signalShortfallRatio":null,
         "directionAlternationRate":flip_ratio,"directionRepeatRate":repeat_ratio,"trendFlipRate":flip_ratio,"sameDirectionRepeatRate":repeat_ratio,
@@ -123,7 +123,9 @@ pub(in crate::recorded) fn set_signal_target(signal: &mut Value, request: &Value
         .find_map(|field| suggested_number(&sweep[*field])).filter(|target| *target > 0.0);
     if let Some(target) = target {
         let count = signal["signalCount"].as_u64().expect("observed signal count") as f64;
-        let average = count * YEAR / days.max(1.0) / TRADING_YEAR;
+        let calendar_year = signal["calendarDaysPerYear"].as_f64().unwrap_or(YEAR);
+        let trading_year = signal["tradingDaysPerYear"].as_f64().unwrap_or(TRADING_YEAR);
+        let average = count * calendar_year / days.max(1.0) / trading_year;
         signal["targetSignalsPerDay"] = json!(target);
         signal["targetSignalsSource"] = json!("request.template.parameterSweep.targetSignalsPerDay");
         signal["signalTargetDeviationRatio"] = json!(round((average - target).abs() / target, 4));
@@ -159,11 +161,11 @@ fn risk(audit: &Audit) -> Value {
         "riskEvaluationInputErrors":audit.risk_input_errors,"confirmedRiskIssues":0,"confirmedBlockIssues":0,"confirmedIssuesByReason":[],"ruleEvaluationSupported":audit.risk_supported,"unverifiedBlocksByReason":reasons})
 }
 
-fn orders(count: usize, not_filled: usize, days: f64, totals: [f64; 3]) -> Value {
+fn orders(count: usize, not_filled: usize, days: f64, totals: [f64; 3], trading_year: f64, calendar_year: f64) -> Value {
     let filled = count - not_filled;
-    let annual = (count as f64 / days) * YEAR;
+    let annual = (count as f64 / days) * calendar_year;
     let [slippage, p_loss, fill] = totals.map(|total| mean(total, count));
-    json!({"orderEvents":count,"windowDays":round(days,2),"annualizedOrders":round(annual,4),"avgOrdersPerDay":round(annual/TRADING_YEAR,4),
+    json!({"orderEvents":count,"windowDays":round(days,2),"annualizedOrders":round(annual,4),"avgOrdersPerDay":round(annual/trading_year,4),
         "simulatedOrderEvents":count,"rejectedOrderEvents":0,"assetSimulationTimeouts":0,"avgExpectedSlippage":slippage,
         "avgFillProbability":fill,"avgPLoss":p_loss,"filledEntryOrders":filled,"notFilledEntryOrders":not_filled,
         "source":"shared_historical_order_lifecycle","countBasis":"native_admitted_entry_intents","previewEstimatesComputed":true,
@@ -555,13 +557,17 @@ pub(super) fn build(
         ReportReplay::SingleClock(report) => report.signals.exits + report.signals.unclassified,
     };
     let model = input.spec.model_report.as_ref().map(|model| &model.diagnostics);
-    let mut signal = model.map_or_else(|| signals(sources, days, non_entry), |diagnostics| diagnostics["signalMetrics"].clone());
+    let (trading_year, calendar_year) = if input.spec.crypto_market.is_some() {
+        (input.spec.annual_days(), input.spec.annual_days())
+    } else { (TRADING_YEAR, YEAR) };
+    let mut signal = model.map_or_else(|| signals(sources, days, non_entry, trading_year, calendar_year),
+        |diagnostics| diagnostics["signalMetrics"].clone());
     let objective = request["optimizationObjective"].as_str().unwrap_or(OBJECTIVE);
     let description = objective_description(objective);
     let target = set_signal_target(&mut signal, request, days);
     let risk = model.map_or_else(|| risk(&audit), |diagnostics| without_keys(&diagnostics["riskDiagnostics"], &["status"]));
     let evaluated = risk["evaluatedEvents"].as_u64().expect("risk evaluation count") as usize;
-    let mut order = model.map_or_else(|| orders(audit.checked, audit.not_filled, days, audit.preview_totals),
+    let mut order = model.map_or_else(|| orders(audit.checked, audit.not_filled, days, audit.preview_totals, trading_year, calendar_year),
         |diagnostics| without_keys(&diagnostics["orderDiagnostics"], &["status", "model"]));
     let mut order_gap = None;
     let mut order_gap_ratio = None;
@@ -716,7 +722,7 @@ pub(super) fn build(
     })).collect();
     let (annual, unavailable_reason) = match data.days.last().and_then(|row| row["equity"].as_f64()) {
         Some(0.0) => (Some(-1.0), None),
-        Some(equity) if equity > 0.0 => annualized_growth(input.spec.initial_cash, equity, data.days.len()),
+        Some(equity) if equity > 0.0 => annualized_growth_with_year(input.spec.initial_cash, equity, data.days.len(), input.spec.annual_days()),
         _ => (None, None),
     };
     let mut display = json!({"tradingDays":data.days.len(),"annualizedReturn":annual,

@@ -94,7 +94,7 @@ class StudioBacktestExecutionConfig(BaseModel):
             result.pop("sharedAccountReplay", None)
         return result
 
-    marketSession: Literal["RTH", "ETH"] | None = Field(
+    marketSession: Literal["RTH", "ETH", "CRYPTO_24X7"] | None = Field(
         default=None,
         description="Explicit session selection for calendar-backed Risk. ETH requires an authoritative supported profile.",
     )

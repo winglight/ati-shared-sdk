@@ -11,6 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 from ..screener_strategy import ScreenerStrategyContract
+from .crypto_market import CryptoMarketContract
 
 
 def build_subscription_item_id(stream: str, symbol: str, timeframe: str | None = None) -> str:
@@ -410,6 +411,7 @@ class StrategySpecDocument(BaseModel):
     metadata: StrategySpecMetadata
     screener_strategy_spec: "ScreenerStrategyContract | None" = Field(default=None, alias="screenerStrategySpec")
     primary_timeframe: str | None = Field(default=None, alias="primaryTimeframe")
+    crypto_market: CryptoMarketContract | None = Field(default=None, alias="cryptoMarket")
     data_subscription_spec: DataSubscriptionSpec = Field(
         default_factory=DataSubscriptionSpec,
         alias="dataSubscriptionSpec",
@@ -453,6 +455,14 @@ class StrategySpecDocument(BaseModel):
     )
     spec_hash: str | None = Field(default=None, alias="specHash")
 
+    @model_serializer(mode="wrap")
+    def preserve_legacy_payload(self, handler):
+        payload = handler(self)
+        if self.crypto_market is None:
+            payload.pop("cryptoMarket", None)
+            payload.pop("crypto_market", None)
+        return payload
+
     @model_validator(mode="before")
     @classmethod
     def _assign_stable_spec_identities(cls, value: Any) -> Any:
@@ -484,6 +494,12 @@ class StrategySpecDocument(BaseModel):
 
     @model_validator(mode="after")
     def _ensure_stable_spec_identities(self) -> "StrategySpecDocument":
+        if self.crypto_market is not None:
+            if self.metadata.usage == "SCREENER" or self.screener_strategy_spec is not None:
+                raise ValueError("A signed crypto market requires a fixed strategy instrument")
+            feeds = [item for item in self.data_subscription_spec.subscriptions if item.stream == "bars"]
+            if not feeds or any(feed.metadata.get("instrumentId") != self.crypto_market.market_data_instrument_id for feed in feeds):
+                raise ValueError("Crypto Spec bar feeds must identify the signed historical instrument")
         if self.screener_strategy_spec is not None:
             if self.metadata.usage != "SCREENER" or self.primary_timeframe != "5m":
                 raise ValueError("SCREENER_STRATEGY_DOMAIN_MISMATCH")

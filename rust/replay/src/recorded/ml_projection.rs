@@ -369,10 +369,11 @@ pub(super) fn diagnostics(
     signals: &[Value], risk_events: &[Value], exit_events: &[Value], orders: &Value, metrics: &Value,
     request: &Value, duration: i64, reference: Option<&super::studio::simulation::OrderReference>,
 ) -> Value {
-    use super::studio::{metrics::{mean, round}, simulation::{set_order_reference, set_signal_target, signal_statistics}};
+    use super::studio::{metrics::{mean, round}, simulation::{TRADING_YEAR, YEAR, set_order_reference, set_signal_target, signal_statistics}};
 
     let days = duration as f64 / 86_400.0;
-    let mut signal = signal_statistics(signals.len(), signals.iter().filter_map(|item| item["action"].as_str()), days);
+    let mut signal = signal_statistics(signals.len(), signals.iter().filter_map(|item| item["action"].as_str()),
+        days, TRADING_YEAR, YEAR);
     let mut sources = BTreeMap::new();
     for signal in signals {
         if let Some(source) = signal["replaySource"].as_str().or_else(|| signal["source"].as_str())

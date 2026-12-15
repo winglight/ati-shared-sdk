@@ -33,6 +33,7 @@ mod source_observed;
 mod source_certified;
 mod source_score;
 pub(super) mod stock_fee;
+pub(super) mod crypto;
 mod technical;
 mod trend_guard;
 mod volatility_gate;
@@ -771,7 +772,9 @@ impl<'a> Clock<'a> {
     fn new(bar: Bar, symbol: &'a str, timeframe: &'a str) -> Result<Self> {
         let timestamp = DateTime::from_timestamp(bar.start, 0)
             .ok_or_else(|| invalid("invalid single-clock timestamp"))?;
-        let local = if bar.end - bar.start >= 3600 {
+        let local = if bar.source_flags & super::CRYPTO_UTC != 0 {
+            bar.start.rem_euclid(86_400)
+        } else if bar.end - bar.start >= 3600 {
             i64::from(timestamp.with_timezone(&chrono_tz::America::New_York).num_seconds_from_midnight())
         } else {
             (i64::from(bar.ny_close_second) - (bar.end - bar.start)).rem_euclid(86_400)
@@ -843,6 +846,7 @@ pub(super) struct Execution {
     slice_fee_per_contract: Option<f64>,
     sized_contract_fee: Option<ContractFee>,
     stock_fees: Option<stock_fee::StockFees>,
+    crypto_market: Option<crypto::Market>,
     point_value: f64,
     tick_size: f64,
     max_holding_bars: u64,
@@ -851,8 +855,18 @@ pub(super) struct Execution {
 
 impl Execution {
     fn slipped(self, raw: f64, direction: f64) -> f64 {
-        if self.stock_fees.is_some() && self.slippage_ticks != 0.0 {
-            super::ledger::quantize(raw + direction * self.slippage_ticks * self.tick_size, self.tick_size, direction > 0.0)
+        if self.crypto_market.is_some() || self.stock_fees.is_some() && self.slippage_ticks != 0.0 {
+            let price = super::ledger::quantize(
+                raw + direction * self.slippage_ticks * self.tick_size, self.tick_size, direction > 0.0,
+            );
+            if self.crypto_market.is_some()
+                && let Some((tick_units, scale)) = decimal::parts(self.tick_size)
+                && let Some(ticks) = ((price / self.tick_size).round() as i128).checked_mul(tick_units)
+                && let Ok(exact) = decimal::render(ticks, scale).parse()
+            {
+                return exact;
+            }
+            price
         } else {
             raw + direction * self.slippage_ticks.ceil() * self.tick_size
         }
@@ -865,7 +879,7 @@ impl Default for Execution {
             initial_cash: 100_000.0, slippage_ticks: 1.0, quantity: 1.0, sizing: sizing::Sizing::default(),
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             round_trip_fee: super::ledger::FEE_PER_SIDE * 2.0, slice_fee_per_contract: Some(super::ledger::FEE_PER_SIDE),
-            sized_contract_fee: None, stock_fees: None, max_holding_bars: 0, fill: FillModel::NextOpen,
+            sized_contract_fee: None, stock_fees: None, crypto_market: None, max_holding_bars: 0, fill: FillModel::NextOpen,
         }
     }
 }
@@ -1522,7 +1536,8 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         !feedback && (evaluation["evaluationMode"].is_null() || evaluation["evaluationMode"] == "vectorized")
     };
     let timezone = workflow["executionProfile"]["timezone"].as_str().unwrap_or_default();
-    let supported_timezone = if routed.is_some() { timezone.parse::<chrono_tz::Tz>().is_ok() }
+    let supported_timezone = if !request["execution"]["cryptoMarket"].is_null() { timezone == "UTC" }
+        else if routed.is_some() { timezone.parse::<chrono_tz::Tz>().is_ok() }
         else { timezone == "America/New_York" };
     let enabled_node_count = workflow["nodes"].as_array().expect("validated workflow nodes")
         .iter().filter(|node| node["enabled"] != false).count();
@@ -2312,7 +2327,16 @@ impl<'workflow> Program<'workflow> {
         if projected_signals.is_some() { ledger.bind_model_projection(); }
         ledger.execution = Some(super::ledger::ReportExecution::new(plan.execution.initial_cash));
         ledger.bind_policy(plan)?;
-        let mut source = bars.filter(|row| row.as_ref().map_or(true, |frame| {
+        let crypto = plan.execution.crypto_market.is_some();
+        let mut source = bars.map(|row| row.and_then(|mut frame| {
+            if crypto {
+                if frame.bar.start.rem_euclid(plan.width) != 0 || frame.bar.end - frame.bar.start != plan.width {
+                    return Err(invalid("crypto bar must align to its UTC timeframe grid"));
+                }
+                frame.bar.source_flags |= super::CRYPTO_UTC;
+            }
+            Ok(frame)
+        })).filter(|row| row.as_ref().map_or(true, |frame| {
             plan.input_start.is_none_or(|lower| frame.bar.start >= lower)
                 && plan.research_session.as_ref().is_none_or(|session|frame.bar.start < session.end)
         }));

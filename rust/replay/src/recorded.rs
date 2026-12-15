@@ -114,6 +114,7 @@ struct ReportSpec {
     quantity: f64,
     round_trip_fee: f64,
     stock_fees: Option<single_clock::stock_fee::StockFees>,
+    crypto_market: Option<single_clock::crypto::Market>,
     point_value: f64,
     tick_size: f64,
     request: Option<Value>,
@@ -129,6 +130,10 @@ struct ReportSpec {
 }
 
 impl ReportSpec {
+    fn annual_days(&self) -> f64 {
+        if self.crypto_market.is_some() { 365.0 } else { 252.0 }
+    }
+
     fn symbol(&self) -> &str {
         self.request.as_ref().and_then(|request| request["symbols"][0].as_str()).unwrap_or("MNQ")
     }
@@ -152,6 +157,7 @@ const CLOSED_SNAKE_CASE: u8 = 4;
 const CLOSED_PLAIN: u8 = 8;
 const PREPARED_SOURCE: u8 = 16;
 const COLUMNAR_SOURCE: u8 = 32;
+const CRYPTO_UTC: u8 = 128;
 const HORIZONS: [usize; 4] = [1, 3, 6, 12];
 
 struct Display {
@@ -612,7 +618,7 @@ fn execute(root: &Path, output: &Path, smoke: bool, build_report: bool) -> Resul
             quantity: 1.0, round_trip_fee: ledger::FEE_PER_SIDE * 2.0, stock_fees: None,
             point_value: crate::plan::POINT_VALUE, tick_size: crate::plan::TICK_SIZE,
             request: None, request_identity: None, backtest_metadata: None, simulation_order_reference: None,
-            simulation_execution_calibration: None, model_report: None, record_account: true,
+            simulation_execution_calibration: None, model_report: None, record_account: true, crypto_market: None,
             trace_limit: studio::trace::DEFAULT_LIMIT,
             manifest_digest: format!("{:x}", Sha256::digest(manifest_bytes)),
             workflow: serde_json::from_slice(&workflow)?,

@@ -701,6 +701,19 @@ def _freeze_instrument_execution(
     if not isinstance(symbols, (list, tuple)) or not symbols:
         return None
     symbol = symbols[0]
+    execution = request.get("execution") or {}
+    declared_crypto = (workflow.get("metadata") or {}).get("cryptoMarket")
+    if execution.get("cryptoMarket") is not None or declared_crypto is not None:
+        from .schemas.crypto_market import CryptoMarketContract
+
+        crypto = CryptoMarketContract.model_validate(execution.get("cryptoMarket"))
+        if declared_crypto is not None and CryptoMarketContract.model_validate(declared_crypto) != crypto:
+            raise ValueError("RUST_STUDIO_CRYPTO_MARKET_BINDING_MISMATCH")
+        return {
+            "symbol": symbol, "assetClass": crypto.instrument.asset_class,
+            "pointValue": float(crypto.instrument.contract_multiplier),
+            "tickSize": float(crypto.instrument.tick_size), "feePerFill": 0.0,
+        }
     # The recorded MNQ contract keeps its legacy economics for archived plans.
     if symbol == "MNQ":
         return None
@@ -717,7 +730,6 @@ def _freeze_instrument_execution(
             return None
         return {"symbol":symbol,"assetClass":"STK","pointValue":1.0,
                 "tickSize":resolve_min_price_increment(symbol, sec_type="STK"),"feePerFill":0.0}
-    execution = request.get("execution") or {}
     sizing = execution.get("researchQuantity") or {}
     quantity = sizing.get("fixed") if sizing.get("mode") == "FIXED" else execution.get("defaultQuantity")
     if not isinstance(quantity, (int, float)) or isinstance(quantity, bool) or not math.isfinite(quantity) or quantity <= 0:

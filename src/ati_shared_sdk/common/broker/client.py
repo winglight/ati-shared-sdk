@@ -450,6 +450,15 @@ class BrokerRunnerClient(OptionsReadClientMixin):
             raise BrokerContractError("Broker Runner returned an invalid V2 cancel update")
         return dict(result)
 
+    async def crypto_strategy_market(self, market: Mapping[str, Any]) -> dict[str, Any]:
+        result = await self._post("/broker/execution/crypto-strategy-market", market)
+        if not isinstance(result, Mapping):
+            raise BrokerContractError("Broker Runner returned an invalid crypto market state")
+        return dict(result)
+
+    async def recover_crypto_strategy_order(self, payload: Mapping[str, Any]) -> None:
+        await self._post("/broker/execution/crypto-strategy-order-recovery", payload)
+
     async def market_metadata_v2(
         self, execution_target_id: str | None = None
     ) -> list[Mapping[str, Any]]:

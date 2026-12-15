@@ -11,7 +11,6 @@ from .risk_domains import evaluate_risk_domain_data_gate
 from .schemas.crypto_perpetual import (
     PerpetualExecutionPolicyV1,
     PerpetualPositionRiskV1,
-    require_usdt_linear_instrument,
 )
 from .schemas.unified_runtime import (
     InstrumentRefV1,
@@ -99,11 +98,9 @@ def evaluate_perpetual_order_risk(
     """Evaluate an order without broker fallback or exchange-native assumptions."""
 
     validate_u5_instrument_identity(instrument)
-    require_usdt_linear_instrument(
-        asset_class=str(instrument.asset_class),
-        perpetual_contract_kind=instrument.perpetual_contract_kind,
-        settlement_currency=instrument.settlement_currency,
-    )
+    if (instrument.asset_class != "CRYPTO_PERPETUAL" or instrument.perpetual_contract_kind != "LINEAR"
+            or instrument.settlement_currency != policy.settlement_currency):
+        raise UnifiedRuntimeContractError("Perpetual settlement currency or product differs from the execution policy")
     if instrument.instrument_id not in policy.allowed_instrument_ids:
         raise UnifiedRuntimeContractError("instrumentId is not allowed by execution policy")
     if Decimal(instrument.quantity_step) <= 0:
@@ -147,6 +144,8 @@ def evaluate_perpetual_order_risk(
                 reasons.append("position_risk_instrument_mismatch")
             if position_risk.execution_target_id != policy.execution_target_id:
                 reasons.append("position_risk_target_mismatch")
+            if position_risk.settlement_currency != instrument.settlement_currency:
+                reasons.append("position_risk_settlement_currency_mismatch")
             if Decimal(position_risk.signed_contracts_decimal) != current:
                 reasons.append("position_risk_quantity_mismatch")
             distance = position_risk.liquidation_distance_decimal
@@ -179,6 +178,7 @@ def evaluate_perpetual_order_risk(
         "position_risk_snapshot_missing",
         "position_risk_instrument_mismatch",
         "position_risk_target_mismatch",
+        "position_risk_settlement_currency_mismatch",
         "position_risk_quantity_mismatch",
         "liquidation_distance_missing",
         "liquidation_distance_block",
