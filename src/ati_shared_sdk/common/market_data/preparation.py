@@ -1453,6 +1453,8 @@ class HistoricalMarketDataPipeline:
             for dataset in datasets
         }
         effective_ends = {dataset: (end_times or {}).get(dataset, end) for dataset in datasets}
+        pairs = set(datasets)
+        trade_bar_pairs = {symbol for symbol, frame in pairs if frame == "5m" and (symbol, "1m") in pairs}
         # A combined bound query forces exclusive ends for every dataset.
         # Keep that same contract when differing history bounds require split
         # preparation, so grouping cannot change replay endpoint semantics.
@@ -1469,6 +1471,7 @@ class HistoricalMarketDataPipeline:
                 require_complete_coverage=require_complete_coverage,
                 required_coverage_start=required_coverage_start,
                 required_coverage_end=min(required_coverage_end, read_end) if required_coverage_end else None,
+                **({"include_trade_bar_source": True} if trade_bar_pairs else {}),
                 **({"source_bindings":source_bindings} if source_bindings else {}),
                 **({"pin_source_identity": True} if pin_source_identity else {}),
                 **_historical_read_options(historical_bar_model, resolved_evidence),
@@ -1501,6 +1504,7 @@ class HistoricalMarketDataPipeline:
                     required_coverage_start=required_coverage_start,
                     required_coverage_end=(min(required_coverage_end, effective_ends[dataset])
                                            if required_coverage_end else None),
+                    **({"include_trade_bar_source": True} if dataset[0] in trade_bar_pairs and dataset[1] in {"1m", "5m"} else {}),
                     **({"source_bindings":{"|".join(dataset):source_bindings["|".join(dataset)]}}
                        if source_bindings and "|".join(dataset) in source_bindings else {}),
                     **({"pin_source_identity": True} if pin_source_identity else {}),

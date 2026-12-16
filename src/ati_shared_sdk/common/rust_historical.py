@@ -289,7 +289,8 @@ def _write_native_input(writer: asyncio.StreamWriter, payload: bytes | bytearray
 
 
 async def _write_series(writer, bars, width, *, preserve_close_aliases, named_source=None, columnar_flag=0,
-                        daily_clock=None, chart_start=None, protection_volume=False):
+                        daily_clock=None, chart_start=None, protection_volume=False, prepared_trade_bars=False):
+    from ati_shared_sdk.common.market_data.read_semantics import DATABENTO_TRADE_BARS_FIELD, DATABENTO_TRADE_BARS_VERSION
     previous_hour = None
     offset = 0
     previous_daily = None
@@ -341,6 +342,8 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
                 flags = int(row.get("end") is not None) | (2 * int(row.get("isClosed") is True))
                 if preserve_close_aliases:
                     flags |= (4 * int(row.get("is_closed") is True)) | (8 * int(row.get("closed") is True))
+                if prepared_trade_bars and width in (60, 300) and row.get(DATABENTO_TRADE_BARS_FIELD) == DATABENTO_TRADE_BARS_VERSION:
+                    flags |= 128
                 extras = None
                 if chart_start is not None and label >= chart_start:
                     extras = {key: value for key, value in row.items() if key not in _CHART_BASE_FIELDS}
@@ -914,7 +917,8 @@ async def run_historical_studio(
                 await _write_series(process.stdin, bars, _frame_width(timeframe),
                                     preserve_close_aliases=True, named_source=identity,
                                     daily_clock=daily_clock if identity == primary else None,
-                                    protection_volume=protection_volume and identity == primary)
+                                    protection_volume=protection_volume and identity == primary,
+                                    prepared_trade_bars=read_named_batches is not None and uploaded_bars is None)
             frames = ()
         elif header == b"READY\n" and request.get("timeframe") == "1m":
             frames = _FRAMES

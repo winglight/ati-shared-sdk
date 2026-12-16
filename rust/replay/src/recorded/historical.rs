@@ -476,7 +476,7 @@ pub(super) struct Bars<'a, R> {
     preserve_chart_fields: bool,
 }
 
-pub(super) const CHART_FIELDS: u8 = 64;
+pub(super) const CHART_FIELDS: u16 = 64;
 pub(super) const MAX_CHART_FIELDS_BYTES: usize = 32_768;
 
 pub(super) struct Frame {
@@ -561,10 +561,10 @@ impl<'a, R: Read> Bars<'a, R> {
             let start = 12 + index * 8;
             f64::from_le_bytes(bytes[start..start + 8].try_into().expect("bar value"))
         });
-        let mut source_flags = bytes[52];
+        let mut source_flags = u16::from(bytes[52]);
         let mut allowed_flags = EXPLICIT_END | CLOSED;
         if self.preserve_close_aliases {
-            allowed_flags |= CLOSED_SNAKE_CASE | CLOSED_PLAIN | super::COLUMNAR_SOURCE;
+            allowed_flags |= CLOSED_SNAKE_CASE | CLOSED_PLAIN | super::COLUMNAR_SOURCE | super::DATABENTO_TRADE_BARS;
         }
         if self.preserve_chart_fields {
             allowed_flags |= CHART_FIELDS;
@@ -1523,7 +1523,7 @@ mod tests {
                     for value in [price, price + 10.0, price - 10.0, price, 100.0] {
                         input.extend(value.to_le_bytes());
                     }
-                    input.push(EXPLICIT_END | CLOSED);
+                    input.push((EXPLICIT_END | CLOSED) as u8);
                 }
                 input.extend(0u32.to_le_bytes());
                 let output = root.join(format!("{asset}-{kind}-{short}"));
@@ -1600,7 +1600,7 @@ mod tests {
         for value in [100.0f64, 101.0, 99.0, 100.25, 20.0] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
-        bytes.push(EXPLICIT_END | CLOSED);
+        bytes.push((EXPLICIT_END | CLOSED) as u8);
     }
 
     #[test]

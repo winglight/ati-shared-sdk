@@ -268,4 +268,37 @@ mod tests {
         assert!(incomplete.features_at(anchor, &clock, 0, None, None, false).is_err_and(|error|
             error.to_string() == "volume_profile_distribution_incomplete"));
     }
+
+    #[test]
+    fn named_profile_requires_all_trades_on_the_certified_sparse_clock() {
+        use super::super::super::DATABENTO_TRADE_BARS;
+
+        let workflow = workflow();
+        let observed = |start, width, price, volume| Bar {
+            source_flags: super::super::CLOSED | DATABENTO_TRADE_BARS,
+            ..bar(start, width, price, volume)
+        };
+        let detail = [observed(0, 60, 100.0, 1.0), observed(420, 60, 105.0, 2.0)];
+        let anchor = observed(300, 300, 105.0, 2.0);
+        for (candidate, minute, complete) in [
+            (anchor, detail[1], true),
+            (Bar { source_flags: super::super::CLOSED, ..anchor }, detail[1], false),
+            (anchor, Bar { source_flags: super::super::CLOSED, ..detail[1] }, false),
+            (Bar { volume: 3.0, ..anchor }, detail[1], false),
+            (Bar { high: 105.25, ..anchor }, detail[1], false),
+        ] {
+            let mut program = super::super::compile(&workflow).unwrap();
+            let rows = Arc::from([detail[0], minute]);
+            program.bind_context(("MNQ", "1m"), &rows);
+            let clock = Clock::new(candidate, "MNQ", "5m").unwrap();
+            let result = program.features_at(candidate, &clock, 0, None, None, false);
+            if complete {
+                let (values, _) = result.unwrap();
+                let poc = program.names.iter().position(|name| name == "left.poc").unwrap();
+                assert_eq!(super::super::numeric(&values[poc]), Some(105.0));
+            } else {
+                assert!(result.is_err_and(|error| error.to_string() == "volume_profile_distribution_incomplete"));
+            }
+        }
+    }
 }
