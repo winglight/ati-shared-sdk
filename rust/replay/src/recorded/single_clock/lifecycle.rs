@@ -1444,10 +1444,11 @@ impl<'a> Ledger<'a> {
                     break_even = Some(BreakEven { rule: id, activate: positive_number(params, "activateAtRR")?, offset });
                 }
                 ("trailing_stop.atr", "profit") if trailing.is_none() && rule["enabled"]==true
+                    && closes_on_primary && (params["triggerMode"].is_null() || params["triggerMode"] == "bar_close_confirmed")
                     && params.as_object().is_some_and(|map| map.keys().all(|key| matches!(key.as_str(),
-                        "activateAtRR" | "atrMultiple" | "riskRatio" | "atrPeriod" | "monotonic")))
+                        "activateAtRR" | "atrMultiple" | "riskRatio" | "atrPeriod" | "monotonic" | "triggerMode" | "monitorTimeframe")))
                     && params["monotonic"] != false => {
-                    let activate = params["activateAtRR"].as_f64().filter(|value| value.is_finite() && *value >= 0.0)
+                    let activate = numeric(&params["activateAtRR"]).filter(|value| *value >= 0.0)
                         .ok_or_else(|| invalid("invalid trailing-stop activation RR"))?;
                     trailing = Some(Trailing { rule: id, activate, multiple: positive_number(params, "atrMultiple")?,
                         risk_ratio: positive_number(params, "riskRatio")? });

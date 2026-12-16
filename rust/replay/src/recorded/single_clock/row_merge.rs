@@ -9,7 +9,7 @@ use super::{Bar, Clock, Features, RAW_FIELDS, ScalarValue, asof, field_slot};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Config {
+pub(super) struct Config {
     version: String,
     primary_input_alias: String,
     join_keys: Option<Vec<String>>,
@@ -47,11 +47,15 @@ pub(super) struct Plan<'a> {
 
 pub(super) struct Merge {
     branches: Vec<(Features, Vec<Features>)>,
+    projection: Projection,
+}
+
+pub(super) struct Projection {
     slots: Vec<(usize, usize)>,
 }
 
-impl<'a> Plan<'a> {
-    pub(super) fn compile(graph: &WorkflowGraph<'a>, node: &'a str) -> Result<(&'a str, Self, BTreeSet<&'a str>)> {
+impl Config {
+    pub(super) fn read<'a>(graph: &WorkflowGraph<'a>, node: &str) -> Result<(Self, Vec<&'a str>)> {
         let config: Config = serde_json::from_value(graph.node(node)["config"].clone())?;
         if config.version != "row_merge.v1" || config.join_keys.as_ref().is_some_and(|keys|keys != &["symbol", "timestamp"])
             || config.collision_policy.as_deref().is_some_and(|policy|policy != "error")
@@ -59,18 +63,70 @@ impl<'a> Plan<'a> {
             || config.inputs.len() < 2 || config.inputs.len() != graph.incoming(node).len() {
             return Err(invalid("unsupported exact feature row merge"));
         }
-        let mut primary = None;
-        let mut branches = BTreeMap::new();
-        let mut auxiliary_nodes = BTreeSet::new();
-        for input in &config.inputs {
+        let mut aliases = BTreeSet::new();
+        let bindings = config.inputs.iter().map(|input| {
             let alias = input.input_alias.trim();
+            if !aliases.insert(alias) { return Err(invalid("duplicate row merge alias")); }
             let mut edges = graph.incoming(node).iter().filter(|edge|edge["toInputAlias"] == alias);
             let edge = edges.next().filter(|edge|edges.next().is_none() && edge["toInputKey"] == "features"
                 && edge["fromPath"] == "$" && edge["when"].is_null() && edge["toInputHandle"].is_null())
                 .ok_or_else(||invalid("invalid row merge alias binding"))?;
-            let mut from = edge["fromNodeId"].as_str().expect("validated workflow source");
+            Ok(edge["fromNodeId"].as_str().expect("validated workflow source"))
+        }).collect::<Result<Vec<_>>>()?;
+        Ok((config, bindings))
+    }
+
+    pub(super) fn project(&self, inputs: &[(usize, &[String])], execution_output: bool) -> Result<(Vec<String>, Projection)> {
+        let primary = self.inputs.iter().position(|input| input.input_alias.trim() == self.primary_input_alias.trim())
+            .ok_or_else(||invalid("missing primary row merge role"))?;
+        let clock_fields = if execution_output { RAW_FIELDS.as_slice() } else { &["symbol", "timestamp"] };
+        let primary_layout = inputs[primary].1.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut names: Vec<_> = clock_fields.iter().map(|name|(*name).to_owned()).collect();
+        let mut slots = clock_fields.iter().map(|name| Ok((inputs[primary].0, field_slot(&primary_layout, name)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut projected = BTreeSet::from(["symbol".to_owned(),"timestamp".to_owned()]);
+        for (offset, (input, &(index, layout))) in self.inputs.iter().zip(inputs).enumerate() {
+            let mut selected = BTreeSet::new();
+            if input.select.is_empty() { return Err(invalid("empty row merge projection")); }
+            let upstream: Vec<_> = layout.iter().map(String::as_str).collect();
+            for field in &input.select {
+                let source = field.field.trim();
+                let name = field.alias.as_deref().unwrap_or(source).trim();
+                if source.is_empty() || name.is_empty() || !selected.insert(source) || !projected.insert(name.to_owned()) {
+                    return Err(invalid("duplicate or empty row merge field"));
+                }
+                let slot = field_slot(&upstream,source)?;
+                if execution_output && RAW_FIELDS.contains(&name) {
+                    if offset != primary || name != source { return Err(invalid("row merge cannot replace a raw execution column")); }
+                    continue;
+                }
+                names.push(name.to_owned());
+                slots.push((index,slot));
+            }
+        }
+        if execution_output && ["open", "high", "low", "close", "volume"].iter().any(|field| !projected.contains(*field)) {
+            return Err(invalid("native exact row merge requires the projected primary market columns"));
+        }
+        Ok((names, Projection {slots}))
+    }
+}
+
+impl Projection {
+    pub(super) fn apply(&self, rows: &[Vec<ScalarValue>]) -> Vec<ScalarValue> {
+        self.slots.iter().map(|&(frame,slot)|rows[frame][slot].clone()).collect()
+    }
+}
+
+impl<'a> Plan<'a> {
+    pub(super) fn compile(graph: &WorkflowGraph<'a>, node: &'a str) -> Result<(&'a str, Self, BTreeSet<&'a str>)> {
+        let (config, bindings) = Config::read(graph, node)?;
+        let mut primary = None;
+        let mut branches = BTreeMap::new();
+        let mut auxiliary_nodes = BTreeSet::new();
+        for (input, mut from) in config.inputs.iter().zip(bindings) {
+            let alias = input.input_alias.trim();
             if alias == config.primary_input_alias.trim() {
-                if primary.replace(from).is_some() { return Err(invalid("duplicate row merge primary input")); }
+                primary = Some(from);
                 continue;
             }
             let mut transforms = Vec::new();
@@ -96,29 +152,23 @@ impl<'a> Plan<'a> {
             }
             auxiliary_nodes.insert(source);
             let (symbol,timeframe) = asof::source_identity(&graph.node(source)["config"])?;
-            if branches.insert(alias.to_owned(),Branch {symbol,timeframe,pack:(from, &pack["config"]),transforms}).is_some() {
-                return Err(invalid("duplicate row merge alias"));
-            }
+            branches.insert(alias.to_owned(),Branch {symbol,timeframe,pack:(from, &pack["config"]),transforms});
         }
         Ok((primary.ok_or_else(||invalid("missing primary row merge role"))?,Self {config,branches},auxiliary_nodes))
     }
 
     pub(super) fn project(mut self, base: &[String], clock: (&str, &str), width: i64) -> Result<(Vec<String>, Merge)> {
-        let mut names: Vec<_> = RAW_FIELDS.iter().map(|name|(*name).to_owned()).collect();
-        let mut slots: Vec<_> = (0..names.len()).map(|slot|(0,slot)).collect();
         let mut branches = Vec::new();
-        let mut projected = BTreeSet::from(["symbol".to_owned(),"timestamp".to_owned()]);
-        for input in self.config.inputs {
-            let mut selected = BTreeSet::new();
-            let index;
-            let mut branch_names = Vec::new();
+        let mut layouts = vec![base.to_vec()];
+        let mut indices = Vec::new();
+        for input in &self.config.inputs {
             if input.input_alias.trim() == self.config.primary_input_alias.trim() {
-                index = 0;
+                indices.push(0);
             } else {
                 let branch = self.branches.remove(input.input_alias.trim()).ok_or_else(||invalid("missing row merge branch"))?;
                 if (branch.symbol,branch.timeframe) != clock { return Err(invalid("feature row merge requires the same source clock")); }
                 let pack = Features::compile(branch.pack.1,width)?.for_node(branch.pack.0);
-                branch_names = pack.names.clone();
+                let mut branch_names = pack.names.clone();
                 let mut steps = Vec::new();
                 for (id, config) in branch.transforms.into_iter().rev() {
                     let step = Features::compile_computations(config,width,branch_names,true)?.for_node(id);
@@ -126,30 +176,13 @@ impl<'a> Plan<'a> {
                     steps.push(step);
                 }
                 branches.push((pack,steps));
-                index = branches.len();
-            }
-            if input.select.is_empty() { return Err(invalid("empty row merge projection")); }
-            let upstream = if index == 0 {base} else {&branch_names};
-            let upstream: Vec<_> = upstream.iter().map(String::as_str).collect();
-            for field in &input.select {
-                let source = field.field.trim();
-                let name = field.alias.as_deref().unwrap_or(source).trim();
-                if source.is_empty() || name.is_empty() || !selected.insert(source) || !projected.insert(name.to_owned()) {
-                    return Err(invalid("duplicate or empty row merge field"));
-                }
-                let slot = field_slot(&upstream,source)?;
-                if RAW_FIELDS.contains(&name) {
-                    if index != 0 || name != source { return Err(invalid("row merge cannot replace a raw execution column")); }
-                    continue;
-                }
-                names.push(name.to_owned());
-                slots.push((index,slot));
+                indices.push(branches.len());
+                layouts.push(branch_names);
             }
         }
-        if ["open", "high", "low", "close", "volume"].iter().any(|field| !projected.contains(*field)) {
-            return Err(invalid("native exact row merge requires the projected primary market columns"));
-        }
-        Ok((names,Merge {branches,slots}))
+        let inputs: Vec<_> = indices.into_iter().map(|index| (index, layouts[index].as_slice())).collect();
+        let (names, projection) = self.config.project(&inputs, true)?;
+        Ok((names,Merge {branches,projection}))
     }
 }
 
@@ -191,6 +224,6 @@ impl Merge {
             for transform in transforms { row = transform.compute(bar,row)?; }
             rows.push(row);
         }
-        Ok(self.slots.iter().map(|&(frame,slot)|rows[frame][slot].clone()).collect())
+        Ok(self.projection.apply(&rows))
     }
 }

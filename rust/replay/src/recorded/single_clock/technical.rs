@@ -388,12 +388,7 @@ impl RollingStatistic {
                         else { self.sample[center] });
                 }
                 let Statistic::Quantile(quantile) = self.kind else { unreachable!("quantile after median") };
-                let position = (count - 1) as f64 * quantile;
-                let lower = position.floor() as usize;
-                let upper = position.ceil() as usize;
-                if lower == upper { return Some(self.sample[lower]); }
-                let weight = position - lower as f64;
-                Some(self.sample[lower] * (1.0 - weight) + self.sample[upper] * weight)
+                Some(linear_quantile(&self.sample, quantile))
             }
             Statistic::Rank => current.map(|value| {
                 let below = self.sample.iter().filter(|&&sample| sample < value).count();
@@ -402,6 +397,15 @@ impl RollingStatistic {
             }),
         }
     }
+}
+
+pub(super) fn linear_quantile(ordered: &[f64], quantile: f64) -> f64 {
+    let position = (ordered.len() - 1) as f64 * quantile;
+    let lower = position.floor() as usize;
+    let upper = position.ceil() as usize;
+    if lower == upper { return ordered[lower]; }
+    let weight = position - lower as f64;
+    ordered[lower] * (1.0 - weight) + ordered[upper] * weight
 }
 
 pub(super) fn precise_sum(values: impl Iterator<Item = f64>, partials: &mut Vec<f64>) -> f64 {
