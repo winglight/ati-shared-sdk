@@ -26,7 +26,7 @@ import httpx
 from ati_shared_sdk.common.market_data.historical_bar_model import HISTORICAL_MODEL_FIELDS, HISTORICAL_OBSERVED_FIELDS, is_historical_bar_model, normalize_historical_bar_model
 from ati_shared_sdk.common.market_data.http_client import shared_async_client
 from ati_shared_sdk.common.market_data.read_semantics import BAR_CONTEXT_SOURCE_FIELDS, BAR_READ_SEMANTICS_VERSION, BAR_REGIME_SOURCE_FIELDS, BAR_TIMING_FIELDS
-from ati_shared_sdk.common.market_data.read_semantics import BAR_REVISION_FIELDS, DATABENTO_INTRADAY_CLOCK_FIELD, DATABENTO_INTRADAY_CLOCK_TIMEFRAMES
+from ati_shared_sdk.common.market_data.read_semantics import BAR_REVISION_FIELDS, DATABENTO_INTRADAY_CLOCK_FIELD, DATABENTO_INTRADAY_CLOCK_TIMEFRAMES, DATABENTO_TRADE_BARS_FIELD
 from ati_shared_sdk.common.market_data.research_coverage import BAR_COVERAGE_POLICY, canonical_bar_coverage_policy, slice_bar_coverage, validate_source_bar_coverage
 from ati_shared_sdk.common.market_data.source_identity import canonical_source_identity, source_identity_from_coverage
 from ati_shared_sdk.redis_client.manager import RedisClientManager
@@ -985,6 +985,7 @@ class StudioMarketDataQueryClient:
         pin_source_identity: bool = False,
         end_exclusive: bool = False,
         include_regime_source: bool = False,
+        include_trade_bar_source: bool = False,
         record_selection_time: bool = False,
         microstructure_adapter: Mapping[str, Any] | None = None,
         daily_clock_owner_ref: str | None = None,
@@ -1004,6 +1005,7 @@ class StudioMarketDataQueryClient:
             pin_source_identity=pin_source_identity, include_context_source=pin_source_identity,
             end_exclusive=end_exclusive, source_bindings=source_bindings,
             include_regime_source=include_regime_source,
+            include_trade_bar_source=include_trade_bar_source,
             record_selection_time=record_selection_time,
             **({"microstructure_adapter":microstructure_adapter} if microstructure_adapter is not None else {}),
             daily_clock_owner_ref=daily_clock_owner_ref,
@@ -1031,6 +1033,7 @@ class StudioMarketDataQueryClient:
         include_context_source: bool = False,
         include_observed_revision: bool = False,
         include_regime_source: bool = False,
+        include_trade_bar_source: bool = False,
         record_selection_time: bool = False,
         microstructure_adapter: Mapping[str, Any] | None = None,
         daily_clock_owner_ref: str | None = None,
@@ -1052,6 +1055,8 @@ class StudioMarketDataQueryClient:
         if (not is_historical_bar_model(model)
                 and any(timeframe in DATABENTO_INTRADAY_CLOCK_TIMEFRAMES for _, timeframe in datasets)):
             payload["fields"].extend((DATABENTO_INTRADAY_CLOCK_FIELD, *BAR_REVISION_FIELDS))
+        if include_trade_bar_source and not is_historical_bar_model(model):
+            payload["fields"].append(DATABENTO_TRADE_BARS_FIELD)
         if daily_clock_owner_ref is not None:
             from ati_shared_sdk.common.market_data.daily_clock_transport import DAILY_CLOCK_FIELDS
             if (len(datasets) != 1 or datasets[0][1] != "1d" or adjustment_view != "raw"

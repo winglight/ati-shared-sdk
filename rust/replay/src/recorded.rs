@@ -85,7 +85,7 @@ struct Bar {
     close: f64,
     ny_close_second: i32,
     volume: f64,
-    source_flags: u8,
+    source_flags: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -151,13 +151,14 @@ enum ReportReplay {
     SingleClock(studio::SingleClockReport),
 }
 
-const EXPLICIT_END: u8 = 1;
-const CLOSED: u8 = 2;
-const CLOSED_SNAKE_CASE: u8 = 4;
-const CLOSED_PLAIN: u8 = 8;
-const PREPARED_SOURCE: u8 = 16;
-const COLUMNAR_SOURCE: u8 = 32;
-const CRYPTO_UTC: u8 = 128;
+const EXPLICIT_END: u16 = 1;
+const CLOSED: u16 = 2;
+const CLOSED_SNAKE_CASE: u16 = 4;
+const CLOSED_PLAIN: u16 = 8;
+const PREPARED_SOURCE: u16 = 16;
+const COLUMNAR_SOURCE: u16 = 32;
+const DATABENTO_TRADE_BARS: u16 = 128;
+const CRYPTO_UTC: u16 = 256;
 const HORIZONS: [usize; 4] = [1, 3, 6, 12];
 
 struct Display {

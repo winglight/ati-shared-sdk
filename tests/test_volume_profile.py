@@ -219,6 +219,34 @@ def test_lower_timeframe_missing_bar_fails_explicitly() -> None:
     assert error.value.code == "volume_profile_distribution_incomplete"
 
 
+def test_trade_only_databento_volume_profile_requires_exact_sparse_ohlcv() -> None:
+    from ati_shared_sdk.common.market_data.read_semantics import DATABENTO_TRADE_BARS_FIELD, DATABENTO_TRADE_BARS_VERSION
+
+    marker = {DATABENTO_TRADE_BARS_FIELD: DATABENTO_TRADE_BARS_VERSION}
+    anchors = [
+        {**_bar(0, timeframe="5m", close=100, volume=1), **marker},
+        {**_bar(5, timeframe="5m", close=105, volume=2), **marker},
+    ]
+    detail = [
+        {**_bar(0, close=100, volume=1), **marker},
+        {**_bar(7, close=105, volume=2), **marker},
+    ]
+    spec = compile_volume_profile_config(_config(mode="distribution_bars", bars=1, minimum=1))
+    report = evaluate_volume_profile(anchors, detail, spec)
+    assert report.feature_rows[1]["distributionCoverageRatio"] == 1
+    assert report.feature_rows[1]["poc"] == 100
+    assert report.feature_rows[1]["totalVolume"] == 1
+
+    for wrong_minute in [
+        _bar(7, close=105, volume=2),
+        {**detail[1], "volume": 1},
+        {**detail[1], "high": 106},
+    ]:
+        with pytest.raises(PriceDistributionError, match="coverage") as error:
+            evaluate_volume_profile(anchors, [detail[0], wrong_minute], spec)
+        assert error.value.code == "volume_profile_distribution_incomplete"
+
+
 def test_lower_timeframe_leading_unavailable_history_warms_up_without_failing() -> None:
     anchors = [
         {**_bar(0, timeframe="2m", volume=30), "close": 101.0, "high": 101.0, "open": 101.0, "low": 101.0},

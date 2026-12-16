@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 import math
 from typing import Any, Mapping, Sequence
 
+from ati_shared_sdk.common.market_data.read_semantics import DATABENTO_TRADE_BARS_FIELD, DATABENTO_TRADE_BARS_VERSION
 from ati_shared_sdk.common.workflow_timeframes import (
     normalize_workflow_timeframe_token,
     workflow_timeframe_seconds,
@@ -151,6 +152,23 @@ def compile_volume_profile_config(config: Mapping[str, Any]) -> CompiledVolumePr
     )
 
 
+def _complete_databento_trade_distribution(anchor, members, anchor_end, member_ends):
+    if not members or anchor_end.microsecond or int(anchor_end.timestamp()) % 300:
+        return False
+    traded = (anchor, *members)
+    volumes = [row.get("volume") for row in traded]
+    if (any(row.get(DATABENTO_TRADE_BARS_FIELD) != DATABENTO_TRADE_BARS_VERSION for row in traded)
+            or any(end.microsecond or int(end.timestamp()) % 60 for end in member_ends)
+            or any(type(volume) not in (int, float) or not (0 < volume <= 2**53 and int(volume) == volume)
+                   for volume in volumes)):
+        return False
+    return (members[0].get("open") == anchor.get("open")
+            and members[-1].get("close") == anchor.get("close")
+            and max(row["high"] for row in members) == anchor.get("high")
+            and min(row["low"] for row in members) == anchor.get("low")
+            and sum(int(volume) for volume in volumes[1:]) == volumes[0])
+
+
 def evaluate_volume_profile(
     anchor_bars: Sequence[Mapping[str, Any]],
     distribution_bars: Sequence[Mapping[str, Any]] | None,
@@ -211,10 +229,15 @@ def evaluate_volume_profile(
                     raise PriceDistributionError("volume_profile_future_data", "distribution bar is not available by anchor end.", path=f"distributionBars[{scan}].availableAt")
                 members.append(distributions[scan])
                 scan += 1
-            pointer = scan
             ratio = len(members) / expected
-            coverage.append(ratio)
             leading_history_unavailable = previous_end < first_distribution_start
+            if (not leading_history_unavailable and len(members) < expected
+                    and anchor_seconds == 300 and distribution_seconds == 60
+                    and _complete_databento_trade_distribution(
+                        anchors[anchor_index], members, anchor_end, distribution_ends[pointer:scan])):
+                ratio = 1.0
+            pointer = scan
+            coverage.append(ratio)
             if ratio + 1e-12 < spec.minimum_coverage_ratio and not leading_history_unavailable:
                 raise PriceDistributionError("volume_profile_distribution_incomplete", f"Anchor {anchor_index} coverage {ratio:.6f} is incomplete.", path=f"anchorBars[{anchor_index}]")
             if leading_history_unavailable:

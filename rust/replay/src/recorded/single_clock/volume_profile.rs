@@ -8,6 +8,7 @@ use serde::Deserialize;
 use crate::{Result, invalid, workflow::WorkflowGraph};
 
 use super::{Bar, Clock, ScalarValue, asof::{Source, source_identity}, feature_decimal::Decimal, technical::precise_sum, timeframe_width};
+use super::super::DATABENTO_TRADE_BARS;
 
 const PRECISION: i32 = 28;
 const MAX_ACTIVE_BINS: usize = 4096;
@@ -134,6 +135,29 @@ fn series<'a>(graph: &WorkflowGraph<'a>, node: &str, port: &str) -> Result<(&'a 
 
 fn decimal(value: f64) -> Result<Decimal> {
     value.to_string().parse().map_err(|_| invalid("volume_profile_price_invalid"))
+}
+
+fn complete_databento_trade_distribution(anchor: Bar, members: &[Bar]) -> bool {
+    let (Some(first), Some(last)) = (members.first(), members.last()) else { return false; };
+    const EXACT_INTEGER_LIMIT: f64 = 9_007_199_254_740_992.0;
+    let traded_volume = |volume: f64| {
+        volume > 0.0 && volume <= EXACT_INTEGER_LIMIT && volume.fract() == 0.0
+    };
+    // Missing a minute label is allowed only for the verified trade-only
+    // archive when every contract and all four prices reconcile exactly.
+    anchor.source_flags & DATABENTO_TRADE_BARS != 0
+        && anchor.end == anchor.start + 300 && anchor.start.rem_euclid(300) == 0
+        && traded_volume(anchor.volume)
+        && members.iter().all(|bar| {
+            bar.source_flags & DATABENTO_TRADE_BARS != 0 && traded_volume(bar.volume)
+                && bar.start >= anchor.start && bar.start.rem_euclid(60) == 0
+                && bar.end == bar.start + 60 && bar.end <= anchor.end
+        })
+        && members.windows(2).all(|pair| pair[0].start < pair[1].start)
+        && first.open == anchor.open && last.close == anchor.close
+        && members.iter().map(|bar| bar.high).reduce(f64::max) == Some(anchor.high)
+        && members.iter().map(|bar| bar.low).reduce(f64::min) == Some(anchor.low)
+        && members.iter().map(|bar| bar.volume as u64).sum::<u64>() == anchor.volume as u64
 }
 
 impl<'a> Profile<'a> {
@@ -266,9 +290,13 @@ impl<'a> Profile<'a> {
         let bars = Arc::clone(&distribution.rows);
         let members = &bars[lower..distribution.position];
         let expected = self.anchor_width / distribution.width;
-        let coverage = members.len() as f64 / expected as f64;
+        let mut coverage = members.len() as f64 / expected as f64;
         if start < first {
             return Ok((coverage, BTreeMap::new()));
+        }
+        if members.len() < expected as usize && self.anchor_width == 300 && distribution.width == 60
+            && complete_databento_trade_distribution(anchor, members) {
+            coverage = 1.0;
         }
         if coverage + 1e-12 < self.allocation.minimum_coverage_ratio {
             return Err(invalid("volume_profile_distribution_incomplete"));

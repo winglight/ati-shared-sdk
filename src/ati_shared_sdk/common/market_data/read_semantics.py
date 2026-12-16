@@ -40,6 +40,10 @@ DATABENTO_INTRADAY_CLOCK_VERSION = "databento_glbx_ohlcv_1m.utc_floor.v1"
 DATABENTO_INTRADAY_CLOCK_TIMEFRAMES = frozenset({"5m", "15m"})
 BAR_REVISION_FIELDS = ("revisionAvailableAt", "revision_available_at")
 
+# Physical Databento trade-only minute archives and their five-minute aggregates.
+DATABENTO_TRADE_BARS_FIELD = "databentoTradeBars"
+DATABENTO_TRADE_BARS_VERSION = "databento_glbx_ohlcv_1m.trade_only.v1"
+
 
 # Explicit opt-in. This marker is a physical producer field, never derived from
 # request configuration. Its presence in fields separates prepared query caches.

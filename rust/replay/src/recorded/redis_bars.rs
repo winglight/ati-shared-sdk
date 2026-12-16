@@ -15,7 +15,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{Result, invalid};
-use super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, COLUMNAR_SOURCE, EXPLICIT_END, portfolio,
+use super::{CLOSED, CLOSED_PLAIN, CLOSED_SNAKE_CASE, COLUMNAR_SOURCE, DATABENTO_TRADE_BARS, EXPLICIT_END, portfolio,
     historical::{self, BAR_BYTES, CHART_FIELDS, MAX_BATCH, MAX_CHART_FIELDS_BYTES, MAX_ROWS}, single_clock::timeframe_width};
 
 const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
@@ -23,6 +23,8 @@ const MGET_BATCH: usize = 4;
 const KEY_PREFIX: &str = "cloud:studio-md:query:payload:";
 const READ_SEMANTICS: &str = "market-bars-read.v2";
 const OHLCV_FIELDS: [&str; 6] = ["timestamp", "open", "high", "low", "close", "volume"];
+const TRADE_BARS_FIELD: &str = "databentoTradeBars";
+const TRADE_BARS_VERSION: &str = "databento_glbx_ohlcv_1m.trade_only.v1";
 const CLOCK_FIELDS: [&str; 11] = ["end", "availableAt", "available_at", "is_closed", "isClosed", "closed",
     "availableAtSource", "availabilityDerivation", "aggregationBoundary", "barTimeSemantics", "sourceDailyPolicy"];
 
@@ -174,6 +176,7 @@ impl Source {
             || schema.fields().iter().any(|field| {
                 !["timestamp", "open", "high", "low", "close", "volume", "revisionAvailableAt", "revision_available_at"]
                     .contains(&field.name().as_str()) && !CLOCK_FIELDS.contains(&field.name().as_str())
+                    && field.name() != TRADE_BARS_FIELD
                     && !(protection_volume && field.name() == "averageVolume")
             })
             || schema.fields().iter().map(|field| field.name()).collect::<std::collections::BTreeSet<_>>().len() != schema.fields().len()
@@ -184,6 +187,10 @@ impl Source {
             .ok_or_else(|| invalid("missing Redis bar projection evidence"))?)?;
         if CLOCK_FIELDS.iter().any(|field| !projected.iter().any(|name| name == field)) {
             return Err(invalid("incomplete Redis bar-clock projection evidence"));
+        }
+        if schema.fields().iter().any(|field| field.name() == TRADE_BARS_FIELD)
+            && !projected.iter().any(|name| name == TRADE_BARS_FIELD) {
+            return Err(invalid("invalid Databento trade-bar projection evidence"));
         }
         let columnar = if portfolio && schema.fields().len() == 6 { COLUMNAR_SOURCE } else { 0 };
         let width = timeframe_width(&self.timeframe).expect("validated frozen source");
@@ -219,6 +226,9 @@ impl Source {
                     for price in columns.prices { output.extend_from_slice(&price.value(index).to_le_bytes()); }
                     output.extend_from_slice(&columns.volume(index).to_le_bytes());
                     let mut flags = columns.flags(index, close)? | columnar;
+                    if flags & DATABENTO_TRADE_BARS != 0 && !matches!(width, 60 | 300) {
+                        return Err(invalid("invalid Databento trade-bar interval"));
+                    }
                     if !extra_fields.is_empty() {
                         let fields = extra_fields.iter().map(|(field, column)| {
                             Ok((field.name().clone(), chart_value(column.as_ref(), index)?))
@@ -231,7 +241,7 @@ impl Source {
                         chart_bytes.extend_from_slice(&encoded);
                         flags |= CHART_FIELDS;
                     }
-                    output.push(flags);
+                    output.push(flags as u8);
                     emitted += 1;
                 }
                 if emitted == 0 { output.truncate(offset); }
@@ -280,6 +290,7 @@ struct Series<'a> {
     volumes: &'a dyn Array,
     clock_columns: [Option<&'a dyn Array>; 5],
     closed: [Option<&'a BooleanArray>; 3],
+    trade_bars: Option<&'a dyn Array>,
 }
 
 impl<'a> Series<'a> {
@@ -314,10 +325,15 @@ impl<'a> Series<'a> {
                     .ok_or_else(|| invalid("native Redis closure evidence must be boolean"))?);
             }
         }
-        Ok(Self { times, prices: [price(open)?, price(high)?, price(low)?, price(close)?], volumes, clock_columns, closed })
+        let trade_bars = optional(TRADE_BARS_FIELD).filter(|column| column.data_type() != &DataType::Null);
+        if trade_bars.is_some_and(|column| !matches!(column.data_type(), DataType::Utf8 | DataType::LargeUtf8)) {
+            return Err(invalid("Databento trade-bar evidence must be a string"));
+        }
+        Ok(Self { times, prices: [price(open)?, price(high)?, price(low)?, price(close)?],
+            volumes, clock_columns, closed, trade_bars })
     }
 
-    fn flags(&self, index: usize, close: i64) -> Result<u8> {
+    fn flags(&self, index: usize, close: i64) -> Result<u16> {
         let mut flags = 0;
         for (field, column) in self.clock_columns.iter().enumerate() {
             if let Some(column) = column.filter(|column| !column.is_null(index)) {
@@ -332,6 +348,13 @@ impl<'a> Series<'a> {
                 if !column.value(index) { return Err(invalid("native Redis payload contains an open bar")); }
                 flags |= flag;
             }
+        }
+        if let Some(column) = self.trade_bars.filter(|column| !column.is_null(index)) {
+            let value = chart_value(column, index)?;
+            if value.as_str() != Some(TRADE_BARS_VERSION) {
+                return Err(invalid("unknown Databento trade-bar evidence"));
+            }
+            flags |= DATABENTO_TRADE_BARS;
         }
         Ok(flags)
     }
