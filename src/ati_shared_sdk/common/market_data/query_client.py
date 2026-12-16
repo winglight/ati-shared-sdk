@@ -354,7 +354,9 @@ class StudioMarketDataQueryClient:
 
     async def supported_research_markets(self) -> list[dict[str, Any]]:
         """Advertise persisted datasets from the existing compact catalog only."""
-        response = await self._request("GET", "/internal/catalog/summary")
+        response = await self._request(
+            "GET", "/internal/catalog/summary", params={"view": "research_capabilities"},
+        )
         markets: dict[str, dict[str, set[str]]] = {}
         for item in response.get("coverage", []):
             if not isinstance(item, Mapping) or item.get("status") not in {"ready", "incomplete"}:
