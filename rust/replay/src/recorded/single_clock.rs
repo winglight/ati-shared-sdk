@@ -16,6 +16,7 @@ mod machine;
 pub(super) mod market_close;
 mod market_regime;
 mod multi_asset;
+mod named_features;
 mod next_open;
 pub(super) mod report;
 mod research_session;
@@ -38,6 +39,7 @@ mod technical;
 mod trend_guard;
 mod volatility_gate;
 mod volume_profile;
+mod windowed_computations;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -200,6 +202,10 @@ impl IndicatorKernel {
                 Ok(Self::RelativeVolume(technical::FullWindow::new(length("lookback",20)?))),
             "dmi" if allowed(&["length","smoothing"]) =>
                 Ok(Self::Dmi(technical::DirectionalMovement::new(length("length",14)?, length("smoothing",14)?))),
+            "adx" if allowed(&["length"]) => {
+                let length = length("length", 14)?;
+                Ok(Self::Dmi(technical::DirectionalMovement::new(length, length)))
+            }
             "atr" if allowed(&["length"]) => Ok(Self::Atr(Atr::new(length("length",14)?, width))),
             "ema" if allowed(&["length"]) => Ok(Self::Ema(Ema::new(length("length",20)?))),
             "rsi" if allowed(&["length"]) => Ok(Self::Rsi(Rsi::new(length("length",14)?))),
@@ -297,6 +303,8 @@ enum FeatureComputation {
     PineAtr(technical::PineAtr),
     Obv { kernel: technical::Obv, close: usize, volume: usize },
     Rolling { kernel: technical::RollingStatistic, input: usize },
+    InRangeRatio { kernel: windowed_computations::InRangeRatio, inputs: [usize; 3] },
+    SessionQuantile { kernel: windowed_computations::SessionQuantile, source: usize },
 }
 
 struct Computation {
@@ -555,6 +563,23 @@ impl Features {
                 }
                 (FeatureComputation::Obv { kernel: technical::Obv::default(),
                     close: slot(input("source")?)?, volume: slot(input("volume")?)? }, one_output()?)
+            } else if indicator && implementation == "rolling_in_range_ratio" {
+                if computation.inputs.len() != 3 || computation.outputs.len() != 3 {
+                    return Err(invalid("historical in-range ratio requires three inputs and outputs"));
+                }
+                let outputs = ["ratio", "matchCount", "sampleCount"].into_iter().map(|port| {
+                    computation.outputs.get(port).cloned().ok_or_else(|| invalid("missing historical in-range ratio output"))
+                }).collect::<Result<Vec<_>>>()?;
+                let inputs = [slot(input("source")?)?, slot(input("lowerBound")?)?, slot(input("upperBound")?)?];
+                let kernel = windowed_computations::InRangeRatio::new(serde_json::from_value(computation.parameters)?)?;
+                (FeatureComputation::InRangeRatio { kernel, inputs }, outputs)
+            } else if indicator && implementation == "session_time_quantile" {
+                if computation.inputs.len() != 2 || !raw_inputs(&["timestamp"]) {
+                    return Err(invalid("historical session quantile requires the original market timestamp"));
+                }
+                let source = slot(input("source")?)?;
+                let kernel = windowed_computations::SessionQuantile::new(serde_json::from_value(computation.parameters)?)?;
+                (FeatureComputation::SessionQuantile { kernel, source }, one_output()?)
             } else if indicator && let Some(kernel) = technical::RollingStatistic::compile(implementation, &computation.parameters)? {
                 if computation.inputs.len() != 1 {
                     return Err(invalid("rolling statistic requires one source"));
@@ -575,12 +600,13 @@ impl Features {
                 let kernel=cash_features::Kernel::compile(implementation,width,&computation.parameters)?;
                 (FeatureComputation::Cash(kernel),outputs)
             } else if indicator {
-                let (selectors, outputs): (Vec<_>, Vec<_>) = IndicatorKernel::ports(implementation).iter().enumerate()
+                let (mut selectors, outputs): (Vec<_>, Vec<_>) = IndicatorKernel::ports(implementation).iter().enumerate()
                     .filter_map(|(index, &name)| computation.outputs.get(name).map(|output| (index, output.clone()))).unzip();
                 if outputs.is_empty() || computation.outputs.len() != outputs.len() {
                     return Err(invalid("historical indicator output mapping is invalid"));
                 }
-                let source = if matches!(implementation,"atr" | "dmi") {
+                if implementation == "adx" { selectors[0] = 2; }
+                let source = if matches!(implementation,"atr" | "dmi" | "adx") {
                     if !matches!(computation.inputs.len(),3|4) || !raw_inputs(&["high","low","close"])
                         || computation.inputs.len() == 4 && !raw_inputs(&["timestamp"]) {
                         return Err(invalid("historical range indicator requires observed high, low and close"));
@@ -727,6 +753,17 @@ impl Features {
                 FeatureComputation::Rolling { kernel, input } => {
                     let value = match row[*input].as_scalar() { Scalar::Number(value) => Some(value), _ => None };
                     row.push(kernel.update(value).map_or(ScalarValue::Null, ScalarValue::Number));
+                }
+                FeatureComputation::InRangeRatio { kernel, inputs } => {
+                    let (matches, samples) = kernel.update(inputs.map(|slot| numeric(&row[slot])));
+                    row.extend([
+                        matches.map_or(ScalarValue::Null, |count| ScalarValue::Number(count as f64 / samples as f64)),
+                        matches.map_or(ScalarValue::Null, |count| ScalarValue::Integer(count as i64)),
+                        ScalarValue::Integer(samples as i64),
+                    ]);
+                }
+                FeatureComputation::SessionQuantile { kernel, source } => {
+                    row.push(kernel.update(bar.start, numeric(&row[*source]))?.map_or(ScalarValue::Null, ScalarValue::Number));
                 }
             }
             if let Some(condition) = &computation.condition {
@@ -900,6 +937,7 @@ pub(super) struct Program<'a> {
     width: i64,
     features: Features,
     additional_features: Vec<Features>,
+    named_features: Option<named_features::NamedFeatures<'a>>,
     anchor_width: usize,
     steps: Vec<FeatureStep<'a>>,
     names: Vec<String>,
@@ -1497,12 +1535,28 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
             return Err(invalid("unsupported alias of an existing historical branch"));
         }
     }
+    let feature_config = market_source.is_none().then(|| config(upstream, "feature.indicator_pack")).transpose()?;
+    let features = match feature_config {
+        Some(config) => Features::compile(config, width)?.for_node(upstream),
+        None => Features::compile(&json!({"version":"indicator_pack.v2"}), width)?,
+    };
+    let other_inputs = inputs.iter().filter(|(_, node)| **node != anchor_node).map(|(&alias, &node)| (alias, node));
+    let named_features = if other_inputs.clone().any(|(_, node)| graph.node_type(node) != "feature.indicator_pack") {
+        if !stages.is_empty() || graph.node_type(anchor_node) != "feature.indicator_pack" {
+            return Err(invalid("named historical feature graph requires a primary indicator anchor"));
+        }
+        let (branches, nodes) = named_features::NamedFeatures::compile(&graph, source_node, width,
+            anchor_node, &features.names, other_inputs)?;
+        for node in nodes {
+            if !counted.insert(node) { return Err(invalid("unsupported alias of a historical feature node")); }
+            extra_edges += graph.incoming(node).len();
+        }
+        Some(branches)
+    } else { None };
     let mut extras = Vec::new();
     let mut extra_packs = BTreeSet::new();
-    for (&alias, &node) in &inputs {
-        if alias == anchor || node == anchor_node {
-            continue;
-        }
+    for (alias, node) in inputs.iter().filter(|(_, node)| named_features.is_none() && **node != anchor_node)
+        .map(|(&alias, &node)| (alias, node)) {
         if !extra_packs.insert(node) || counted.contains(node) {
             return Err(invalid("unsupported shared branch in named historical feature inputs"));
         }
@@ -1552,11 +1606,6 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         return Err(invalid("unsupported single-clock historical workflow topology"));
     }
 
-    let feature_config = market_source.is_none().then(|| config(upstream, "feature.indicator_pack")).transpose()?;
-    let features = match feature_config {
-        Some(config) => Features::compile(config, width)?.for_node(upstream),
-        None => Features::compile(&json!({"version":"indicator_pack.v2"}), width)?,
-    };
     let mut names = features.names.clone();
     let mut steps = Vec::with_capacity(stages.len());
     let mut warmup = true;
@@ -1639,6 +1688,14 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         layouts.insert(alias.to_owned(),layout);
         additional_features.push(branch);
     }
+    if let Some(branches) = &named_features {
+        for (alias, branch) in branches.outputs() {
+            let mut layout = vec![String::new(); names.len()];
+            layout.extend_from_slice(branch);
+            names.extend(branch.iter().map(|field| format!("{alias}.{field}")));
+            layouts.insert(alias.to_owned(), layout);
+        }
+    }
     let variables = Value::Object(variables);
     let rules = decision_config.filter(|_| !scripted)
         .map(|config| DecisionRules::compile(config, &layouts, stateful, causal_availability, &variables)).transpose()?;
@@ -1663,7 +1720,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         }
         trend_guard::Guard::compile(workflow, guard, (symbol,timeframe))
     }).transpose()?;
-    let program = Program { symbol, timeframe, width, features, additional_features, anchor_width,
+    let program = Program { symbol, timeframe, width, features, additional_features, named_features, anchor_width,
         steps, names, rules, router, lifecycle, feedback, stateful, volatility_gate, trend_guard,
         #[cfg(feature = "studio-script")]
         coded_signal: scripted.then(|| {
@@ -1769,7 +1826,7 @@ fn compile_unconfigured_agent<'a>(
     // Studio's historical runners have no agent provider, so this node returns
     // HOLD for every bar. The trading service owns the configured provider.
     Ok(Program {
-        symbol, timeframe, width, features, additional_features: Vec::new(), anchor_width: names.len(),
+        symbol, timeframe, width, features, additional_features: Vec::new(), named_features: None, anchor_width: names.len(),
         steps: Vec::new(), names, rules: None, router: None, lifecycle: true, feedback: false,
         stateful: workflow["workflowConfig"]["evaluationMode"] == "stateful_bar",
         volatility_gate: None, trend_guard: None,
@@ -1817,8 +1874,9 @@ fn execute(
         let fingerprint = manifest.sources.get(timeframe)
             .ok_or_else(|| invalid("independent recorded ASOF timeframe is missing"))?;
         let width = timeframe_width(timeframe).expect("validated ASOF timeframe");
+        let context_end = program.context_end((symbol, timeframe), input_end);
         let rows = read(&fixture.join(format!("{timeframe}.arrow")), fingerprint, width,
-            (input_end + width).min(fingerprint.end_exclusive))?;
+            (context_end + width).min(fingerprint.end_exclusive))?;
         program.bind_context((symbol, timeframe), &Arc::from(rows));
     }
     let digest = format!("{:x}", Sha256::digest(manifest_bytes));
@@ -2027,6 +2085,7 @@ impl<'workflow> Program<'workflow> {
     fn retain_decision_row(&self, history: &mut VecDeque<(Bar, Vec<ScalarValue>)>, capacity: usize,
                            bar: Bar, row: Vec<ScalarValue>, warmup: bool) {
         if capacity > 0 && (!warmup || !self.stateful
+            || self.named_features.as_ref().is_some_and(named_features::NamedFeatures::has_machines)
             || matches!(self.steps.last(), Some(FeatureStep::Machine { warmup: true, .. })))
             && row.len() == self.names.len()
         {
@@ -2047,12 +2106,14 @@ impl<'workflow> Program<'workflow> {
             }
         }
         sources.extend(self.trend_guard.iter().flat_map(trend_guard::Guard::sources));
+        sources.extend(self.named_features.iter().flat_map(named_features::NamedFeatures::sources));
         sources
     }
 
     pub(super) fn context_end(&self, key: asof::Source<'_>, final_label: i64) -> i64 {
         let uses_distribution = self.steps.iter().any(|step| matches!(step,
-            FeatureStep::VolumeProfile(profile) if profile.source() == Some(key)));
+            FeatureStep::VolumeProfile(profile) if profile.source() == Some(key)))
+            || self.named_features.iter().flat_map(named_features::NamedFeatures::sources).any(|source| source == key);
         if uses_distribution {
             let width = timeframe_width(self.timeframe).expect("validated primary timeframe");
             let detail = timeframe_width(key.1).expect("validated detail timeframe");
@@ -2063,6 +2124,7 @@ impl<'workflow> Program<'workflow> {
 
     pub(super) fn requires_context(&self) -> bool {
         self.trend_guard.as_ref().is_some_and(|guard| guard.sources().next().is_some())
+            || self.named_features.iter().flat_map(named_features::NamedFeatures::sources).next().is_some()
             || self.steps.iter().any(|step| matches!(step, FeatureStep::AsOf(_) | FeatureStep::MultiAssetAlign(_))
             || matches!(step, FeatureStep::VolumeProfile(profile) if profile.source().is_some())
             || matches!(step, FeatureStep::MarketRegime(classifier) if classifier.sources().next().is_some()))
@@ -2074,6 +2136,7 @@ impl<'workflow> Program<'workflow> {
         for features in &mut self.additional_features {
             features.bind_cash(calendar)?;
         }
+        if let Some(branches) = &mut self.named_features { branches.bind_cash(calendar)?; }
         for step in &mut self.steps {
             match step {
                 FeatureStep::Transform {features,..} => features.bind_cash(calendar)?,
@@ -2089,6 +2152,7 @@ impl<'workflow> Program<'workflow> {
 
     pub(super) fn bind_context(&mut self, source: asof::Source<'_>, rows: &Arc<[Bar]>) {
         if let Some(guard) = &mut self.trend_guard { guard.bind_source(source, rows); }
+        if let Some(branches) = &mut self.named_features { branches.bind_source(source, rows); }
         for step in &mut self.steps {
             match step {
                 FeatureStep::AsOf(join) => join.bind_source(source, rows),
@@ -2105,6 +2169,7 @@ impl<'workflow> Program<'workflow> {
         for features in &mut self.additional_features {
             kernels.extend(features.directional_kernels());
         }
+        if let Some(branches) = &mut self.named_features { kernels.extend(branches.directional_kernels()); }
         for step in &mut self.steps {
             match step {
                 FeatureStep::Transform { features, .. } => kernels.extend(features.directional_kernels()),
@@ -2119,6 +2184,9 @@ impl<'workflow> Program<'workflow> {
         match self.steps.last() {
             Some(FeatureStep::Machine { warmup, .. }) if self.stateful => {
                 usize::from(scored > 0 || *warmup && input_index > 0)
+            }
+            _ if self.stateful && self.named_features.as_ref().is_some_and(named_features::NamedFeatures::has_machines) => {
+                usize::from(scored > 0 || input_index > 0)
             }
             _ if self.stateful => 0,
             _ => input_index,
@@ -2175,6 +2243,9 @@ impl<'workflow> Program<'workflow> {
             for branch in &mut self.additional_features {
                 row.extend(branch.step(bar, clock, index)?);
             }
+        }
+        if let Some(branches) = &mut self.named_features {
+            row = branches.append_rows(row, bar, clock, index, trace, &mut transitions)?;
         }
         if let Some(rules) = &self.rules { rules.materialize_groups(&mut row)?; }
         Ok((row, transitions))
@@ -2623,6 +2694,7 @@ impl<'workflow> Program<'workflow> {
         for features in &self.additional_features {
             features.emit_computations(&mut capture)?;
         }
+        if let Some(branches) = &self.named_features { branches.emit_computations(&mut capture)?; }
         if self.stateful {
             let mut observed = 0;
             let mut truncated = false;
