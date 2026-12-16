@@ -10,6 +10,25 @@ from ati_shared_sdk.common.market_data.preparation_progress import (
 from ati_shared_sdk.common.market_data.query_client import StudioMarketDataQueryClient
 
 
+@pytest.mark.asyncio
+async def test_research_market_discovery_requests_the_compact_catalog(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    client = StudioMarketDataQueryClient(service_secret="fixture")
+    request = AsyncMock(return_value={"coverage": [{
+        "instrumentId": "future.MNQ", "symbol": "MNQ", "timeframe": "1m",
+        "status": "ready", "rowCount": 10,
+    }]})
+    monkeypatch.setattr(client, "_request", request)
+
+    assert await client.supported_research_markets() == [
+        {"assetClass": "future", "symbols": ["MNQ"], "timeframes": ["1m"]},
+    ]
+    request.assert_awaited_once_with(
+        "GET", "/internal/catalog/summary", params={"view": "research_capabilities"},
+    )
+
+
 def test_owner_cache_hit_never_reuses_old_materialization_io_counters():
     chunk = {"datasetKey":"SPY|1m","cacheHit":True,"metadata":{
         "sourceIdentityPinned":True,"scannedRows":500,"decodedRows":500}}
