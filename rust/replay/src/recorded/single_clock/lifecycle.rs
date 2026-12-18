@@ -2314,6 +2314,20 @@ impl<'a> Ledger<'a> {
         let mut open = self.open_observed_bar(Bar {
             high:open_price, low:open_price, close:open_price, volume:0.0, ..minute
         }, None, previous_atr)?;
+        if open.filled && let Some((account, lot)) = self.account.as_mut().zip(self.lot.as_ref()) {
+            // The first real execution minute can settle the position before
+            // the parent decision bar closes. Retain that minute's exposure
+            // before arbitration, with the adverse mark bounded by the stop.
+            let clock = Clock::new(Bar {source_flags:minute.source_flags | super::super::EXPLICIT_END, ..minute});
+            let adverse = lot.adverse_price(minute);
+            let price = lot.stop.map_or(adverse, |stop| if lot.side == Side::Long {
+                adverse.max(stop)
+            } else {
+                adverse.min(stop)
+            });
+            let equity = lot.mark(self.cash, price, self.terms.point_value);
+            account.observe_matched_fill(&clock, lot.observation(self.terms.point_value), self.cash, equity)?;
+        }
         for time in (decision.start..decision.end).step_by(60) {
             if self.lot.is_none() { break; }
             self.match_minute(&mut open.events, minute_at(time)?)?;
@@ -2876,7 +2890,7 @@ impl<'a> Ledger<'a> {
                     .map_or(lot.adverse_price(bar), |fill| fill.raw_price);
                 lot.mark(self.cash, price, self.terms.point_value)
             });
-            let first_post_fill = filled_on_open && self.lot.is_some();
+            let first_post_fill = !self.minute_matching && filled_on_open && self.lot.is_some();
             self.account_phase(&mut result, clock, bar, bar, equity, false, first_post_fill, has_entry)?;
         }
         let model_at_close = self.projected_model && at_close;
@@ -3627,6 +3641,8 @@ mod tests {
             ledger.minute_matching = true;
             ledger.entry_geometry = true;
             ledger.flatten_at_end = false;
+            ledger.account = Some(Account::new(execution.initial_cash));
+            ledger.execution = Some(ReportExecution::new(execution.initial_cash));
             let open = ledger.open_minute_matched_bar(decision, &bars, None).unwrap();
             let entry = SourceSignal {
                 row:json!({"action":"BUY","symbol":"MNQ","quantity":1,"entryPrice":decision.close,"referenceLevels":{"structureStop":98.0},
@@ -3646,6 +3662,14 @@ mod tests {
             assert_eq!(trade["exitPrice"],price);
             assert_eq!(trade["exitReason"],reason);
             assert_eq!(DateTime::parse_from_rfc3339(trade["exitTime"].as_str().unwrap()).unwrap().timestamp(), time);
+            let receipt = result.observations.unwrap();
+            assert_eq!(receipt.advance_count, 5);
+            let first_exposure = receipt.steps.iter().position(|(_, step)| {
+                matches!(step, Step::Advance {row} if row["phase"] == "post_fill_account_observation"
+                    && row["eventTime"] == utc_clock(minute.end).replace('T', " "))
+            }).unwrap();
+            let settlement = receipt.steps.iter().position(|(_, step)| matches!(step, Step::Settlement {..})).unwrap();
+            assert!(first_exposure < settlement);
         }
     }
 

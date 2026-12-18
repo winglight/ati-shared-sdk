@@ -125,7 +125,8 @@ impl Audit {
         let decision_delay = if daily_clock || closed_entry_clock { 0 } else { input.spec.primary_bar_seconds };
         let final_decision = input.facts.execution.last_bar + if daily_clock { 0 } else { input.spec.primary_bar_seconds };
         let capacity = !request["execution"]["entryCapacitySpec"].is_null();
-        require(receipt.advance_count == 2 * bars || capacity && receipt.advance_count >= 2 * bars,
+        let matched_fills = if geometry["matchingTimeframe"] == "1m" { input.facts.execution.entries.len() } else { 0 };
+        require(receipt.advance_count == 2 * bars + matched_fills || capacity && receipt.advance_count >= 2 * bars,
             "account observations fail bar coverage")?;
         let (risk_spec, non_entry, account_config) = match &input.replay {
             ReportReplay::MarketMomentum { .. } => (None, 0, None),
