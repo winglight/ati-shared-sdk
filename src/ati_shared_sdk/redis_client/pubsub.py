@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -179,28 +178,24 @@ class PubSubChannel:
     async def subscribe(self, channel: str):
         """Subscribe to a channel and return the Redis PubSub object."""
 
-        loop = asyncio.get_running_loop()
+        return await self._subscribe_channels([channel], asyncio.get_running_loop())
+
+    async def _subscribe_channels(self, channels: Sequence[str], loop: asyncio.AbstractEventLoop):
         client = await self._manager.get_pubsub_client()
-        pubsub = client.pubsub()
+        pubsub = None
         try:
-            if _is_pattern_channel(channel):
-                await pubsub.psubscribe(channel)
-                LOGGER.debug("Subscribed to pattern channel %s", channel)
-            else:
-                await pubsub.subscribe(channel)
-                LOGGER.debug("Subscribed to channel %s", channel)
-        except Exception:
-            try:
-                close = getattr(pubsub, "close", None)
-                if close is not None:
-                    result = close()
-                    if asyncio.iscoroutine(result):
-                        await result
-            except Exception:  # pragma: no cover - defensive cleanup
-                LOGGER.exception("Failed to close pubsub after subscribe failure")
-            finally:
-                with contextlib.suppress(Exception):
-                    await self._manager.close_pubsub_client(loop=loop)
+            pubsub = client.pubsub()
+            for channel in channels:
+                if _is_pattern_channel(channel):
+                    await pubsub.psubscribe(channel)
+                    LOGGER.debug("Subscribed to pattern channel %s", channel)
+                else:
+                    await pubsub.subscribe(channel)
+                    LOGGER.debug("Subscribed to channel %s", channel)
+        except BaseException:
+            # The caller owns a pool reference even when SUBSCRIBE is canceled
+            # before the listener can take ownership of the connection.
+            await self._safe_close_pubsub(pubsub, loop)
             raise
         return pubsub
 
@@ -215,36 +210,21 @@ class PubSubChannel:
             raise ValueError("At least one channel is required for pubsub listen")
 
         loop = asyncio.get_running_loop()
-
-        if len(channels) == 1:
-            pubsub = await self.subscribe(channels[0])
-        else:
-            client = await self._manager.get_pubsub_client()
-            pubsub = client.pubsub()
-            try:
-                for entry in channels:
-                    if _is_pattern_channel(entry):
-                        await pubsub.psubscribe(entry)
-                        LOGGER.debug("Subscribed to pattern channel %s", entry)
-                    else:
-                        await pubsub.subscribe(entry)
-                        LOGGER.debug("Subscribed to channel %s", entry)
-            except Exception:
-                try:
-                    close = getattr(pubsub, "close", None)
-                    if close is not None:
-                        result = close()
-                        if asyncio.iscoroutine(result):
-                            await result
-                except Exception:  # pragma: no cover - defensive cleanup
-                    LOGGER.exception("Failed to close pubsub after subscribe failure")
-                finally:
-                    with contextlib.suppress(Exception):
-                        await self._manager.close_pubsub_client(loop=loop)
-                raise
+        pubsub = await self._subscribe_channels(channels, loop)
 
         cleanup_called = False
         cleanup_lock = asyncio.Lock()
+
+        async def _release_current() -> None:
+            nonlocal pubsub
+            current, pubsub = pubsub, None
+            if current is None:
+                return
+            try:
+                for entry in channels:
+                    await self._safe_unsubscribe(current, entry, pattern=_is_pattern_channel(entry))
+            finally:
+                await self._safe_close_pubsub(current, loop)
 
         async def _cleanup() -> None:
             nonlocal cleanup_called
@@ -252,23 +232,7 @@ class PubSubChannel:
                 if cleanup_called:
                     return
                 cleanup_called = True
-            if len(channels) == 1:
-                await self._safe_unsubscribe(
-                    pubsub,
-                    channels[0],
-                    pattern=_is_pattern_channel(channels[0]),
-                    loop=loop,
-                )
-                return
-            for entry in channels:
-                await self._safe_unsubscribe(
-                    pubsub,
-                    entry,
-                    pattern=_is_pattern_channel(entry),
-                    loop=loop,
-                    close=False,
-                )
-            await self._safe_close_pubsub(pubsub, loop)
+            await _release_current()
 
         async def _start_heartbeat(current_pubsub: Any) -> asyncio.Task[None] | None:
             interval = self._heartbeat_interval
@@ -289,10 +253,8 @@ class PubSubChannel:
                                 channels,
                                 exc,
                             )
-                            # Force close the pubsub connection to unblock the main listener loop
-                            # Use a task to avoid blocking the heartbeat loop (though it is exiting)
-                            # or simply await it if possible. _safe_close_pubsub is robust.
-                            await self._safe_close_pubsub(current_pubsub, loop)
+                            # Unblock the listener without releasing its shared pool reference.
+                            await self._safe_close_pubsub(current_pubsub, loop, release_client=False)
                             return
                 except asyncio.CancelledError:
                     raise
@@ -303,15 +265,13 @@ class PubSubChannel:
             if task is None:
                 return
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await asyncio.gather(task, return_exceptions=True)
 
         async def _generator() -> AsyncIterator[Any]:
             # Ensure assignments update the outer-scoped variable rather than
             # creating a new local, preventing UnboundLocalError when we
             # re-create the pubsub on reconnect.
             nonlocal pubsub
-            listener = pubsub.listen()
             if redis_exceptions is not None:  # pragma: no branch - small tuple creation
                 timeout_errors = (
                     asyncio.TimeoutError,
@@ -327,9 +287,12 @@ class PubSubChannel:
             # Small pause used to avoid tight retry loops in adverse conditions.
             retry_pause = 0.25
 
-            heartbeat_task = await _start_heartbeat(pubsub)
-
+            heartbeat_task = None
             try:
+                if cleanup_called:
+                    return
+                listener = pubsub.listen()
+                heartbeat_task = await _start_heartbeat(pubsub)
                 while True:
                     try:
                         async for message in listener:
@@ -392,33 +355,17 @@ class PubSubChannel:
                                 channels,
                                 exc,
                             )
-                            try:
-                                await _cancel_heartbeat(heartbeat_task)
-                                if len(channels) == 1:
-                                    await self._safe_unsubscribe(
-                                        pubsub,
-                                        channels[0],
-                                        pattern=_is_pattern_channel(channels[0]),
-                                        loop=loop,
-                                    )
-                                else:
-                                    for entry in channels:
-                                        await self._safe_unsubscribe(
-                                            pubsub,
-                                            entry,
-                                            pattern=_is_pattern_channel(entry),
-                                            loop=loop,
-                                            close=False,
-                                        )
-                                    await self._safe_close_pubsub(pubsub, loop)
-                            except Exception:
-                                pass
-                            ok = await self._manager.ensure_connected(
-                                attempts=self._reconnect_attempts,
-                                initial_delay=self._reconnect_initial_delay,
-                                max_delay=self._reconnect_max_delay,
-                            )
-                            if not ok:
+                            await _cancel_heartbeat(heartbeat_task)
+                            heartbeat_task = None
+                            await _release_current()
+                            while not cleanup_called:
+                                ok = await self._manager.ensure_connected(
+                                    attempts=self._reconnect_attempts,
+                                    initial_delay=self._reconnect_initial_delay,
+                                    max_delay=self._reconnect_max_delay,
+                                )
+                                if ok:
+                                    break
                                 LOGGER.critical(
                                     "Redis connectivity unrecoverable during listen on %s",
                                     channels,
@@ -433,24 +380,21 @@ class PubSubChannel:
                                 await asyncio.sleep(
                                     max(retry_pause, self._reconnect_max_delay)
                                 )
-                                continue
-                            if len(channels) == 1:
-                                pubsub = await self.subscribe(channels[0])
-                            else:
-                                client = await self._manager.get_pubsub_client()
-                                pubsub = client.pubsub()
-                                for entry in channels:
-                                    if _is_pattern_channel(entry):
-                                        await pubsub.psubscribe(entry)
-                                    else:
-                                        await pubsub.subscribe(entry)
+                            if cleanup_called:
+                                return
+                            pubsub = await self._subscribe_channels(channels, loop)
+                            if cleanup_called:
+                                await _release_current()
+                                return
                             listener = pubsub.listen()
                             heartbeat_task = await _start_heartbeat(pubsub)
                             await asyncio.sleep(retry_pause)
                             continue
             finally:
-                await _cancel_heartbeat(heartbeat_task)
-                await _cleanup()
+                try:
+                    await _cancel_heartbeat(heartbeat_task)
+                finally:
+                    await _cleanup()
 
         return PubSubListener(
             _generator(),
@@ -463,6 +407,8 @@ class PubSubChannel:
         self,
         pubsub: Any,
         loop: asyncio.AbstractEventLoop,
+        *,
+        release_client: bool = True,
     ) -> None:
         try:
             close = getattr(pubsub, "close", None)
@@ -473,10 +419,11 @@ class PubSubChannel:
         except Exception:  # pragma: no cover - defensive cleanup
             LOGGER.exception("Failed to close pubsub")
         finally:
-            try:
-                await self._manager.close_pubsub_client(loop=loop)
-            except Exception:  # pragma: no cover - defensive cleanup
-                LOGGER.exception("Failed to release Redis pubsub client")
+            if release_client:
+                try:
+                    await self._manager.close_pubsub_client(loop=loop)
+                except Exception:  # pragma: no cover - defensive cleanup
+                    LOGGER.exception("Failed to release Redis pubsub client")
 
     async def _safe_unsubscribe(
         self,
@@ -484,8 +431,6 @@ class PubSubChannel:
         channel: str,
         *,
         pattern: bool,
-        loop: asyncio.AbstractEventLoop,
-        close: bool = True,
     ) -> None:
         try:
             if pattern:
@@ -507,5 +452,3 @@ class PubSubChannel:
                 )
             else:
                 LOGGER.exception("Failed to unsubscribe from channel %s", channel)
-        if close:
-            await self._safe_close_pubsub(pubsub, loop)

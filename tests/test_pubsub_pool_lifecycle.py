@@ -1,8 +1,10 @@
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
 from ati_shared_sdk.redis_client.manager import RedisClientManager
+from ati_shared_sdk.redis_client.pubsub import PubSubChannel
 from ati_shared_sdk.redis_client.settings import RedisSettings
 
 
@@ -18,6 +20,96 @@ class Client:
 
     async def close(self):
         self.closed = True
+
+
+class Subscriber:
+    def __init__(self, *, blocked=None, disconnected=False, rejected=False):
+        self.blocked = blocked
+        self.disconnected = disconnected
+        self.rejected = rejected
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.closed = 0
+        self.subscribed = []
+
+    async def subscribe(self, channel):
+        if channel == self.blocked:
+            self.started.set()
+            await self.release.wait()
+            if self.rejected:
+                raise ValueError('subscription refused')
+        self.subscribed.append(channel)
+
+    psubscribe = subscribe
+
+    async def unsubscribe(self, _channel):
+        pass
+
+    punsubscribe = unsubscribe
+
+    async def listen(self):
+        if self.disconnected:
+            raise ConnectionError('stream disconnected')
+        yield {'type': 'message', 'data': b'{"value":1}'}
+
+    async def close(self):
+        self.closed += 1
+
+
+def listener_pool(*subscribers):
+    native = Client()
+    native.pubsub = iter(subscribers).__next__
+    manager = RedisClientManager(RedisSettings(), client_factory=lambda _: native)
+    return manager, native, PubSubChannel(manager, heartbeat_interval=0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('channels', ['bar.*', ['quotes', 'bar.*']])
+async def test_cancelled_listener_setup_releases_partial_subscription(channels):
+    subscriber = Subscriber(blocked='bar.*')
+    manager, native, channel = listener_pool(subscriber)
+    task = asyncio.create_task(channel.listen(channels))
+    await asyncio.wait_for(subscriber.started.wait(), 1)
+    assert subscriber.subscribed == (['quotes'] if not isinstance(channels, str) else [])
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    state = manager._pubsub_states[asyncio.get_running_loop()]
+    assert state.ref_count == 0 and state.client is None
+    assert native.closed and subscriber.closed == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('channels', ['bar.*', ['quotes', 'bar.*']])
+@pytest.mark.parametrize('reject', [False, True])
+async def test_failed_reconnect_preserves_another_listener_pool_reference(channels, reject):
+    healthy, disconnected = Subscriber(), Subscriber(disconnected=True)
+    reconnect = Subscriber(blocked='bar.*', rejected=reject)
+    manager, native, channel = listener_pool(healthy, disconnected, reconnect)
+    manager.ensure_connected = AsyncMock(return_value=True)
+    unaffected = await channel.listen('other')
+    replaced = await channel.listen(channels)
+    try:
+        task = asyncio.create_task(anext(replaced))
+        await asyncio.wait_for(reconnect.started.wait(), 1)
+        if reject:
+            reconnect.release.set()
+            with pytest.raises(ValueError, match='subscription refused'):
+                await task
+        else:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await replaced.aclose()
+        manager.ensure_connected.assert_awaited_once()
+        state = manager._pubsub_states[asyncio.get_running_loop()]
+        assert state.ref_count == 1 and state.client is native
+        assert disconnected.closed == reconnect.closed == 1
+        assert not native.closed and healthy.closed == 0
+        assert await anext(unaffected) == {'value': 1}
+    finally:
+        await unaffected.aclose()
+    assert native.closed and healthy.closed == 1
 
 
 @pytest.mark.asyncio
