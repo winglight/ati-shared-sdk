@@ -56,7 +56,8 @@ impl ExitPreview {
             };
             let lot = Lot { entry:bar.start,entry_raw:price,entry_price:price,quantity,initial_quantity:quantity,side,
                 initial_stop:None,initial_risk:None,initial_atr:ledger.current_atr(),stop:None,target:None,watermark:price,
-                trailing_updated_stop:false,protection:None,triggered_partials:Default::default(),mae:0.0,mfe:0.0,bars:0,order,index,
+                trailing_updated_stop:false,opening_range_trail_active:false,protection:None,
+                triggered_partials:Default::default(),mae:0.0,mfe:0.0,bars:0,order,index,
                 regular_hours:false,model_exit:None };
             let mut position = Position {lot, high:bar.high, low:bar.low, stop_rule:None};
             if position.evaluate(ledger, bar, &sources, &mut self.events)?.is_none() {

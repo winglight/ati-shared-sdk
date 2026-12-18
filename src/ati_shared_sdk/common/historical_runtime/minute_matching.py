@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from datetime import timedelta
 import math
 
-from ..order_lifecycle import _next_open_clock, historical_bar_close_time
+from ..order_lifecycle import historical_bar_close_time
 from ..risk_ee_spec import resolve_ee_rule_semantic
 from ..session_risk import session_utc
 from ..strategy_execution import validate_strategy_entry_geometry_ee
@@ -78,20 +78,3 @@ class MinuteMatching:
         while start < end:
             yield self.bar(start)
             start += _MINUTE
-
-    @staticmethod
-    def bind_signal(owner, signal, close):
-        if signal is None:
-            return None
-        if "_backtestCandidates" in signal:
-            primary = {key: value for key, value in signal.items() if key != "_backtestCandidates"}
-            return {**MinuteMatching.bind_signal(owner, primary, close), "_backtestCandidates": [
-                MinuteMatching.bind_signal(owner, candidate, close) for candidate in signal["_backtestCandidates"]
-            ]}
-        if not owner._is_entry_signal(signal) or str(signal.get("orderType") or "MKT").upper() not in {"MKT", "MARKET"}:
-            raise ValueError("minute_matching_only_supports_market_entries_and_standing_protection")
-        contract, expected = _next_open_clock(signal, close)
-        if contract is not None and (contract != "exact_next_open.v1" or expected != close.timestamp()):
-            raise ValueError("minute_matching_next_open_conflicts_with_decision_close")
-        return {**signal, "timestamp": close.isoformat(), "metadata": {**(signal.get("metadata") or {}),
-            "nextBarOpenContract": "exact_next_open.v1", "expectedNextBarOpenEpoch": close.timestamp()}}

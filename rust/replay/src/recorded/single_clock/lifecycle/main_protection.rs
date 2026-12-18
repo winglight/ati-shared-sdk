@@ -225,7 +225,8 @@ mod tests {
         let mut lot = Lot {
             entry:0, entry_raw:100.0, entry_price:100.0, quantity:1.0, initial_quantity:1.0, side:Side::Long,
             initial_stop:Some(90.0), initial_risk:Some(10.0), initial_atr:Some(2.0), stop:Some(90.0), target:None,
-            watermark:106.0, trailing_updated_stop:false, protection:None, triggered_partials:BTreeSet::new(),
+            watermark:106.0, trailing_updated_stop:false, opening_range_trail_active:false,
+            protection:None, triggered_partials:BTreeSet::new(),
             mae:0.0, mfe:0.0, bars:1, order, index:0, regular_hours:true, model_exit:None,
         };
         let bar = Bar { start:0, end:300, open:100.0, high:106.0, low:99.0, close:104.0,

@@ -8,6 +8,7 @@ from ati_shared_sdk.common.ee_engine import EEContext
 from ati_shared_sdk.common.order_lifecycle import PendingEntryOrder, PendingExitOrder
 from ati_shared_sdk.common.prop_evaluation import AccountRuleState
 from ati_shared_sdk.common.filled_entry_budget import FilledEntryBudget
+from ati_shared_sdk.common.source_execution_contract import PineAtrState
 
 
 @dataclass
@@ -29,6 +30,7 @@ class _OpenPosition:
     owner_route_key: str | None = None
     entry_route_episode_id: str | None = None
     entry_producer_node_id: str | None = None
+    opening_range_trail_active: bool = False
 
 
 @dataclass
@@ -42,6 +44,7 @@ class _ReplaySession:
     # Completed previous chunk bar; next-bar-open fills must not lose its ATR.
     previous_bar_ee_atr: float | None = None
     minute_matching_previous_close: datetime | None = None
+    opening_range_atr: PineAtrState | None = None
     daily_clock_previous: dict[str, Any] | None = None
     processed_bars: int = 0
     account_rule_state: AccountRuleState | None = None
@@ -78,8 +81,11 @@ class _ReplaySession:
         from dataclasses import fields
 
         # Preserve legacy checkpoints: the opt-in daily owner state was absent.
-        if isinstance(checkpoint.get("state"), dict) and "daily_clock_previous" not in checkpoint["state"]:
-            checkpoint = {**checkpoint, "state": {**checkpoint["state"], "daily_clock_previous": None}}
+        if isinstance(checkpoint.get("state"), dict):
+            state = {name: None for name in (
+                "daily_clock_previous", "minute_matching_previous_close", "opening_range_atr"
+            )}
+            checkpoint = {**checkpoint, "state": {**state, **checkpoint["state"]}}
         source = checkpoint.get("sourceSessionEntryBudget")
         execution = checkpoint.get("sourceExecution")
         if (

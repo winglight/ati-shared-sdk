@@ -14,22 +14,49 @@ from datetime import datetime, UTC
 from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
 
 
+class OpeningRangeProtection(BaseModel):
+    """Historical range-anchored bracket and close-confirmed ATR ratchet."""
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    highReference: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    lowReference: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    targetBelowRangePoints: float = Field(gt=0)
+    targetRangeMultiple: float = Field(gt=0)
+    activationProfitPoints: float = Field(gt=0)
+    atrPeriod: int = Field(ge=1, le=1000)
+    atrMultiple: float = Field(gt=0)
+
+    @model_validator(mode="after")
+    def distinct_references(self):
+        if self.highReference == self.lowReference:
+            raise ValueError("opening_range_protection_requires_distinct_references")
+        return self
+
+
 class StrategyEntryGeometry(BaseModel):
     """Opt-in source geometry; never an account Risk or live execution rule."""
     model_config = ConfigDict(extra="forbid", strict=True)
     schemaVersion: Literal["strategy-entry-geometry.v1"]
     invalidGeometryPolicy: Literal["skip_before_fill"]
     matchingTimeframe: Literal["1m"] | None = None
+    openingRangeProtection: OpeningRangeProtection | None = None
+
+    @model_validator(mode="after")
+    def distinct_execution_contracts(self):
+        if self.matchingTimeframe is not None and self.openingRangeProtection is not None:
+            raise ValueError("opening_range_protection_requires_its_own_decision_clock")
+        return self
 
     @model_serializer(mode="wrap")
     def preserve_legacy_geometry(self, handler):
         value = handler(self)
         if self.matchingTimeframe is None:
             value.pop("matchingTimeframe", None)
+        if self.openingRangeProtection is None:
+            value.pop("openingRangeProtection", None)
         return value
 
 
-def validate_strategy_entry_geometry_ee(spec):
+def validate_strategy_entry_geometry_ee(spec, geometry=None):
     """Validate effective ExitEngineSpec or canonical source EE (model/dict).
 
     Return the unique supported stop/target rules. No alternative active
@@ -62,15 +89,18 @@ def validate_strategy_entry_geometry_ee(spec):
     target = [rule for layer, rule in rules if layer == "profit" and semantic(rule) in {
         "take_profit.reference_price", "take_profit.rr",
     }]
-    if len(stop) != 1 or len(target) != 1:
+    opening_range = geometry is not None and geometry.openingRangeProtection is not None
+    if len(stop) != 1 or len(target) != (0 if opening_range else 1):
         raise ValueError("strategy_entry_geometry_requires_unique_reference_rules")
-    if len(rules) != 2:
+    if len(rules) != len(stop) + len(target):
         raise ValueError("strategy_entry_geometry_competing_rules")
     first_stop = next(rule for layer, rule in all_rules
                       if layer == "risk" and semantic(rule) == "hard_stop.reference_price")
     if first_stop is not stop[0]:
         raise ValueError("strategy_entry_geometry_conflicting_stop_reference")
-    if semantic(target[0]) == "take_profit.reference_price":
+    if opening_range:
+        reference_rules = ((stop[0], "structureExtreme"),)
+    elif semantic(target[0]) == "take_profit.reference_price":
         reference_rules = ((stop[0], "structureExtreme"), (target[0], None))
     else:
         rr = get(params(target[0]), "rr")
@@ -94,7 +124,30 @@ def validate_strategy_entry_geometry_ee(spec):
         valid = False
     if not valid or (offset > 0 and tick <= 0):
         raise ValueError("strategy_entry_geometry_invalid_stop_offset")
-    return stop[0], target[0]
+    if opening_range and offset != 0:
+        raise ValueError("opening_range_protection_requires_opposite_range_stop")
+    return stop[0], target[0] if target else None
+
+
+def opening_range_protection_for_request(request):
+    """Bind only the single-position, one-minute historical clock."""
+    execution = request.execution
+    geometry = getattr(execution, "strategyEntryGeometry", None)
+    policy = getattr(geometry, "openingRangeProtection", None)
+    if policy is None:
+        return None
+    if (len(request.symbols) != 1 or request.timeframe != "1m"
+            or execution.fill_model.type != "next_bar_open"
+            or getattr(execution.fill_model, "sameOpenReentry", False)
+            or any(getattr(execution, key, None) for key in (
+                "allow_pyramiding", "allowPyramiding", "sharedAccountReplay", "entryCapacitySpec",
+                "dailyExecutionClock", "strategyNextOpenSchedule", "sourceExecutionContract", "cashSessionHold",
+                "max_holding_bars",
+            )) or any(getattr(request, key, None) for key in (
+                "unified_runtime_shadow", "ml_decision_overlay", "ml_signal_score_overlay", "ml_target_position_overlay",
+            ))):
+        raise ValueError("opening_range_protection_requires_single_1m_next_open")
+    return policy
 
 
 class StrategyEntryPriceBounds(BaseModel):

@@ -111,7 +111,9 @@ def validate(workflow, execution, instrument, symbol, timeframe):
     effective_ee = resolve_historical_exit(model)
     if validated_execution.strategyEntryGeometry is not None:
         from ati_shared_sdk.common.strategy_execution import validate_strategy_entry_geometry_ee
-        validate_strategy_entry_geometry_ee(effective_ee)
+        if validated_execution.strategyEntryGeometry.openingRangeProtection is not None and timeframe != "1m":
+            raise ValueError("opening_range_protection_requires_single_1m_next_open")
+        validate_strategy_entry_geometry_ee(effective_ee, validated_execution.strategyEntryGeometry)
     if any(issue.severity=='error' for issue in StrategyStudioWorkflowEngine().validate(model)):
         raise ValueError('invalid_workflow')
     return model
