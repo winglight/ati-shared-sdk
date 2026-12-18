@@ -142,9 +142,10 @@ def capability(workflow, execution):
         }
         if set(execution) - allowed_execution:
             raise ValueError("unsupported_execution_field")
+        geometry = None
         if execution.get("strategyEntryGeometry") is not None:
             from ati_shared_sdk.common.strategy_execution import StrategyEntryGeometry
-            StrategyEntryGeometry.model_validate(execution["strategyEntryGeometry"])
+            geometry = StrategyEntryGeometry.model_validate(execution["strategyEntryGeometry"])
         if "allowPyramiding" in execution and execution["allowPyramiding"] is not False:
             raise ValueError("unsupported_pyramiding")
         slippage = execution.get("slippageModel", {})
@@ -262,9 +263,11 @@ def capability(workflow, execution):
         if execution.get("feeProfileId"):
             resolve_fee_profile(execution["feeProfileId"])
         effective_ee = compile_strategy_v3_exit(workflow.runtime_specs.ee_spec, timeframe=timeframe)
-        if execution.get("strategyEntryGeometry") is not None:
+        if geometry is not None:
             from ati_shared_sdk.common.strategy_execution import validate_strategy_entry_geometry_ee
-            validate_strategy_entry_geometry_ee(effective_ee)
+            if geometry.openingRangeProtection is not None and timeframe != "1m":
+                raise ValueError("opening_range_protection_requires_single_1m_next_open")
+            validate_strategy_entry_geometry_ee(effective_ee, geometry)
         engine = StrategyStudioWorkflowEngine()
         issues = engine.validate(workflow)
         if any(getattr(i, "severity", None) == "error" for i in issues):

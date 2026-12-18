@@ -47,6 +47,8 @@ pub(in crate::recorded) struct Plan {
     #[serde(skip)]
     pub(in crate::recorded) minute_matching: bool,
     #[serde(skip)]
+    pub(super) opening_range: Option<super::opening_range::Protection>,
+    #[serde(skip)]
     pub(super) same_open_reentry: bool,
     #[serde(skip)]
     pub(super) entry_capacity: Option<super::lifecycle::capacity::CapacitySpec>,
@@ -154,7 +156,8 @@ impl Plan {
             cash_feature_calendar:cash_feature_calendar.map(super::cash_features::Calendar::compile).transpose()?,
             exposure_limits: HardLimits::default(), session_policy: None,
             entry_price_bounds: None,
-            entry_geometry: false, minute_matching: false, same_open_reentry: false, entry_capacity: None, cash_session,
+            entry_geometry: false, minute_matching: false, opening_range: None,
+            same_open_reentry: false, entry_capacity: None, cash_session,
             next_open_schedule: None, daily_clock_owner, observed_bar_day_policy_hash,
             fixed_risk_calendar, entry_day_calendars, entry_budget: None, market_close_clocks,
         }.validate(true, admission, source)
@@ -300,7 +303,10 @@ impl Plan {
         let geometry = &execution["strategyEntryGeometry"];
         let entry_geometry = !geometry.is_null();
         let minute_matching = geometry["matchingTimeframe"] == "1m";
-        let geometry_contract = if minute_matching {
+        let opening_range = super::opening_range::Protection::compile(&geometry["openingRangeProtection"])?;
+        let geometry_contract = if let Some(range) = geometry.get("openingRangeProtection").filter(|_| opening_range.is_some()) {
+            json!({"schemaVersion":"strategy-entry-geometry.v1","invalidGeometryPolicy":"skip_before_fill","openingRangeProtection":range})
+        } else if minute_matching {
             json!({"schemaVersion":"strategy-entry-geometry.v1","invalidGeometryPolicy":"skip_before_fill","matchingTimeframe":"1m"})
         } else {
             json!({"schemaVersion":"strategy-entry-geometry.v1","invalidGeometryPolicy":"skip_before_fill"})
@@ -546,6 +552,15 @@ impl Plan {
                 .into_iter().any(|key| !request[key].is_null())) {
             return Err(invalid("minute_matching_requires_single_5m_next_open_with_exact_session_close"));
         }
+        if opening_range.is_some() && (timeframe != "1m" || account_rules.is_some() || entry_capacity.is_some()
+            || same_open_reentry || plan.daily_clock_owner.is_some() || source.is_some() || plan.cash_session.is_some()
+            || next_open_schedule.is_some() || max_holding_bars != 0 || perpetual_replay.is_some()
+            || execution["allowPyramiding"] == true || execution["sharedAccountReplay"] == true
+            || request["candidateLedgerCapture"]["enabled"] == true
+            || ["unifiedRuntimeShadow", "mlDecisionOverlay", "mlSignalScoreOverlay", "mlTargetPositionOverlay"]
+                .into_iter().any(|key| !request[key].is_null())) {
+            return Err(invalid("opening_range_protection_requires_single_1m_next_open"));
+        }
         self.width = width;
         self.perpetual_replay = perpetual_replay;
         self.research_session = research_session;
@@ -555,6 +570,7 @@ impl Plan {
         self.entry_price_bounds = entry_price_bounds;
         self.entry_geometry = entry_geometry;
         self.minute_matching = minute_matching;
+        self.opening_range = opening_range;
         self.same_open_reentry = same_open_reentry;
         self.entry_capacity = entry_capacity;
         self.next_open_schedule = next_open_schedule;
@@ -719,7 +735,7 @@ impl<'a> Capture<'a> {
                 json_line(stream, row)?;
             }
         }
-        let source_time = if self.plan.minute_matching { bar.end } else { bar.start };
+        let source_time = if self.plan.minute_matching || self.plan.opening_range.is_some() { bar.end } else { bar.start };
         if buys + sells + exits + unclassified > 0 {
             self.signals.bars += 1;
             self.signals.first.get_or_insert(source_time);
@@ -867,6 +883,8 @@ impl Trace {
                 }
                 facts
             }
+            "EE_DECISION" if row.as_array().is_some_and(|parts| parts.len() == 6) =>
+                json!({"action":row[2],"ruleId":row[3],"price":row[4]}),
             "EE_DECISION" => json!({"action":row[2],"ruleId":row[3]}),
             "EE" | "EXIT" => json!({
                 "reason":row[2],"ruleId":row[3],"price":row[4],"grossPnl":row[5],"commission":row[6],

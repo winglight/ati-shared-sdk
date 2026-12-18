@@ -1083,6 +1083,7 @@ struct Lot {
     initial_atr: Option<f64>,
     stop: Option<f64>,
     target: Option<f64>,
+    opening_range_trail_active: bool,
     watermark: f64,
     trailing_updated_stop: bool,
     protection: Option<main_protection::State>,
@@ -1151,6 +1152,9 @@ pub(in crate::recorded) struct Ledger<'a> {
     entry_price_bounds: Option<&'a EntryPriceBounds>,
     entry_geometry: bool,
     minute_matching: bool,
+    opening_range: Option<&'a super::opening_range::Protection>,
+    opening_range_atr: Option<super::technical::PineAtr>,
+    opening_range_atr_value: Option<f64>,
     next_open_schedule: Option<&'a Schedule>,
     daily_clock_owner: Option<&'a super::daily_clock::Owner>,
     prepaid_source_fee: Option<f64>,
@@ -1583,6 +1587,9 @@ impl<'a> Ledger<'a> {
             entry_price_bounds: None,
             entry_geometry: false,
             minute_matching: false,
+            opening_range: None,
+            opening_range_atr: None,
+            opening_range_atr_value: None,
             next_open_schedule: None, daily_clock_owner: None, prepaid_source_fee: None,
             entry_budget: super::entry_budget::Ledger::default(),
             market_close: None,
@@ -1660,6 +1667,8 @@ impl<'a> Ledger<'a> {
         self.entry_price_bounds = plan.entry_price_bounds.as_ref();
         self.entry_geometry = plan.entry_geometry;
         self.minute_matching = plan.minute_matching;
+        self.opening_range = plan.opening_range.as_ref();
+        self.opening_range_atr = self.opening_range.map(|policy| super::technical::PineAtr::new(policy.atr_period));
         self.same_open_reentry = plan.same_open_reentry;
         self.cash_session = plan.cash_session.as_ref();
         if let Some(spec) = &plan.entry_capacity {
@@ -1693,8 +1702,13 @@ impl<'a> Ledger<'a> {
             }
         }
 
-        if self.entry_geometry && (!matches!(self.exit.stop, Some((_, HardStop::Reference {..})))
-            || !matches!(self.exit.target, Some((_, ProfitTarget::Reference(_) | ProfitTarget::Rr(_))))
+        let geometry_rules_present = if self.opening_range.is_some() {
+            matches!(self.exit.stop, Some((_, HardStop::Reference { offset: 0.0, .. }))) && self.exit.target.is_none()
+        } else {
+            matches!(self.exit.stop, Some((_, HardStop::Reference {..})))
+                && matches!(self.exit.target, Some((_, ProfitTarget::Reference(_) | ProfitTarget::Rr(_))))
+        };
+        if self.entry_geometry && (!geometry_rules_present
             || self.exit.break_even.is_some() || self.exit.trailing.is_some() || self.exit.staged.is_some()
             || !self.exit.partials.is_empty() || self.exit.reverse_rule.is_some() || !self.exit.exits.is_empty()) {
             return Err(invalid("strategy_entry_geometry_requires_unique_reference_rules"));
@@ -2065,7 +2079,11 @@ impl<'a> Ledger<'a> {
             ProfitTarget::Percent(_) => None,
             _ => rule.distance(price, side, initial_risk, initial_atr).map(|distance| price + side.direction() * distance),
         });
-        let target = if let Some((_, target)) = reference_rule.as_ref() { *target } else {
+        let target = if let Some(policy) = self.opening_range {
+            let (_, target) = policy.prices(&order.references, side)
+                .ok_or_else(|| invalid("opening_range_protection_missing_prefill_references"))?;
+            target.map(|price| quantize(price, self.terms.tick_size, side == Side::Long))
+        } else if let Some((_, target)) = reference_rule.as_ref() { *target } else {
             instant_trail.map(|(rule, atr)| price + side.direction() * atr * rule.multiple * rule.risk_ratio).or(target)
         };
         let entry_protection = reference_rule.and_then(|(id, target)| {
@@ -2127,7 +2145,7 @@ impl<'a> Ledger<'a> {
         let terminal = json!(["ORDER_TERMINAL", time, "FILLED", true, reason, order.id, order.source_key]);
         self.lot = Some(Lot {
             entry: time, entry_raw: raw, entry_price: price, quantity, initial_quantity: quantity, side,
-            initial_stop, initial_risk, initial_atr, stop, target,
+            initial_stop, initial_risk, initial_atr, stop, target, opening_range_trail_active: false,
             watermark: price, trailing_updated_stop: trail_selected, protection: None, triggered_partials: BTreeSet::new(),
             mae: 0.0, mfe: 0.0, bars: u64::from(model_at_close), order,
             index: self.scored_bars + usize::from(at_close && !model_at_close),
@@ -2166,19 +2184,10 @@ impl<'a> Ledger<'a> {
             return Some(("strategy_entry_geometry_requires_exact_next_open", trace()));
         }
         let Some((_, stop @ HardStop::Reference { name: stop_name, .. })) = self.exit.stop.as_ref() else { unreachable!() };
-        let Some((_, target_rule)) = self.exit.target.as_ref() else { unreachable!() };
         if !order.references.is_object() { return Some(("strategy_entry_geometry_missing_references", trace())); }
         if order.references[stop_name].as_f64().is_none() {
             return Some(("strategy_entry_geometry_invalid_references", trace()));
         }
-        let target_reference = match target_rule {
-            ProfitTarget::Reference(name) => match order.references[name].as_f64() {
-                Some(target) => Some(target),
-                None => return Some(("strategy_entry_geometry_invalid_references", trace())),
-            },
-            ProfitTarget::Rr(_) => None,
-            _ => unreachable!(),
-        };
         let frozen_stop = stop.reference(&order.references, order.side).expect("validated stop reference");
         if order.effective_stop.as_ref().is_some_and(|price| price.as_f64() != Some(frozen_stop)) {
             return Some(("strategy_entry_geometry_conflicting_stop_reference", trace()));
@@ -2187,6 +2196,38 @@ impl<'a> Ledger<'a> {
         let short = order.side == Side::Short;
         let stop = quantize(frozen_stop, tick, short);
         if frozen_stop == 0.0 || stop == 0.0 { return Some(("strategy_entry_geometry_unusable_zero_stop", trace())); }
+        if let Some(policy) = self.opening_range {
+            let Some((range_stop, target_reference)) = policy.prices(&order.references, order.side) else {
+                return Some(("strategy_entry_geometry_invalid_references", trace()));
+            };
+            if frozen_stop != range_stop {
+                return Some(("strategy_entry_geometry_conflicting_stop_reference", trace()));
+            }
+            let direction = order.side.direction();
+            let entry = self.terms.slipped(raw, direction);
+            let prices = || json!({"priceBasis":"slipped_next_open","rawOpen":raw,"entryPrice":entry,"stopPrice":stop});
+            if !entry.is_finite() || !stop.is_finite() {
+                return Some(("strategy_entry_geometry_invalid_prices", trace()));
+            }
+            if [raw, entry].into_iter().any(|price| (price - stop) * direction <= 0.0
+                                                || (price - frozen_stop) * direction <= 0.0) {
+                return Some(("strategy_entry_geometry_on_or_through_stop", prices()));
+            }
+            if let Some(reference) = target_reference {
+                let target = quantize(reference, tick, !short);
+                if !target.is_finite() {
+                    return Some(("strategy_entry_geometry_invalid_prices", trace()));
+                }
+                if [raw, entry].into_iter().any(|price| (target - price) * direction <= 0.0
+                                                    || (reference - price) * direction <= 0.0) {
+                    let mut prices = prices();
+                    prices["targetPrice"] = json!(target);
+                    return Some(("strategy_entry_geometry_on_or_through_target", prices));
+                }
+            }
+            return None;
+        }
+        let Some((_, target_rule)) = self.exit.target.as_ref() else { unreachable!() };
         if let ProfitTarget::Rr(rr) = target_rule {
             let direction = order.side.direction();
             let entry = self.terms.slipped(raw, direction);
@@ -2211,7 +2252,11 @@ impl<'a> Ledger<'a> {
             }
             return None;
         }
-        let target = quantize(target_reference.expect("validated fixed target reference"), tick, short);
+        let ProfitTarget::Reference(name) = target_rule else { unreachable!() };
+        let Some(reference) = order.references[name].as_f64() else {
+            return Some(("strategy_entry_geometry_invalid_references", trace()));
+        };
+        let target = quantize(reference, tick, short);
         let entry = raw + order.side.direction() * self.terms.slippage_ticks.ceil() * tick;
         let prices = || json!({"priceBasis":"slipped_next_open","rawOpen":raw,"entryPrice":entry,"stopPrice":stop,"targetPrice":target});
         if (entry - stop) * order.side.direction() <= 0.0 {
@@ -2228,6 +2273,12 @@ impl<'a> Ledger<'a> {
     }
 
     pub(super) fn open_source_bar(&mut self, bar: Bar, daily: Option<super::daily_clock::Row>) -> Result<OpenBar> {
+        if let Some(atr) = &mut self.opening_range_atr {
+            if bar.start.rem_euclid(60) != 0 || bar.end != bar.start + 60 {
+                return Err(invalid("opening_range_protection_requires_closed_bar"));
+            }
+            self.opening_range_atr_value = atr.update(bar);
+        }
         let previous_atr = self.atr.as_mut().and_then(|atr| {
             let previous = atr.value;
             atr.step(bar);
@@ -2324,6 +2375,15 @@ impl<'a> Ledger<'a> {
         if let Some((true, time, price, rule, trigger)) = self.session_liquidation(bar)? {
             if let Some(lot) = &mut self.lot { lot.observe_excursion(price); }
             self.settle_session(result, bar, time, price, rule, trigger)?;
+        }
+        if self.opening_range.is_some() && let Some(lot) = &mut self.lot {
+            lot.observe_excursion(bar.open);
+            let quote = Bar { high:bar.open, low:bar.open, close:bar.open, ..bar };
+            let fill = lot.stop.and_then(|stop| protective_fill(quote,lot.side,stop,self.terms.tick_size,false))
+                .or_else(|| lot.target.and_then(|target| protective_fill(quote,lot.side,target,self.terms.tick_size,true)));
+            if let Some(fill) = fill {
+                self.settle(result, bar, bar.start, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
+            }
         }
         if self.pending_exit.is_none() && let Some(lot) = &mut self.lot
             && self.cash_session.and_then(|session|session.deadline(lot.entry)).is_some_and(|deadline|bar.start >= deadline) {
@@ -2562,15 +2622,18 @@ impl<'a> Ledger<'a> {
             }
             let retain_exit = self.next_open_schedule.is_some() || self.same_open_reentry || self.capacity.is_some()
                 || signal.route_key.is_some() || daily.is_some();
-            let time = if self.minute_matching { bar.end } else { label };
+            let closed_entry_clock = self.minute_matching || self.opening_range.is_some();
+            let time = if closed_entry_clock { bar.end } else { label };
             let mut source = SourceSignal::new(signal, self.run_id, time, &mut self.identity_json, retain_exit)?;
-            if self.minute_matching {
-                if source.entry_side().is_none() {
-                    return Err(invalid("minute_matching_only_supports_market_entries_and_standing_protection"));
+            if closed_entry_clock {
+                let contract = if self.minute_matching { "minute_matching" } else { "opening_range_protection" };
+                if source.entry_side().is_none() || source.row["orderType"].as_str()
+                    .is_some_and(|kind| !matches!(kind.to_ascii_uppercase().as_str(), "MKT" | "MARKET")) {
+                    return Err(invalid(&format!("{contract}_only_supports_market_entries_and_standing_protection")));
                 }
                 let expected = bar.end as f64;
                 if source.next_open.is_some_and(|next| !next.exact || next.epoch != expected) {
-                    return Err(invalid("minute_matching_next_open_conflicts_with_decision_close"));
+                    return Err(invalid(&format!("{contract}_next_open_conflicts_with_decision_close")));
                 }
                 source.row["timestamp"] = json!(utc_clock(bar.end));
                 source.row["metadata"]["nextBarOpenContract"] = json!("exact_next_open.v1");
@@ -2925,6 +2988,7 @@ impl<'a> Ledger<'a> {
     }
 
     fn record_held_entries(&mut self, result: &mut Events, bar: Bar, sources: &[SourceSignal<'_>]) {
+        let time = if self.minute_matching || self.opening_range.is_some() { bar.end } else { bar.start };
         if let Some((account, lot)) = self.account.as_mut().zip(self.lot.as_ref()) {
             for (occurrence, entry) in sources.iter().filter(|source| source.entry_side().is_some()).enumerate() {
                 result.sources.push((occurrence, Source {
@@ -2932,7 +2996,7 @@ impl<'a> Ledger<'a> {
                     order_id: String::new(), risk_decisions: Vec::new(),
                 }));
                 account.event(Step::Blocked {
-                    time: bar.start, occurrence, blocker: lot.order.source_key.clone(), after_close_fill: false,
+                    time, occurrence, blocker: lot.order.source_key.clone(), after_close_fill: false,
                 });
             }
         }
@@ -2942,7 +3006,7 @@ impl<'a> Ledger<'a> {
     fn advance_entry_candidate(&mut self, result: &mut Events, bar: Bar, mut entry: SourceSignal<'_>, side: Side,
                                occurrence: usize, at_close: bool, was_flat: bool, reentry: bool) -> Result<()> {
         // Only the closed decision price and clock are observable at submission.
-        let bar = if self.minute_matching { Bar {start:bar.end, ..bar} } else { bar };
+        let bar = if self.minute_matching || self.opening_range.is_some() { Bar {start:bar.end, ..bar} } else { bar };
         if let Some(session) = self.cash_session {
             if !session.admits(bar.end) {
                 if was_flat && let Some(account) = &mut self.account {
@@ -3128,7 +3192,10 @@ impl<'a> Ledger<'a> {
                 if let Some(order) = self.pending_entry.take() && let Some(account) = &mut self.account {
                     account.event(Step::AccountCancelled { time: bar.start, source_key: order.source_key });
                 }
-            } else if let Some((_, time, price, rule, trigger)) = session_exit.filter(|(opening,_,_,rule,_)| *opening || *rule == super::session::RESEARCH_OVERNIGHT || protection.is_none()) {
+            } else if let Some((_, time, price, rule, trigger)) = session_exit.filter(|(opening,_,_,rule,_)| {
+                *opening || protection.is_none()
+                    || (self.opening_range.is_none() && *rule == super::session::RESEARCH_OVERNIGHT)
+            }) {
                 self.settle_session(result, bar, time, price, rule, trigger)?;
             } else if let Some(fill) = protection {
                 self.settle(result, bar, bar.end, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
@@ -3136,6 +3203,19 @@ impl<'a> Ledger<'a> {
                 (bar.end-lot.entry) as f64, (bar.close-lot.entry_price)*lot.quantity*direction*self.terms.point_value,
             )) {
                 self.settle(result,bar,bar.end,bar.close,&reason,Some(&rule),None)?;
+            } else if let Some(policy) = self.opening_range {
+                if lot.opening_range_trail_active
+                    || (bar.close - lot.entry_price) * direction >= policy.activation_profit_points {
+                    lot.opening_range_trail_active = true;
+                    let previous = lot.stop.expect("opening range lot has a stop");
+                    let stop = policy.ratchet(lot.side, lot.entry_price, previous,
+                        bar.close, self.opening_range_atr_value, self.terms.tick_size);
+                    if stop != previous {
+                        lot.stop = Some(stop);
+                        result.events.push(json!(["EE_DECISION",bar.end,"MOVE_STOP",
+                            "opening_range_protection.atr_trail",stop,lot.order.source_key]));
+                    }
+                }
             } else if let Some(session) = self.cash_session {
                 if self.pending_exit.is_none() && session.deadline(lot.entry) == Some(bar.end) {
                     let payload = json!({"kind":"exit","barIndex":self.scored_bars,"timestamp":utc_clock(bar.end).replace("+00:00","Z"),
@@ -3566,6 +3646,80 @@ mod tests {
             assert_eq!(trade["exitPrice"],price);
             assert_eq!(trade["exitReason"],reason);
             assert_eq!(DateTime::parse_from_rfc3339(trade["exitTime"].as_str().unwrap()).unwrap().timestamp(), time);
+        }
+    }
+
+    #[test]
+    fn opening_range_retains_the_old_stop_until_the_activation_bar_has_closed() {
+        let workflow = json!({"runtimeSpecs":{"eeSpec":{
+            "schemaVersion":"strategy-exit-lifecycle.v3",
+            "rules":[{"ruleId":"stop","enabled":true,"layer":"risk","semantic":"hard_stop.reference_price",
+                      "triggerParams":{"reference":"structureStop","offsetTicks":0}}]
+        }}});
+        let policy = super::super::opening_range::Protection::compile(&json!({
+            "highReference":"rangeHigh","lowReference":"rangeLow","targetBelowRangePoints":200,
+            "targetRangeMultiple":0.75,"activationProfitPoints":20,"atrPeriod":14,"atrMultiple":3.5
+        })).unwrap().unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-01-05T14:30:00Z").unwrap().timestamp();
+        for side in [Side::Long, Side::Short] {
+            let reflect = |price| if side == Side::Long { price } else { 1000.0 - price };
+            let candle = |index: i64, open, high, low, close| {
+                let (high, low) = if side == Side::Long { (high,low) } else { (low,high) };
+                let start = now + index * 60;
+                Bar {start,end:start+60,open:reflect(open),high:reflect(high),low:reflect(low),close:reflect(close),
+                     ny_close_second:9*3600+31*60,volume:100.0,source_flags:0}
+            };
+            for wide in [false, true] {
+                let execution = Execution { initial_cash:100_000.,quantity:1.,point_value:2.,tick_size:0.25,
+                    slippage_ticks:1.,sizing:super::super::sizing::Sizing::Fixed(1.),
+                    fill:FillModel::NextOpen,..Execution::default() };
+                let mut ledger = Ledger::compile(&workflow, Some("1m"),now,None,execution,false,false,None).unwrap();
+                ledger.entry_geometry = true;
+                ledger.opening_range = Some(&policy);
+                ledger.opening_range_atr = Some(super::super::technical::PineAtr::new(policy.atr_period));
+                for i in -20..0 {
+                    ledger.open_bar(candle(i,500.,501.,499.,500.)).unwrap();
+                }
+                let decision = candle(0,500.,501.,499.,500.);
+                let outer = reflect(480.);
+                let stop = reflect(if wide { 280. } else { 380. });
+                let source = SourceSignal { row:json!({"action":side.action(),"symbol":"MNQ","entryPrice":reflect(488.),
+                    "timestamp":utc_clock(decision.end),"referenceLevels":{"rangeHigh":outer.max(stop),
+                        "rangeLow":outer.min(stop),"structureStop":stop}}),
+                    key:"orb-signal".into(),action:side.action(),symbol:"MNQ",timestamp:decision.end,
+                    next_open:Some(NextOpen {epoch:decision.end as f64,exact:true}) };
+                let open = ledger.open_bar(decision).unwrap();
+                ledger.close_sources(decision,decision.start,None,open,vec![source],false).unwrap();
+                for (bar, should_activate) in [
+                    (candle(1,500.,501.,499.,500.),false),
+                    (candle(2,500.,522.,498.,520.0),false),
+                    (candle(3,519.,535.,498.,520.25),true),
+                ] {
+                    let open = ledger.open_bar(bar).unwrap();
+                    let events = ledger.close_sources(bar,bar.start,None,open,vec![],false).unwrap();
+                    assert!(events.trades.is_empty());
+                    let lot = ledger.lot.as_ref().unwrap();
+                    assert_eq!(lot.entry_price,reflect(500.25));
+                    assert_eq!(lot.target,if wide {None} else {Some(reflect(555.))});
+                    assert_eq!(lot.opening_range_trail_active,should_activate);
+                    assert_eq!(lot.stop,Some(if should_activate {reflect(500.25)} else {stop}));
+                }
+                let bar = if wide { candle(4,522.,634.,521.,595.) } else { candle(4,522.,557.,521.,539.) };
+                let open = ledger.open_bar(bar).unwrap();
+                let result = ledger.close_sources(bar,bar.start,None,open,vec![],false).unwrap();
+                if wide {
+                    assert!(result.trades.is_empty());
+                    let bar = candle(5,510.,511.,505.,509.);
+                    let open = ledger.open_bar(bar).unwrap();
+                    let result = ledger.close_sources(bar,bar.start,None,open,vec![],true).unwrap();
+                    assert_eq!(result.trades[0]["exitReason"],"stop_loss");
+                    assert_eq!(result.trades[0]["exitPrice"],reflect(509.75));
+                    assert_eq!(DateTime::parse_from_rfc3339(result.trades[0]["exitTime"].as_str().unwrap()).unwrap().timestamp(),bar.start);
+                } else {
+                    assert_eq!(result.trades[0]["exitReason"],"take_profit");
+                    assert_eq!(result.trades[0]["exitPrice"],reflect(555.));
+                }
+            }
         }
     }
 
