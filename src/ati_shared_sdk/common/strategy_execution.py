@@ -123,7 +123,7 @@ class StrategySessionClose(BaseModel):
     schemaVersion: Literal["strategy-session-close.v1"]
     noEntryBeforeCloseMinutes: float = Field(ge=0, allow_inf_nan=False)
     forceCloseBeforeCloseMinutes: float = Field(ge=0, allow_inf_nan=False)
-    liquidationPricePolicy: Literal["deadline_bar_open"] | None = None
+    liquidationPricePolicy: Literal["deadline_bar_open", "deadline_bar_close"] | None = None
 
     @model_serializer(mode="wrap")
     def preserve_legacy_price_policy_absence(self, handler):

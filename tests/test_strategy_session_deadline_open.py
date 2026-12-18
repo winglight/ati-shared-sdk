@@ -93,7 +93,8 @@ def test_strategy_price_opt_in_does_not_change_independent_risk_price_policy():
 
 
 @pytest.mark.parametrize('split',[False,True])
-def test_native_economic_loop_preserves_qty_cost_and_exact_deadline_open(monkeypatch,split):
+@pytest.mark.parametrize('price_policy,exit_price',[('deadline_bar_open',222.),('deadline_bar_close',111.)])
+def test_native_economic_loop_preserves_qty_cost_and_deadline_price(monkeypatch,split,price_policy,exit_price):
     from ati_shared_sdk.common.historical_runtime import prepared,replay,economics
     from test_prepared_historical_replay import fixture,run
     args=fixture('reverse')
@@ -120,7 +121,7 @@ def test_native_economic_loop_preserves_qty_cost_and_exact_deadline_open(monkeyp
     monkeypatch.setattr(economics,'evaluate_runtime_risk_rule',forbidden)
     async def capture(owner,run_id,workflow,market,ee,**kwargs):
         execution=owner.request.execution
-        execution.strategySessionClose=StrategySessionClose(**BASE,liquidationPricePolicy='deadline_bar_open') if use_policy else None
+        execution.strategySessionClose=StrategySessionClose(**BASE,liquidationPricePolicy=price_policy) if use_policy else None
         execution.noOvernightSessionWindows=[{'symbol':'QQQ','sessionOpen':args['session']['sessionOpen'],
             'sessionClose':args['session']['sessionClose']}]
         owner._effective_risk_spec=lambda workflow,request:{'enabled':False,'rules':{}}
@@ -135,9 +136,12 @@ def test_native_economic_loop_preserves_qty_cost_and_exact_deadline_open(monkeyp
     assert result['positionFlat'] and result['roundCount']==1
     trade=result['trades'][0]
     assert trade['quantity']==7 and datetime.fromisoformat(trade['entryTime'])==entry and datetime.fromisoformat(trade['exitTime'])==deadline
-    assert trade['entryPrice']==100. and trade['exitPrice']==222.
+    assert trade['entryPrice']==100. and trade['exitPrice']==exit_price
     assert trade['commission']>0
     assert not result['accountRiskTransitions']
+    if price_policy == 'deadline_bar_close':
+        assert trade['riskTrigger']['priceSource'] == 'close'
+        return
     use_policy=False
     reference=run(args)
     assert reference['positionFlat'] and reference['roundCount']==1
