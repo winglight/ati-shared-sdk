@@ -19,6 +19,14 @@ class StrategyEntryGeometry(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     schemaVersion: Literal["strategy-entry-geometry.v1"]
     invalidGeometryPolicy: Literal["skip_before_fill"]
+    matchingTimeframe: Literal["1m"] | None = None
+
+    @model_serializer(mode="wrap")
+    def preserve_legacy_geometry(self, handler):
+        value = handler(self)
+        if self.matchingTimeframe is None:
+            value.pop("matchingTimeframe", None)
+        return value
 
 
 def validate_strategy_entry_geometry_ee(spec):

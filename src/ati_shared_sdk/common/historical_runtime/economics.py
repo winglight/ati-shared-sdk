@@ -1199,6 +1199,7 @@ class HistoricalEconomicsMixin:
         bar: dict[str, Any],
         cash: float,
         point_value: float,
+        at_open: bool = False,
     ) -> tuple[_OpenPosition | None, float]:
         entry_exit = (getattr(position, "entry_order", None) or {}).get("entryProtectionExit")
         if isinstance(entry_exit, Mapping):
@@ -1213,11 +1214,13 @@ class HistoricalEconomicsMixin:
             return position, cash
         if position.stop_loss is None and position.take_profit is None:
             return position, cash
+        open_price = float(bar.get("open") or 0.0)
         fill = protective_bar_fill(
             symbol=position.symbol, side=position.side,
             stop_loss=position.stop_loss, take_profit=position.take_profit,
-            open_price=float(bar.get("open") or 0.0),
-            high=float(bar.get("high") or 0.0), low=float(bar.get("low") or 0.0),
+            open_price=open_price,
+            high=open_price if at_open else float(bar.get("high") or 0.0),
+            low=open_price if at_open else float(bar.get("low") or 0.0),
         )
         if fill is None:
             return position, cash
@@ -1225,7 +1228,7 @@ class HistoricalEconomicsMixin:
             state=state, position=position, bar=bar, price=fill.price,
             cash=cash, point_value=point_value, reason=fill.reason,
             ee_rule_id=fill.reason, protection_fill=fill,
-            exit_time=self._bar_close_timestamp(bar, state.request.timeframe),
+            exit_time=bar["timestamp"] if at_open else self._bar_close_timestamp(bar, state.request.timeframe),
         )
 
     def _initialize_exit_targets(

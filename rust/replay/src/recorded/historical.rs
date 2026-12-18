@@ -986,6 +986,10 @@ fn bind_independent_sources(
     let mut buffered_primary = None;
     if program.requires_context() {
         let contexts = program.context_sources();
+        let matching_source = (primary.0, "1m");
+        if plan.minute_matching && !contexts.contains(&matching_source) {
+            return Err(invalid("minute_matching_bound_1m_source_required"));
+        }
         let mut series: Vec<_> = contexts.iter().copied().collect();
         if !contexts.contains(&primary) { series.push(primary); }
         let catalog = serde_json::to_string(&series)?;
@@ -1003,10 +1007,14 @@ fn bind_independent_sources(
                 program.bind_context((symbol, frame), &rows);
                 buffered_primary = Some(frames);
             } else {
-                let upper = program.context_end((symbol, frame), end);
+                let key = (symbol, frame);
+                let matching = plan.minute_matching && key == matching_source;
+                // The prepared source transport still owns the frozen read fence.
+                let upper = if matching { end.div_euclid(300) * 300 + 240 } else { program.context_end(key, end) };
                 let rows = Bars::context(&mut *source, context_width, upper)
-                    .with_identity((symbol, frame)).collect::<Result<Arc<[_]>>>()?;
-                program.bind_context((symbol, frame), &rows);
+                    .with_identity(key).collect::<Result<Arc<[_]>>>()?;
+                if matching { program.bind_matching_minutes(&rows); }
+                program.bind_context(key, &rows);
             }
         }
     } else {

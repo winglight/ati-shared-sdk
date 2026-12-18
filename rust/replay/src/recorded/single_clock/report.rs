@@ -45,6 +45,8 @@ pub(in crate::recorded) struct Plan {
     #[serde(skip)]
     pub(super) entry_geometry: bool,
     #[serde(skip)]
+    pub(in crate::recorded) minute_matching: bool,
+    #[serde(skip)]
     pub(super) same_open_reentry: bool,
     #[serde(skip)]
     pub(super) entry_capacity: Option<super::lifecycle::capacity::CapacitySpec>,
@@ -152,7 +154,7 @@ impl Plan {
             cash_feature_calendar:cash_feature_calendar.map(super::cash_features::Calendar::compile).transpose()?,
             exposure_limits: HardLimits::default(), session_policy: None,
             entry_price_bounds: None,
-            entry_geometry: false, same_open_reentry: false, entry_capacity: None, cash_session,
+            entry_geometry: false, minute_matching: false, same_open_reentry: false, entry_capacity: None, cash_session,
             next_open_schedule: None, daily_clock_owner, observed_bar_day_policy_hash,
             fixed_risk_calendar, entry_day_calendars, entry_budget: None, market_close_clocks,
         }.validate(true, admission, source)
@@ -297,8 +299,14 @@ impl Plan {
         }
         let geometry = &execution["strategyEntryGeometry"];
         let entry_geometry = !geometry.is_null();
+        let minute_matching = geometry["matchingTimeframe"] == "1m";
+        let geometry_contract = if minute_matching {
+            json!({"schemaVersion":"strategy-entry-geometry.v1","invalidGeometryPolicy":"skip_before_fill","matchingTimeframe":"1m"})
+        } else {
+            json!({"schemaVersion":"strategy-entry-geometry.v1","invalidGeometryPolicy":"skip_before_fill"})
+        };
         if entry_geometry && (!matches!(fill, FillModel::NextOpen)
-            || geometry != &json!({"schemaVersion":"strategy-entry-geometry.v1","invalidGeometryPolicy":"skip_before_fill"})) {
+            || geometry != &geometry_contract) {
             return Err(invalid("unsupported strategy entry geometry"));
         }
         let next_open_schedule = super::next_open::Schedule::compile(&execution["strategyNextOpenSchedule"],request,symbol)?;
@@ -528,6 +536,16 @@ impl Plan {
         // Simulation's implicit workflow exit engine has no task-local holding rule.
         let max_holding_bars = if simulation && exit_engine.is_null() { 0 } else { max_holding_bars };
         let entry_capacity = super::lifecycle::capacity::CapacitySpec::compile(&execution["entryCapacitySpec"],quantity)?;
+        if minute_matching && (timeframe != "5m" || account_rules.is_some() || entry_capacity.is_some()
+            || same_open_reentry || plan.daily_clock_owner.is_some() || source.is_some() || plan.cash_session.is_some()
+            || next_open_schedule.is_some() || max_holding_bars != 0 || execution["flattenAtEnd"] != false
+            || execution["strategySessionClose"]["liquidationPricePolicy"] != "deadline_bar_close"
+            || execution["allowPyramiding"] == true || execution["sharedAccountReplay"] == true
+            || request["candidateLedgerCapture"]["enabled"] == true
+            || ["unifiedRuntimeShadow", "mlDecisionOverlay", "mlSignalScoreOverlay", "mlTargetPositionOverlay"]
+                .into_iter().any(|key| !request[key].is_null())) {
+            return Err(invalid("minute_matching_requires_single_5m_next_open_with_exact_session_close"));
+        }
         self.width = width;
         self.perpetual_replay = perpetual_replay;
         self.research_session = research_session;
@@ -536,6 +554,7 @@ impl Plan {
         self.session_policy = session_policy;
         self.entry_price_bounds = entry_price_bounds;
         self.entry_geometry = entry_geometry;
+        self.minute_matching = minute_matching;
         self.same_open_reentry = same_open_reentry;
         self.entry_capacity = entry_capacity;
         self.next_open_schedule = next_open_schedule;
@@ -700,17 +719,18 @@ impl<'a> Capture<'a> {
                 json_line(stream, row)?;
             }
         }
+        let source_time = if self.plan.minute_matching { bar.end } else { bar.start };
         if buys + sells + exits + unclassified > 0 {
             self.signals.bars += 1;
-            self.signals.first.get_or_insert(bar.start);
-            self.signals.last = Some(bar.start);
+            self.signals.first.get_or_insert(source_time);
+            self.signals.last = Some(source_time);
             self.signals.buys += buys;
             self.signals.sells += sells;
             self.signals.exits += exits;
             self.signals.unclassified += unclassified;
         }
         for (occurrence, source) in step.sources {
-            if self.sources.insert((bar.start, occurrence), source).is_some() {
+            if self.sources.insert((source_time, occurrence), source).is_some() {
                 return Err(invalid("duplicate Studio entry occurrence on the primary clock"));
             }
         }
