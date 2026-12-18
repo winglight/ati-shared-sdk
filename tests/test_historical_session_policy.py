@@ -58,6 +58,40 @@ def test_liquidation_uses_close_only_when_observable_at_deadline():
         liquidation(config, {"timestamp": "2024-07-04T14:00:00Z"}, "1m", entry)
 
 
+@pytest.mark.parametrize(("day", "close_hour"), [("2024-07-03", 17), ("2024-07-05", 20)])
+def test_source_deadline_close_requires_the_bar_ending_at_the_cutoff(day, close_hour):
+    config = StudioBacktestExecutionConfig(
+        strategySessionClose={
+            "schemaVersion": "strategy-session-close.v1",
+            "noEntryBeforeCloseMinutes": 0,
+            "forceCloseBeforeCloseMinutes": 0,
+            "liquidationPricePolicy": "deadline_bar_close",
+        },
+        researchObservedBarPolicy={
+            "schemaVersion": "research-observed-bar-days.v1",
+            "timezone": "America/New_York",
+            "flatTime": None,
+        },
+        noOvernightSessionWindows=[{
+            "startTime": f"{day}T04:00:00Z",
+            "sessionOpen": f"{day}T13:30:00Z",
+            "sessionClose": f"{day}T{close_hour}:00:00Z",
+        }],
+    )
+    cutoff = datetime.fromisoformat(f"{day}T{close_hour}:00:00+00:00")
+    entry = f"{day}T14:00:00Z"
+    final_bar = {"timestamp": f"{day}T{close_hour-1}:59:00Z", "open": 100, "close": 101}
+    earlier_bar = {**final_bar, "timestamp": f"{day}T{close_hour-1}:58:00Z"}
+    assert liquidation(config, earlier_bar, "1m", entry) is None
+    result = liquidation(config, final_bar, "1m", entry)
+    assert result["timestamp"] == cutoff
+    assert result["priceSource"] == "close" and result["price"] == 101
+    with pytest.raises(ValueError, match="no bar closed at the frozen session cutoff"):
+        liquidation(config, final_bar, "5m", entry)
+    with pytest.raises(ValueError, match="no bar was available"):
+        liquidation(config, {**final_bar, "timestamp": cutoff.isoformat()}, "1m", entry)
+
+
 def test_missing_calendar_is_not_a_permission_to_trade():
     with pytest.raises(ValueError, match="calendar is missing"):
         entry_time(
