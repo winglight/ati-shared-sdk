@@ -40,6 +40,7 @@ struct Policy {
     entry_offset: i64,
     close_offset: i64,
     deadline_open: bool,
+    deadline_close: bool,
     width: i64,
     rule: &'static str,
     liquidate: bool,
@@ -273,17 +274,18 @@ impl Policies {
         let flat = execution["hardLimits"]["overnightAllowed"] == false;
         let research = flat || execution["hardLimits"]["rthOnly"] == true;
         if research {
-            parameters.push((RESEARCH_OVERNIGHT,0.0,0.0,false,None));
+            parameters.push((RESEARCH_OVERNIGHT,0.0,0.0,false,false,None));
         }
         if !execution["strategySessionClose"].is_null() {
             let cfg: Config = serde_json::from_value(execution["strategySessionClose"].clone())?;
             if cfg.schema_version != "strategy-session-close.v1"
                 || cfg.no_entry_before_close_minutes < cfg.force_close_before_close_minutes
-                || !matches!(cfg.liquidation_price_policy.as_deref(), None | Some("deadline_bar_open")) {
+                || !matches!(cfg.liquidation_price_policy.as_deref(), None | Some("deadline_bar_open" | "deadline_bar_close")) {
                 return Err(invalid("invalid Studio session close contract"));
             }
             parameters.push(("strategy.session_close", cfg.no_entry_before_close_minutes,
-                cfg.force_close_before_close_minutes, cfg.liquidation_price_policy.is_some(), None));
+                cfg.force_close_before_close_minutes, cfg.liquidation_price_policy.as_deref() == Some("deadline_bar_open"),
+                cfg.liquidation_price_policy.as_deref() == Some("deadline_bar_close"), None));
         }
         let mut overnight: Option<(f64,f64,Option<Value>)> = None;
         if let Some(risk) = risk.filter(|spec| spec["enabled"] != false) {
@@ -300,22 +302,23 @@ impl Policies {
                 }
             }
         }
-        if let Some((entry, exit, fixed)) = overnight { parameters.push(("no_overnight_positions",entry,exit,false,fixed)); }
+        if let Some((entry, exit, fixed)) = overnight { parameters.push(("no_overnight_positions",entry,exit,false,false,fixed)); }
         if parameters.is_empty() { return Ok(None); }
-        let needs_exchange = parameters.iter().any(|(rule,_,_,_,fixed)|*rule!=RESEARCH_OVERNIGHT && fixed.is_none());
+        let needs_exchange = parameters.iter().any(|(rule,_,_,_,_,fixed)|*rule!=RESEARCH_OVERNIGHT && fixed.is_none());
         if admission && (needs_exchange && execution["noOvernightSessionWindows"].is_null()
             || observed && execution["researchSessionWindows"].is_null()) {
             return Ok(None);
         }
         let exchange = needs_exchange.then(||exchange_sessions(execution,symbol)).transpose()?;
         let research = research.then(||parse_sessions(&execution["researchSessionWindows"],symbol)).transpose()?;
-        let policies = parameters.into_iter().map(|(rule, entry, exit, deadline_open, fixed)| {
+        let policies = parameters.into_iter().map(|(rule, entry, exit, deadline_open, deadline_close, fixed)| {
             let sessions = if rule == RESEARCH_OVERNIGHT {
                 research.as_ref().expect("frozen research calendar").clone()
             } else if let Some(policy) = &fixed {
                 fixed_calendar.ok_or_else(||invalid("missing frozen fixed risk calendar"))?.sessions(policy)?
             } else {exchange.as_ref().expect("frozen exchange sessions").clone()};
-            Ok(Policy {sessions,entry_offset:minutes(entry)?,close_offset:minutes(exit)?,deadline_open:deadline_open || observed,width,rule,
+            Ok(Policy {sessions,entry_offset:minutes(entry)?,close_offset:minutes(exit)?,
+                deadline_open:deadline_open || observed && !deadline_close,deadline_close,width,rule,
                 liquidate:rule != RESEARCH_OVERNIGHT || flat,fixed})
         }).collect::<Result<Vec<_>>>()?;
         Ok(Some(Self(policies)))
@@ -403,6 +406,7 @@ impl Policy {
         if cutoff < session.open { return Err(invalid("SESSION_CUTOFF_INVALID")); }
         if end < cutoff || self.deadline_open && start < cutoff { return Ok(None); }
         if start > cutoff || start >= session.close && !self.deadline_open { return Err(invalid("SESSION_LIQUIDATION_MISSED")); }
+        if self.deadline_close && end != cutoff { return Err(invalid("SESSION_LIQUIDATION_MISSED")); }
         let opening = self.deadline_open || end != cutoff;
         let time = if opening { start } else { cutoff };
         if time < entered || time < session.open { return Err(invalid("SESSION_LIQUIDATION_PRICE_UNAVAILABLE")); }

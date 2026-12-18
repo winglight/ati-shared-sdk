@@ -1150,6 +1150,7 @@ pub(in crate::recorded) struct Ledger<'a> {
     pending_risk: Vec<PendingRisk>,
     entry_price_bounds: Option<&'a EntryPriceBounds>,
     entry_geometry: bool,
+    minute_matching: bool,
     next_open_schedule: Option<&'a Schedule>,
     daily_clock_owner: Option<&'a super::daily_clock::Owner>,
     prepaid_source_fee: Option<f64>,
@@ -1581,6 +1582,7 @@ impl<'a> Ledger<'a> {
             pending_risk,
             entry_price_bounds: None,
             entry_geometry: false,
+            minute_matching: false,
             next_open_schedule: None, daily_clock_owner: None, prepaid_source_fee: None,
             entry_budget: super::entry_budget::Ledger::default(),
             market_close: None,
@@ -1657,6 +1659,7 @@ impl<'a> Ledger<'a> {
         self.session_policy = plan.session_policy.as_ref();
         self.entry_price_bounds = plan.entry_price_bounds.as_ref();
         self.entry_geometry = plan.entry_geometry;
+        self.minute_matching = plan.minute_matching;
         self.same_open_reentry = plan.same_open_reentry;
         self.cash_session = plan.cash_session.as_ref();
         if let Some(spec) = &plan.entry_capacity {
@@ -1695,6 +1698,10 @@ impl<'a> Ledger<'a> {
             || self.exit.break_even.is_some() || self.exit.trailing.is_some() || self.exit.staged.is_some()
             || !self.exit.partials.is_empty() || self.exit.reverse_rule.is_some() || !self.exit.exits.is_empty()) {
             return Err(invalid("strategy_entry_geometry_requires_unique_reference_rules"));
+        }
+        if self.minute_matching && (!matches!(self.exit.target, Some((_, ProfitTarget::Rr(_))))
+            || self.first_market_close.is_some() || self.perpetual_replay.is_some()) {
+            return Err(invalid("minute_matching_requires_reference_stop_and_fill_based_rr"));
         }
         if self.session_policy.is_some() || self.daily_clock_owner.is_some() {
             let end = plan.request["endTime"].as_str().ok_or_else(|| invalid("missing Studio session end clock"))?;
@@ -2229,6 +2236,62 @@ impl<'a> Ledger<'a> {
         self.open_observed_bar(bar, daily, previous_atr)
     }
 
+    pub(super) fn open_minute_matched_bar(&mut self, decision: Bar, minutes: &[Bar], previous_close: Option<i64>) -> Result<OpenBar> {
+        if decision.start < self.score_start { return self.open_bar(decision); }
+        if decision.start.rem_euclid(300) != 0 || decision.end != decision.start + 300 {
+            return Err(invalid("minute_matching_invalid_5m_decision_bar"));
+        }
+        if !self.gate_blocked() { return self.open_bar(decision); }
+        if previous_close != Some(decision.start) {
+            return Err(invalid("minute_matching_next_decision_interval_missing"));
+        }
+        let minute_at = |time| -> Result<Bar> {
+            let row = minutes.binary_search_by_key(&time, |bar| bar.start).ok()
+                .map(|index| minutes[index]).ok_or_else(|| invalid(&format!("minute_matching_missing_1m_bar: {}", utc_clock(time))))?;
+            if row.end != time + 60 {
+                return Err(invalid("minute_matching_invalid_1m_bar"));
+            }
+            Ok(row)
+        };
+        let previous_atr = self.atr.as_mut().and_then(|atr| {
+            let previous = atr.value;
+            atr.step(decision);
+            previous
+        });
+        let minute = minute_at(decision.start)?;
+        let open_price = minute.open;
+        let mut open = self.open_observed_bar(Bar {
+            high:open_price, low:open_price, close:open_price, volume:0.0, ..minute
+        }, None, previous_atr)?;
+        for time in (decision.start..decision.end).step_by(60) {
+            if self.lot.is_none() { break; }
+            self.match_minute(&mut open.events, minute_at(time)?)?;
+        }
+        Ok(open)
+    }
+
+    fn match_minute(&mut self, result: &mut Events, bar: Bar) -> Result<()> {
+        let Some(lot) = &mut self.lot else { return Ok(()) };
+        lot.observe_excursion(bar.open);
+        let session_exit = self.session_liquidation(bar)?;
+        if let Some((true, time, price, rule, trigger)) = session_exit {
+            return self.settle_session(result, bar, time, price, rule, trigger);
+        }
+        let lot = self.lot.as_ref().expect("matched position");
+        let quote = Bar {high:bar.open, low:bar.open, close:bar.open, ..bar};
+        let hit = |candle| lot.stop.and_then(|price| protective_fill(candle, lot.side, price,self.terms.tick_size,false))
+            .or_else(|| lot.target.and_then(|price| protective_fill(candle, lot.side, price,self.terms.tick_size,true)));
+        let fill = hit(quote).map(|fill|(fill,bar.start)).or_else(||hit(bar).map(|fill|(fill,bar.end)));
+        if let Some((fill, time)) = fill {
+            self.settle(result, bar, time, fill.raw_price, fill.reason, Some(fill.reason), Some(&fill))?;
+        } else if let Some((_, time, price, rule, trigger)) = session_exit {
+            self.settle_session(result, bar, time, price, rule, trigger)?;
+        } else if let Some(lot) = &mut self.lot {
+            lot.observe_excursion(bar.close);
+        }
+        Ok(())
+    }
+
     pub(super) fn open_counterfactual_bar(&mut self, bar: Bar, previous: Option<f64>, current: Option<f64>) -> Result<OpenBar> {
         if let Some(atr) = &mut self.atr {
             atr.value = current;
@@ -2499,7 +2562,24 @@ impl<'a> Ledger<'a> {
             }
             let retain_exit = self.next_open_schedule.is_some() || self.same_open_reentry || self.capacity.is_some()
                 || signal.route_key.is_some() || daily.is_some();
-            let mut source = SourceSignal::new(signal, self.run_id, label, &mut self.identity_json, retain_exit)?;
+            let time = if self.minute_matching { bar.end } else { label };
+            let mut source = SourceSignal::new(signal, self.run_id, time, &mut self.identity_json, retain_exit)?;
+            if self.minute_matching {
+                if source.entry_side().is_none() {
+                    return Err(invalid("minute_matching_only_supports_market_entries_and_standing_protection"));
+                }
+                let expected = bar.end as f64;
+                if source.next_open.is_some_and(|next| !next.exact || next.epoch != expected) {
+                    return Err(invalid("minute_matching_next_open_conflicts_with_decision_close"));
+                }
+                source.row["timestamp"] = json!(utc_clock(bar.end));
+                source.row["metadata"]["nextBarOpenContract"] = json!("exact_next_open.v1");
+                source.row["metadata"]["expectedNextBarOpenEpoch"] = json!(expected);
+                source.next_open = Some(NextOpen {epoch:expected, exact:true});
+                if let Some(run_id) = self.run_id {
+                    source.key = rehashed_signal(run_id, &source.row, &mut self.identity_json)?;
+                }
+            }
             if source.entry_side().is_some() && (guards.trend.is_some() || guards.volatility.is_some()) {
                 if let Some(trend) = guards.trend {
                     source.row["preEntryRisk"] = trend.evaluate(bar, &source.row);
@@ -2719,7 +2799,7 @@ impl<'a> Ledger<'a> {
         }
         let was_flat = self.lot.is_none();
         let has_entry = sources.iter().any(|source| source.entry_side().is_some());
-        let protection = self.lot.as_ref().and_then(|lot| {
+        let protection = self.lot.as_ref().filter(|_| !self.minute_matching).and_then(|lot| {
             lot.stop.and_then(|stop| protective_fill(bar, lot.side, stop, self.terms.tick_size, false))
                 .or_else(|| lot.target.and_then(|target| protective_fill(bar, lot.side, target, self.terms.tick_size, true)))
         });
@@ -2775,6 +2855,9 @@ impl<'a> Ledger<'a> {
             self.account_phase(&mut result, clock, bar, risk_bar, equity, true, filled_at_close, false)?;
         }
         let boundary = last || self.research_close == Some(bar.end);
+        if last && self.minute_matching && self.pending_entry.is_some() {
+            return Err(invalid("minute_matching_next_open_unavailable_at_window_end"));
+        }
         if boundary && self.pending_exit.as_ref().and_then(|exit| exit.next_open).is_some_and(|next| next.exact) {
             return Err(invalid("exact_next_bar_open_exit_unavailable"));
         }
@@ -2858,6 +2941,8 @@ impl<'a> Ledger<'a> {
     #[allow(clippy::too_many_arguments)]
     fn advance_entry_candidate(&mut self, result: &mut Events, bar: Bar, mut entry: SourceSignal<'_>, side: Side,
                                occurrence: usize, at_close: bool, was_flat: bool, reentry: bool) -> Result<()> {
+        // Only the closed decision price and clock are observable at submission.
+        let bar = if self.minute_matching { Bar {start:bar.end, ..bar} } else { bar };
         if let Some(session) = self.cash_session {
             if !session.admits(bar.end) {
                 if was_flat && let Some(account) = &mut self.account {
@@ -3032,7 +3117,7 @@ impl<'a> Ledger<'a> {
 
     fn advance_position_at_close(&mut self, result: &mut Events, bar: Bar, sources: &[SourceSignal<'_>],
                                  protection: Option<Protection>, at_close: bool, daily: Option<(i64, super::daily_clock::Row)>) -> Result<()> {
-        let session_exit = self.session_liquidation(bar)?;
+        let session_exit = if self.minute_matching { None } else { self.session_liquidation(bar)? };
         if let Some(lot) = self.lot.as_mut() {
             let direction = lot.side.direction();
             lot.observe_excursion(bar.close);
@@ -3431,6 +3516,57 @@ mod tests {
         assert_eq!(stop.reference(&json!({"structureStop":100.0}), Side::Short), Some(100.5));
         workflow["runtimeSpecs"]["eeSpec"]["rules"][0]["triggerParams"]["mode"] = json!("fixed_points");
         assert!(Ledger::compile(&workflow, Some("5m"), 0, None, Execution::default(), false, false, None).is_err());
+    }
+
+    #[test]
+    fn minute_matching_uses_real_open_fill_rr_and_intraminute_priority() {
+        let workflow = json!({"runtimeSpecs":{"eeSpec":{
+            "schemaVersion":"strategy-exit-lifecycle.v3",
+            "rules":[
+                {"ruleId":"stop","enabled":true,"layer":"risk","semantic":"hard_stop.reference_price",
+                 "triggerParams":{"reference":"structureStop","tickSize":0.25,"offsetTicks":0}},
+                {"ruleId":"target","enabled":true,"layer":"profit","semantic":"take_profit.rr",
+                 "triggerParams":{"mode":"risk_reward","rr":2}}
+            ]
+        }}});
+        let now = DateTime::parse_from_rfc3339("2026-01-05T14:30:00Z").unwrap().timestamp();
+        let decision = bar(now, 9*3600+35*60, 102.0, 99.0);
+        let coarse = Bar {start:decision.end, end:decision.end+300, open:100.0, high:112.0, low:95.0, ..decision};
+        let minute = Bar {end:coarse.start+60, open:101.0, high:102.0, low:100.0, close:101.0, ..coarse};
+        let second = Bar {start:minute.end,end:minute.end+60,high:108.0,..minute};
+        let later_stop = Bar {start:second.end,end:second.end+60,low:97.0,..minute};
+        for (bars, price, reason, time) in [
+            (vec![minute,second,later_stop],107.0,"take_profit",second.end),
+            (vec![minute,Bar{low:97.0,..second}],98.0,"stop_loss",second.end),
+            (vec![minute,Bar{open:108.0,low:97.0,..second}],108.0,"take_profit",second.start),
+        ] {
+            let execution = Execution { initial_cash:10_000.0, quantity:1.0, point_value:2.0, tick_size:0.25, slippage_ticks:0.0,
+                sizing:super::super::sizing::Sizing::Fixed(1.0), fill:FillModel::NextOpen, ..Execution::default() };
+            let mut ledger = Ledger::compile(&workflow, Some("5m"), now, None,
+                execution, false, false, None).unwrap();
+            ledger.minute_matching = true;
+            ledger.entry_geometry = true;
+            ledger.flatten_at_end = false;
+            let open = ledger.open_minute_matched_bar(decision, &bars, None).unwrap();
+            let entry = SourceSignal {
+                row:json!({"action":"BUY","symbol":"MNQ","quantity":1,"entryPrice":decision.close,"referenceLevels":{"structureStop":98.0},
+                    "timestamp":utc_clock(decision.end),"metadata":{"nextBarOpenContract":"exact_next_open.v1",
+                    "expectedNextBarOpenEpoch":decision.end as f64}}),
+                key:"source".into(), action:"BUY", symbol:"MNQ", timestamp:decision.end,
+                next_open:Some(NextOpen{epoch:decision.end as f64, exact:true}),
+            };
+            assert!(ledger.close_sources(decision, decision.start, None, open, vec![entry], false).unwrap().trades.is_empty());
+            assert!(ledger.pending_entry.is_some());
+            let open = ledger.open_minute_matched_bar(coarse, &bars, Some(decision.end)).unwrap();
+            let result = ledger.close_sources(coarse, coarse.start, None, open, vec![], true).unwrap();
+            assert_eq!(result.trades.len(),1);
+            let trade = &result.trades[0];
+            assert_eq!(trade["entryPrice"],101.0);
+            assert_eq!(DateTime::parse_from_rfc3339(trade["entryTime"].as_str().unwrap()).unwrap().timestamp(), minute.start);
+            assert_eq!(trade["exitPrice"],price);
+            assert_eq!(trade["exitReason"],reason);
+            assert_eq!(DateTime::parse_from_rfc3339(trade["exitTime"].as_str().unwrap()).unwrap().timestamp(), time);
+        }
     }
 
     #[test]

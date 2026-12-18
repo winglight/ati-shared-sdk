@@ -42,6 +42,7 @@ from .signals import record_historical_signal_batch
 from .ee_context_copy import clone_ee_context
 from .contracts import HistoricalReplayPolicies
 from .entry_geometry import entry_geometry_rejection
+from .minute_matching import MinuteMatching
 from .execution_feedback import bind_execution_feedback
 from .event_trace import emit_trace, trace_signal_batch, trace_source_key
 from ati_shared_sdk.common.execution_feedback import execution_feedback_ref_from_signal
@@ -339,26 +340,25 @@ def _advance_lot_open(
     return position, cash, pending_order, pending_exit_order
 
 
-def _advance_lot_exits(
-    self, *, state, request, session, position, pending_order, pending_exit_order,
-    bar, index, cash, point_value, signal, raw_signal, ee_spec, ee_atr_values,
-    session_policy, market_close_rule, risk_spec, order_spec, observer, current_time,
+def _advance_lot_protection(
+    self, *, state, position, pending_order, pending_exit_order, bar, timeframe,
+    cash, point_value, session_policy, market_close_rule, observer, current_time, minute_matching=False,
 ):
-    """The canonical protective/session/Risk/EE phase, evaluated per real lot."""
+    """Apply standing orders and the session exit to one observed bar."""
     if position is not None:
-        self._update_excursion(position, float(bar["close"]))
+        self._update_excursion(position, float(bar["open"] if minute_matching else bar["close"]))
         market_close_exit = self._historical_market_close_exit(
             market_close_rule,
             bar,
-            request.timeframe,
+            timeframe,
             symbol=position.symbol,
         )
         liquidation = session_policy.liquidation
 
         frozen_close = liquidation(
-            request.execution,
+            state.request.execution,
             bar,
-            request.timeframe,
+            timeframe,
             position.entry_time,
             symbol=position.symbol,
         )
@@ -367,9 +367,15 @@ def _advance_lot_exits(
             or frozen_close["timestamp"] < market_close_exit["timestamp"]
         ):
             market_close_exit = frozen_close
+        if minute_matching and (market_close_exit is None
+                or not session_policy.is_bar_open_liquidation(market_close_exit, bar)):
+            # The opening print is ordered before either minute extreme.
+            position, cash = self._close_if_stop_or_target_hit(
+                state=state, position=position, bar=bar, cash=cash, point_value=point_value, at_open=True,
+            )
         if (
-            market_close_exit is not None
-            and market_close_exit.get("reason") == "no_overnight_positions"
+            position is not None and market_close_exit is not None
+            and (minute_matching or market_close_exit.get("reason") == "no_overnight_positions")
             and not session_policy.is_bar_open_liquidation(market_close_exit, bar)
         ):
             # A protective fill observable within the completed bar
@@ -405,6 +411,24 @@ def _advance_lot_exits(
                 cash=cash,
                 point_value=point_value,
             )
+        if minute_matching and position is not None:
+            self._update_excursion(position, float(bar["close"]))
+    return position, cash, pending_order, pending_exit_order
+
+
+def _advance_lot_exits(
+    self, *, state, request, session, position, pending_order, pending_exit_order,
+    bar, index, cash, point_value, signal, raw_signal, ee_spec, ee_atr_values,
+    session_policy, market_close_rule, risk_spec, order_spec, observer, current_time,
+    minute_matching=False,
+):
+    """Apply protection, position Risk and Exit Engine decisions."""
+    if not minute_matching:
+        position, cash, pending_order, pending_exit_order = _advance_lot_protection(
+            self, state=state, position=position, pending_order=pending_order, pending_exit_order=pending_exit_order,
+            bar=bar, timeframe=request.timeframe, cash=cash, point_value=point_value,
+            session_policy=session_policy, market_close_rule=market_close_rule, observer=observer, current_time=current_time,
+        )
     if position is not None:
         position_risk = self._position_risk_exit_decision(
             risk_spec,
@@ -893,6 +917,7 @@ async def replay_history_batch(
     daily_clock = daily_clock_for_request(request, market_data.primary_bars)
     bars = market_data.primary_bars
     risk_spec = self._effective_risk_spec(workflow, request)
+    minute_matching = MinuteMatching.from_request(request, market_data, ee_spec, risk_spec)
     require_daily_execution_capabilities(request, risk_spec, ee_spec)
     source_entry_limit = getattr(request.execution, "strategyEntryCountLimit", None)
     risk_entry_limit = daily_entry_limit(risk_spec)
@@ -1279,16 +1304,38 @@ async def replay_history_batch(
                 session.processed_bars + index, current_time
             )
         raw_signal = signals[index] if signals is not None else None
+        decision_close = minute_matching.decision_close(bar) if minute_matching is not None else None
+        open_bar = opening_view(bar)
+        if minute_matching is not None and (pending_order is not None or position is not None):
+            if (pending_order is not None
+                    and _exact_next_open_epoch(pending_order.signal, pending_order.created_at) != current_time.timestamp()
+                    or position is not None and session.minute_matching_previous_close != current_time):
+                raise ValueError("minute_matching_next_decision_interval_missing")
+            first_minute = minute_matching.bar(current_time)
+            price = first_minute["open"]
+            open_bar = {**first_minute, "high": price, "low": price, "close": price, "volume": 0.0}
+        if minute_matching is not None:
+            session.minute_matching_previous_close = decision_close
         # Session safety runs before pending fills, so a missing cutoff bar
         # cannot be hidden by a next-session pending exit fill.
         position, cash, pending_order, pending_exit_order = _advance_lot_open(
             self, state=state, request=request, session=session, position=position,
             pending_order=pending_order, pending_exit_order=pending_exit_order,
-            bar=opening_view(bar), index=index, current_time=current_time, cash=cash,
+            bar=open_bar, index=index, current_time=current_time, cash=cash,
             point_value=point_value, ee_spec=ee_spec, ee_atr_values=ee_atr_values,
             session_policy=session_policy, market_close_rule=market_close_rule,
             observer=observer, entry_day_timezone=entry_day_timezone, risk_spec=risk_spec,
         )
+        if minute_matching is not None and position is not None:
+            for minute_bar in minute_matching.span(current_time, decision_close):
+                position, cash, pending_order, pending_exit_order = _advance_lot_protection(
+                    self, state=state, position=position, pending_order=pending_order, pending_exit_order=pending_exit_order,
+                    bar=minute_bar, timeframe="1m", cash=cash, point_value=point_value,
+                    session_policy=session_policy, market_close_rule=market_close_rule, observer=observer,
+                    current_time=minute_bar["timestamp"], minute_matching=True,
+                )
+                if position is None:
+                    break
         if source_execution is not None:
             fill = source_execution.old_protection_fill(position, bar)
             if fill is not None:
@@ -1359,6 +1406,8 @@ async def replay_history_batch(
         source_signal_identity = ({k:raw_signal.get(k) for k in ('action','side','intent','quantity','symbol','orderType')}
                                   if source_execution is not None and raw_signal is not None else None)
         raw_signal = bind_daily_signal(raw_signal, bar)
+        if minute_matching is not None:
+            raw_signal = minute_matching.bind_signal(self, raw_signal, decision_close)
         record_historical_signal_batch(state, raw_signal, self._signal_timestamp_value)
         raw_signal = frozen_entry_quantities(request.execution, raw_signal)
         if request.unified_runtime_shadow is not None:
@@ -1497,6 +1546,7 @@ async def replay_history_batch(
                 ee_atr_values=ee_atr_values, session_policy=session_policy,
                 market_close_rule=market_close_rule, risk_spec=risk_spec,
                 order_spec=order_spec, observer=observer, current_time=current_time,
+                minute_matching=minute_matching is not None,
             )
             if (getattr(request.execution.fill_model, "sameOpenReentry", False)
                     and position is not None and pending_exit_order is not None
@@ -1526,7 +1576,7 @@ async def replay_history_batch(
             position, cash, pending_order, pending_exit_order, filled_risk_bar = await _advance_entry(
                 self, state=state, request=request, session=session, signal=signal,
                 position=position, pending_order=pending_order, pending_exit_order=pending_exit_order,
-                bar=bar, index=index, current_time=current_time, cash=cash,
+                bar=bar, index=index, current_time=decision_close or current_time, cash=cash,
                 point_value=point_value, ee_spec=ee_spec, ee_atr_values=ee_atr_values,
                 session_policy=session_policy, market_close_rule=market_close_rule,
                 risk_spec=risk_spec, entry_order_spec=entry_order_spec, observer=observer,
@@ -1746,6 +1796,8 @@ async def replay_history_batch(
             state.source_account_exhausted = True
             break
     terminal_bar = bar if daily_clock is not None and bars else (bars[-1] if bars else None)
+    if minute_matching is not None and final_chunk and pending_order is not None:
+        raise ValueError("minute_matching_next_open_unavailable_at_window_end")
     if position is not None and final_chunk and not exhausted:
         if cash_session_hold:
             raise ValueError("cash_session_hold_exit_open_not_observed")
