@@ -9,9 +9,10 @@ opposite entry, are not receipts from the TradingView broker emulator.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from itertools import zip_longest
 import math
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -83,6 +84,28 @@ class ReplayStep:
     fills: tuple[Fill, ...]
     position: Position | None
     standing_bracket: BracketOrder | None
+
+
+@dataclass(frozen=True, slots=True)
+class TraceScope:
+    source_code_hash: str
+    instrument: Literal["NQ", "MNQ"]
+    chart_symbol: str
+    timeframe: Literal["1m"]
+    history_origin: datetime
+    last_bar_open: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class TraceFill:
+    # Strategy reports can label fills with the candle's timestamp. Compare
+    # that label directly, including for orders processed at the candle close.
+    bar_open: datetime
+    kind: Literal["entry", "exit"]
+    side: Side
+    order_id: str
+    price: float
+    quantity: int
 
 
 def _positive_price(value: object) -> bool:
@@ -406,3 +429,63 @@ class PineOrbReferenceReplay:
             raise
         self._position, self._bracket = working_position, standing
         return ReplayStep(decision, tuple(fills), working_position, standing)
+
+
+def compare_native_trace(
+    bars: Iterable[tuple[Mapping, date]],
+    *,
+    bar_scope: TraceScope,
+    native_scope: TraceScope,
+    native_fills: Iterable[TraceFill],
+) -> int:
+    """Check ordered one-contract fill legs against a separately exported report.
+
+    Both scopes use the observed chart symbol and complete history, including
+    an explicit last candle. Normalize the report into candle-open labels and
+    preserve order within each candle. An exit leg's side is the position it
+    closes. A two-contract reversal has one exit leg and one entry leg.
+    """
+    if bar_scope != native_scope:
+        raise ValueError("orb_source_native_trace_scope_mismatch")
+    if not bar_scope.chart_symbol.strip() or bar_scope.timeframe != "1m":
+        raise ValueError("orb_source_native_trace_invalid_scope")
+    start, end = bar_scope.history_origin, bar_scope.last_bar_open
+    if (
+        any(
+            value.utcoffset() is None or value.second or value.microsecond for value in (start, end)
+        )
+        or start > end
+    ):
+        raise ValueError("orb_source_native_trace_invalid_window")
+
+    replay = PineOrbReferenceReplay(
+        source_code_hash=bar_scope.source_code_hash,
+        history_origin=start,
+        instrument=bar_scope.instrument,
+    )
+
+    def replayed_fills() -> Iterable[TraceFill]:
+        last = None
+        for bar, trading_day in bars:
+            opened = _closed_open(bar, bar_scope.instrument)
+            if opened > end:
+                raise ValueError("orb_source_native_trace_candles_outside_window")
+            try:
+                step = replay.step(bar, trading_day=trading_day)
+            except ValueError as error:
+                raise ValueError(f"{error} at candle {opened.isoformat()}") from error
+            last = opened
+            for fill in step.fills:
+                yield TraceFill(opened, fill.kind, fill.side, fill.order_id, fill.price, 1)
+        if last != end:
+            raise ValueError("orb_source_native_trace_candles_incomplete")
+
+    matched = 0
+    for modeled, native in zip_longest(replayed_fills(), native_fills):
+        if modeled is None or native is None or modeled != native:
+            raise ValueError(
+                f"orb_source_native_fill_mismatch at leg {matched + 1}: "
+                f"modeled={modeled!r}, native={native!r}"
+            )
+        matched += 1
+    return matched

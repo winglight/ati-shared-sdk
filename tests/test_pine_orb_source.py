@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -8,7 +9,10 @@ from ati_shared_sdk.common.pine_orb_source import (
     PineOrbReferenceReplay,
     PineOrbSource,
     Position,
+    TraceFill,
+    TraceScope,
     _standing_fill,
+    compare_native_trace,
 )
 
 
@@ -169,3 +173,75 @@ def test_source_identity_and_authoritative_closed_bar_are_required():
         owner.close(bar(1), trading_day=DAY, position=None)
     with pytest.raises(ValueError, match="requires_exchange_trading_day"):
         owner.close(bar(0), trading_day=None, position=None)
+
+
+@pytest.fixture
+def native_trace_fixture():
+    rows = [
+        (bar(i, high=104.0, low=96.0) if i < OPENING_START else bar(i), DAY)
+        for i in range(FIRST_SIGNAL)
+    ]
+    rows.extend(
+        [
+            (bar(40, opening=100.5, high=101.5, low=100, close=101, volume=10), DAY),
+            (bar(41, opening=100.5, high=101, low=99.25, close=99.5, volume=100), DAY),
+            (bar(42, opening=99.5, high=99.75, low=99.25, close=99.5), DAY),
+        ]
+    )
+    signal = ORIGIN + timedelta(minutes=40)
+    reversal = ORIGIN + timedelta(minutes=41)
+    end = ORIGIN + timedelta(minutes=42)
+    scope = TraceScope(SOURCE_CODE_HASH, "NQ", "CME_MINI:NQ1!", "1m", ORIGIN, end)
+    native = (
+        TraceFill(signal, "entry", "long", "L", 101.0, 1),
+        TraceFill(reversal, "exit", "long", "S", 99.5, 1),
+        TraceFill(reversal, "entry", "short", "S", 99.5, 1),
+    )
+    return rows, scope, native
+
+
+def test_compare_native_trace_uses_candle_labels_and_preserves_reversal_legs(native_trace_fixture):
+    rows, scope, native = native_trace_fixture
+    assert compare_native_trace(rows, bar_scope=scope, native_scope=scope, native_fills=native) == 3
+
+
+@pytest.mark.parametrize(
+    "mismatch", ["price", "order_id", "clock", "order", "quantity", "missing", "extra"]
+)
+def test_compare_native_trace_reports_the_first_different_leg(native_trace_fixture, mismatch):
+    rows, scope, native = native_trace_fixture
+    entry, closed, opened = native
+    changed = {
+        "price": [replace(closed, price=99.25), opened],
+        "order_id": [replace(closed, order_id="L-Exit"), opened],
+        "clock": [replace(closed, bar_open=opened.bar_open + timedelta(minutes=1)), opened],
+        "order": [opened, closed],
+        "quantity": [replace(closed, quantity=2), opened],
+        "missing": [],
+        "extra": [closed, opened, opened],
+    }
+    failed_leg = 4 if mismatch == "extra" else 2
+    with pytest.raises(ValueError, match=f"orb_source_native_fill_mismatch at leg {failed_leg}"):
+        compare_native_trace(
+            rows, bar_scope=scope, native_scope=scope, native_fills=[entry, *changed[mismatch]]
+        )
+
+
+def test_compare_native_trace_rejects_mismatched_instrument_and_truncated_bars(
+    native_trace_fixture,
+):
+    rows, scope, native = native_trace_fixture
+    foreign = replace(scope, instrument="MNQ", chart_symbol="CME_MINI:MNQ1!")
+    with pytest.raises(ValueError, match="orb_source_native_trace_scope_mismatch"):
+        compare_native_trace(rows, bar_scope=scope, native_scope=foreign, native_fills=native)
+    with pytest.raises(ValueError, match="orb_source_native_trace_candles_incomplete"):
+        compare_native_trace(rows[:-1], bar_scope=scope, native_scope=scope, native_fills=native)
+
+
+def test_compare_native_trace_does_not_turn_a_competing_fill_into_native_parity(
+    native_trace_fixture,
+):
+    rows, scope, native = native_trace_fixture
+    rows[41] = (bar(41, opening=101, high=101.5, low=94.5, close=95, volume=100), DAY)
+    with pytest.raises(ValueError, match="competing_close_orders_need_native_trace"):
+        compare_native_trace(rows, bar_scope=scope, native_scope=scope, native_fills=native)

@@ -98,3 +98,12 @@ could change fills, and equal-distance dual touches. The published MNQ
 report contains bracket exits only. It does not establish the order between
 an opposite entry, its new bracket, and a coincident close request on NQ.
 This reference is not registered as a Studio execution owner.
+
+`compare_native_trace` compares a separate native report with that reference.
+Supply the symbol exactly as recorded by the chart, Pine code hash, 1m
+timeframe, replay origin and last candle from both sources. Each native row
+identifies the order ID, entry or exit side, price, quantity and candle-open
+label. Preserve the reported order within each candle and split a direct
+reversal into its one-contract closing and opening legs. A match means every
+supplied leg agrees at this resolution. A different or missing leg reports
+its first position in the sequence, and unproved broker paths stop the replay.
