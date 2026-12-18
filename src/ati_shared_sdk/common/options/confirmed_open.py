@@ -1,15 +1,18 @@
 """Exact user-confirmed limit order submitted by the authenticated Options service."""
+from datetime import date
 from typing import Literal
 from pydantic import model_serializer, model_validator
 
 from .account_evidence import EvidenceModel, Hash, Identifier, account_key
-from .canonical import digest
+from .canonical import decimal_value, digest, utc_datetime
 from .contract import content_hash
 from .economics import execution_legs
 from .errors import require
+from .intraday_paper import copilot_paper_order
 from .models import OptionExecutionSpec, OptionOrderGroupCommand
 from .protection import ProtectionOrdersQuery
 from .profit_target_trail import supports_profit_target_trail
+from .schedule import ny_date
 
 
 class ConfirmedOptionOpen(EvidenceModel):
@@ -45,10 +48,22 @@ class ConfirmedOptionOpen(EvidenceModel):
         require(self.order_id.startswith('auto_') == bool(self.automation_grant_id),
                 'PAPER_SCOPE_INVALID', 'Automatic order identity requires a recorded paper grant.')
         if self.automation_grant_id:
-            require(self.spec.execution_target.environment == 'PAPER' and self.spec.groups == 1 and len(self.spec.legs) == 1
-                    and self.spec.legs[0].ratio == 1 and self.spec.legs[0].contract.underlying == 'QQQ'
+            require(self.spec.execution_target.environment == 'PAPER' and len(self.spec.legs) == 1
+                    and self.spec.legs[0].ratio == 1
                     and self.spec.legs[0].contract.multiplier == 100 and self.spec.exit_policy.overnight == 'DENY',
-                    'PAPER_SCOPE_INVALID', 'An automatic grant applies only to one intraday long QQQ PAPER contract.')
+                    'PAPER_SCOPE_INVALID', 'An automatic opening must be an intraday long PAPER option.')
+            contract = self.spec.legs[0].contract
+            if copilot_paper_order(self.order_id):
+                dte = (date.fromisoformat(contract.expiry) - date.fromisoformat(entry.trade_date)).days
+                due = utc_datetime(self.spec.exit_policy.due_at)
+                require(0 <= dte <= 30 and 1 <= self.spec.groups <= min(100, self.spec.risk_policy.max_contracts)
+                        and decimal_value(self.spec.order_policy.entry_signed_limit) > 0
+                        and ny_date(utc_datetime(entry.valid_from)) == ny_date(due) == entry.trade_date
+                        and utc_datetime(entry.entry_deadline) < due,
+                        'PAPER_SCOPE_INVALID', 'The scheduled quantity, expiry or intraday window is invalid.')
+            else:
+                require(self.spec.groups == 1 and contract.underlying == 'QQQ',
+                        'PAPER_SCOPE_INVALID', 'A legacy grant covers only one long QQQ contract.')
         require(len(self.order_id) <= 120, 'CONFIRMED_OPEN_INVALID', 'Order identity is too long.')
         require(not self.trail_stop_enabled or self.spec.plan_profile != 'T07',
                 'EXIT_RULE_INVALID', 'Trail Stop and an explicit T07 trailing rule are separate choices.')
