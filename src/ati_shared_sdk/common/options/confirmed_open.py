@@ -1,18 +1,54 @@
 """Exact user-confirmed limit order submitted by the authenticated Options service."""
 from datetime import date
-from typing import Literal
+from typing import Literal, Sequence
 from pydantic import model_serializer, model_validator
 
 from .account_evidence import EvidenceModel, Hash, Identifier, account_key
-from .canonical import decimal_value, digest, utc_datetime
+from .canonical import decimal_string, decimal_value, digest, exact_sum, utc_datetime
 from .contract import content_hash
-from .economics import execution_legs
-from .errors import require
+from .economics import execution_legs, expiry_risk
+from .errors import OptionDomainError, require
 from .intraday_paper import copilot_paper_order
-from .models import OptionExecutionSpec, OptionOrderGroupCommand
+from .models import EconomicLeg, OptionExecutionSpec, OptionOrderGroupCommand, OptionPlanSpec
 from .protection import ProtectionOrdersQuery
 from .profit_target_trail import supports_profit_target_trail
 from .schedule import ny_date
+from .semantics import validate_legs, validate_semantics
+
+
+def copilot_structure(legs: Sequence[EconomicLeg]) -> Literal['LONG', 'DEBIT_VERTICAL']:
+    """Classify by canonical contract and strike order, independently of leg display order."""
+    require(len(legs) in (1, 2), 'PAPER_SCOPE_INVALID', 'Only longs and debit verticals are supported.')
+    wire = [leg.model_dump(mode='json') for leg in legs]
+    right = 'CALL' if legs[0].contract.right == 'C' else 'PUT'
+    family = f'LONG_{right}' if len(legs) == 1 else f'{right}_DEBIT_VERTICAL'
+    try:
+        for leg in wire:
+            validate_semantics('CanonicalContract', leg['contract'])
+        validate_legs(wire, family)
+    except OptionDomainError as exc:
+        raise OptionDomainError('PAPER_SCOPE_INVALID', 'Expected a standard long or a 1:1 debit vertical.') from exc
+    return 'LONG' if len(legs) == 1 else 'DEBIT_VERTICAL'
+
+
+def copilot_entry_structure(spec: OptionPlanSpec | OptionExecutionSpec) -> Literal['LONG', 'DEBIT_VERTICAL']:
+    """Check the net entry and total cash risk before reservation and native execution."""
+    structure = copilot_structure(spec.legs)
+    contracts = spec.groups * sum(abs(leg.ratio) for leg in spec.legs)
+    limit = decimal_value(spec.order_policy.entry_signed_limit)
+    slip = decimal_value(spec.order_policy.max_adverse_slippage)
+    require(1 <= contracts <= min(100, spec.risk_policy.max_contracts) and limit > 0 and slip >= 0,
+            'PAPER_SCOPE_INVALID', 'The scheduled contract count or net debit is invalid.')
+    worst = exact_sum([limit, slip])
+    if structure == 'DEBIT_VERTICAL':
+        first, second = (decimal_value(leg.contract.strike) for leg in spec.legs)
+        width = exact_sum([first, second.copy_negate()]).copy_abs()
+        require(worst < width, 'PAPER_SCOPE_INVALID', 'Net debit including slippage must be below spread width.')
+    payoff = expiry_risk(spec.legs, groups=spec.groups, entry_signed_price=decimal_string(worst))
+    require(not payoff.unbounded and payoff.max_loss_cash is not None
+            and payoff.max_loss_cash <= decimal_value(spec.risk_policy.max_loss_cash),
+            'PAPER_SCOPE_INVALID', 'Combined loss at the worst allowed price exceeds the order risk limit.')
+    return structure
 
 
 class ConfirmedOptionOpen(EvidenceModel):
@@ -48,21 +84,20 @@ class ConfirmedOptionOpen(EvidenceModel):
         require(self.order_id.startswith('auto_') == bool(self.automation_grant_id),
                 'PAPER_SCOPE_INVALID', 'Automatic order identity requires a recorded paper grant.')
         if self.automation_grant_id:
-            require(self.spec.execution_target.environment == 'PAPER' and len(self.spec.legs) == 1
-                    and self.spec.legs[0].ratio == 1
-                    and self.spec.legs[0].contract.multiplier == 100 and self.spec.exit_policy.overnight == 'DENY',
-                    'PAPER_SCOPE_INVALID', 'An automatic opening must be an intraday long PAPER option.')
+            require(self.spec.execution_target.environment == 'PAPER' and self.spec.exit_policy.overnight == 'DENY',
+                    'PAPER_SCOPE_INVALID', 'An automatic opening must be an intraday PAPER order.')
             contract = self.spec.legs[0].contract
             if copilot_paper_order(self.order_id):
+                copilot_entry_structure(self.spec)
                 dte = (date.fromisoformat(contract.expiry) - date.fromisoformat(entry.trade_date)).days
                 due = utc_datetime(self.spec.exit_policy.due_at)
-                require(0 <= dte <= 30 and 1 <= self.spec.groups <= min(100, self.spec.risk_policy.max_contracts)
-                        and decimal_value(self.spec.order_policy.entry_signed_limit) > 0
+                require(0 <= dte <= 30
                         and ny_date(utc_datetime(entry.valid_from)) == ny_date(due) == entry.trade_date
                         and utc_datetime(entry.entry_deadline) < due,
                         'PAPER_SCOPE_INVALID', 'The scheduled quantity, expiry or intraday window is invalid.')
             else:
-                require(self.spec.groups == 1 and contract.underlying == 'QQQ',
+                require(self.spec.groups == 1 and contract.underlying == 'QQQ' and len(self.spec.legs) == 1
+                        and self.spec.legs[0].ratio == 1 and contract.multiplier == 100,
                         'PAPER_SCOPE_INVALID', 'A legacy grant covers only one long QQQ contract.')
         require(len(self.order_id) <= 120, 'CONFIRMED_OPEN_INVALID', 'Order identity is too long.')
         require(not self.trail_stop_enabled or self.spec.plan_profile != 'T07',
