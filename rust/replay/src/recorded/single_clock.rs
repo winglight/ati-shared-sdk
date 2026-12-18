@@ -948,6 +948,7 @@ pub(super) struct Program<'a> {
     stateful: bool,
     volatility_gate: Option<volatility_gate::Gate>,
     trend_guard: Option<trend_guard::Guard<'a>>,
+    matching_minutes: Option<Arc<[Bar]>>,
     #[cfg(feature = "studio-script")]
     coded_signal: Option<CodedSignal<'a>>,
 }
@@ -1721,7 +1722,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         trend_guard::Guard::compile(workflow, guard, (symbol,timeframe))
     }).transpose()?;
     let program = Program { symbol, timeframe, width, features, additional_features, named_features, anchor_width,
-        steps, names, rules, router, lifecycle, feedback, stateful, volatility_gate, trend_guard,
+        steps, names, rules, router, lifecycle, feedback, stateful, volatility_gate, trend_guard, matching_minutes: None,
         #[cfg(feature = "studio-script")]
         coded_signal: scripted.then(|| {
             let projection = if signal_guards.iter().any(|id| {
@@ -1829,7 +1830,7 @@ fn compile_unconfigured_agent<'a>(
         symbol, timeframe, width, features, additional_features: Vec::new(), named_features: None, anchor_width: names.len(),
         steps: Vec::new(), names, rules: None, router: None, lifecycle: true, feedback: false,
         stateful: workflow["workflowConfig"]["evaluationMode"] == "stateful_bar",
-        volatility_gate: None, trend_guard: None,
+        volatility_gate: None, trend_guard: None, matching_minutes: None,
         #[cfg(feature = "studio-script")]
         coded_signal: None,
     })
@@ -2164,6 +2165,10 @@ impl<'workflow> Program<'workflow> {
         }
     }
 
+    pub(super) fn bind_matching_minutes(&mut self, rows: &Arc<[Bar]>) {
+        self.matching_minutes = Some(Arc::clone(rows));
+    }
+
     fn directional_kernels(&mut self) -> Vec<&mut technical::DirectionalMovement> {
         let mut kernels = self.features.directional_kernels().collect::<Vec<_>>();
         for features in &mut self.additional_features {
@@ -2388,6 +2393,11 @@ impl<'workflow> Program<'workflow> {
         mut ledger: lifecycle::Ledger<'a>, mut capture: report::Capture<'_>,
         plan: &'a report::Plan, score_start: i64, digest: String, mut projected_signals: Option<&mut super::ml_projection::ProjectedSignals>,
     ) -> Result<ReportInput> {
+        let matching_minutes = if plan.minute_matching {
+            Some(self.matching_minutes.take().filter(|rows| !rows.is_empty())
+                .ok_or_else(|| invalid("minute_matching_bound_1m_source_required"))?)
+        } else { None };
+        let mut previous_decision_close = None;
         self.bind_cash(plan)?;
         if self.router.is_some() && plan.entry_capacity.is_some() {
             return Err(invalid("routed positions require a single fill-confirmed owner"));
@@ -2536,7 +2546,11 @@ impl<'workflow> Program<'workflow> {
                 gate.observe(bar);
             }
             let snapshot = (bar.start >= score_start).then(|| ledger.feedback_snapshot()).flatten();
-            let mut open = ledger.open_source_bar(bar, daily)?;
+            let mut open = if let Some(minutes) = &matching_minutes {
+                let result = ledger.open_minute_matched_bar(bar, minutes, previous_decision_close)?;
+                previous_decision_close = Some(bar.end);
+                result
+            } else { ledger.open_source_bar(bar, daily)? };
             if let Some(projected) = &mut projected_signals {
                 if bar.start >= score_start {
                     let batch = projected.at(bar.start, ledger.current_atr())?;

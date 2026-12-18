@@ -177,6 +177,10 @@ pub(super) fn build(
     if let ReportReplay::SingleClock(report) = &input.replay && let Some(accounting) = &report.source_accounting {
         execution["sourceExecutionAccounting"] = accounting.clone();
     }
+    if request["execution"]["strategyEntryGeometry"]["matchingTimeframe"] == "1m" {
+        execution["decisionTimeframe"] = request["timeframe"].clone();
+        execution["matchingTimeframe"] = json!("1m");
+    }
     let mut unavailable = serde_json::Map::new();
     if let Some(reason) = data.annualized_reason {
         unavailable.insert("annualizedReturn".into(), json!(reason));
