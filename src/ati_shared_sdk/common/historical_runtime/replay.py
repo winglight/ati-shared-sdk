@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from copy import deepcopy
+import math
 import time
 from datetime import UTC, datetime
 from typing import Any, Mapping
@@ -41,8 +42,11 @@ from .state import _OpenPosition, _ReplaySession
 from .signals import record_historical_signal_batch
 from .ee_context_copy import clone_ee_context
 from .contracts import HistoricalReplayPolicies
-from .entry_geometry import entry_geometry_rejection
+from .entry_geometry import bind_closed_entry_signal, entry_geometry_rejection, update_opening_range_atr
 from .minute_matching import MinuteMatching
+from ati_shared_sdk.common.strategy_execution import (
+    opening_range_protection_for_request, validate_strategy_entry_geometry_ee,
+)
 from .execution_feedback import bind_execution_feedback
 from .event_trace import emit_trace, trace_signal_batch, trace_source_key
 from ati_shared_sdk.common.execution_feedback import execution_feedback_ref_from_signal
@@ -105,7 +109,7 @@ def _advance_lot_open(
     self, *, state, request, session, position, pending_order, pending_exit_order,
     bar, index, current_time, cash, point_value, ee_spec, ee_atr_values,
     session_policy, market_close_rule, observer, entry_day_timezone,
-    risk_spec, portfolio_positions=None, on_fill=None,
+    risk_spec, portfolio_positions=None, on_fill=None, opening_range=False,
 ):
     """One lot's opening fills; all lots use the same native cash/fee owner."""
     if position is not None:
@@ -135,6 +139,11 @@ def _advance_lot_open(
                 observer.pending_terminal(pending_order, current_time)
             pending_order = None
             pending_exit_order = None
+    if opening_range and position is not None:
+        self._update_excursion(position, float(bar["open"]))
+        position, cash = self._close_if_stop_or_target_hit(
+            state=state, position=position, bar=bar, cash=cash, point_value=point_value, at_open=True,
+        )
     if (getattr(request.execution, "cashSessionHold", None) and position is not None and pending_exit_order is None
             and (deadline := next_cash_close_after_entry(position.entry_time)) is not None and current_time >= deadline):
         # A missing closing bar supplies no decision or fill. Use the first
@@ -420,14 +429,15 @@ def _advance_lot_exits(
     self, *, state, request, session, position, pending_order, pending_exit_order,
     bar, index, cash, point_value, signal, raw_signal, ee_spec, ee_atr_values,
     session_policy, market_close_rule, risk_spec, order_spec, observer, current_time,
-    minute_matching=False,
+    minute_matching=False, opening_range=None, opening_range_atr=None,
 ):
     """Apply protection, position Risk and Exit Engine decisions."""
     if not minute_matching:
         position, cash, pending_order, pending_exit_order = _advance_lot_protection(
             self, state=state, position=position, pending_order=pending_order, pending_exit_order=pending_exit_order,
             bar=bar, timeframe=request.timeframe, cash=cash, point_value=point_value,
-            session_policy=session_policy, market_close_rule=market_close_rule, observer=observer, current_time=current_time,
+            session_policy=session_policy, market_close_rule=market_close_rule, observer=observer,
+            current_time=current_time, minute_matching=opening_range is not None,
         )
     if position is not None:
         position_risk = self._position_risk_exit_decision(
@@ -458,7 +468,25 @@ def _advance_lot_exits(
                 observer.pending_terminal(pending_order, current_time)
             pending_order = None
             pending_exit_order = None
-    if position is not None:
+    if position is not None and opening_range is not None:
+        from .prices import _on_grid, execution_price_increment
+
+        close = float(bar["close"])
+        direction = 1 if position.side == "LONG" else -1
+        if (position.opening_range_trail_active or
+                (close - position.entry_price) * direction >= opening_range.activationProfitPoints):
+            position.opening_range_trail_active = True
+            distance = (opening_range_atr * opening_range.atrMultiple
+                        if opening_range_atr is not None else None)
+            anchor = close - direction * distance if distance is not None and math.isfinite(distance) else position.entry_price
+            price = _on_grid(anchor, execution_price_increment(position.symbol), up=position.side == "SHORT")
+            stop = max((price, position.entry_price, position.stop_loss), key=lambda value: value * direction)
+            if stop != position.stop_loss:
+                position.stop_loss = stop
+                emit_trace("EE_DECISION", timestamp=self._bar_close_timestamp(bar, request.timeframe),
+                    action="MOVE_STOP", ruleId="opening_range_protection.atr_trail", price=stop,
+                    source_key=position.entry_order.get("sourceSignalKey"))
+    elif position is not None:
         if ee_spec is not None and position.ee_context is not None:
             bar_close_time = self._bar_close_timestamp(bar, request.timeframe)
             signal_action, signal_side = ee_signal_context_from_action(
@@ -918,6 +946,13 @@ async def replay_history_batch(
     bars = market_data.primary_bars
     risk_spec = self._effective_risk_spec(workflow, request)
     minute_matching = MinuteMatching.from_request(request, market_data, ee_spec, risk_spec)
+    opening_range = opening_range_protection_for_request(request)
+    if opening_range is not None:
+        validate_strategy_entry_geometry_ee(ee_spec, request.execution.strategyEntryGeometry)
+        groups = risk_spec.get("rules")
+        if (isinstance(groups, Mapping) and any(rule.get("enabled", True)
+                for rule in (groups.get("account") or ()) if isinstance(rule, Mapping))):
+            raise ValueError("opening_range_protection_account_intrabar_rules_unsupported")
     require_daily_execution_capabilities(request, risk_spec, ee_spec)
     source_entry_limit = getattr(request.execution, "strategyEntryCountLimit", None)
     risk_entry_limit = daily_entry_limit(risk_spec)
@@ -999,6 +1034,21 @@ async def replay_history_batch(
         pending_exit_order = session.pending_exit_order
         if getattr(state, 'source_account_exhausted', False):
             return session
+    if opening_range is not None:
+        from ati_shared_sdk.common.source_execution_contract import PineAtrState
+
+        identity = opening_range.model_dump_json()
+        if session.opening_range_atr is None:
+            if session.processed_bars:
+                raise ValueError("opening_range_protection_missing_atr_checkpoint")
+            session.opening_range_atr = PineAtrState(length=opening_range.atrPeriod, identity=identity)
+            if bars:
+                for row in getattr(bars, "history_context", None) or ():
+                    if row["timestamp"] >= bars[0]["timestamp"]:
+                        break
+                    update_opening_range_atr(session.opening_range_atr, row)
+        elif session.opening_range_atr.identity != identity:
+            raise ValueError("opening_range_protection_changed_atr_checkpoint")
     from .source_execution import bind_source_execution
     source_execution = bind_source_execution(session, workflow, request, bars, risk_spec, ee_spec,
         receipt=getattr(market_data, 'source_execution_history_receipt', None))
@@ -1305,6 +1355,10 @@ async def replay_history_batch(
             )
         raw_signal = signals[index] if signals is not None else None
         decision_close = minute_matching.decision_close(bar) if minute_matching is not None else None
+        opening_range_atr = None
+        if opening_range is not None:
+            decision_close = self._bar_close_timestamp(bar, request.timeframe)
+            opening_range_atr = update_opening_range_atr(session.opening_range_atr, bar)
         open_bar = opening_view(bar)
         if minute_matching is not None and (pending_order is not None or position is not None):
             if (pending_order is not None
@@ -1325,6 +1379,7 @@ async def replay_history_batch(
             point_value=point_value, ee_spec=ee_spec, ee_atr_values=ee_atr_values,
             session_policy=session_policy, market_close_rule=market_close_rule,
             observer=observer, entry_day_timezone=entry_day_timezone, risk_spec=risk_spec,
+            opening_range=opening_range is not None,
         )
         if minute_matching is not None and position is not None:
             for minute_bar in minute_matching.span(current_time, decision_close):
@@ -1406,8 +1461,9 @@ async def replay_history_batch(
         source_signal_identity = ({k:raw_signal.get(k) for k in ('action','side','intent','quantity','symbol','orderType')}
                                   if source_execution is not None and raw_signal is not None else None)
         raw_signal = bind_daily_signal(raw_signal, bar)
-        if minute_matching is not None:
-            raw_signal = minute_matching.bind_signal(self, raw_signal, decision_close)
+        if decision_close is not None:
+            raw_signal = bind_closed_entry_signal(self, raw_signal, decision_close,
+                contract="minute_matching" if minute_matching is not None else "opening_range_protection")
         record_historical_signal_batch(state, raw_signal, self._signal_timestamp_value)
         raw_signal = frozen_entry_quantities(request.execution, raw_signal)
         if request.unified_runtime_shadow is not None:
@@ -1547,6 +1603,7 @@ async def replay_history_batch(
                 market_close_rule=market_close_rule, risk_spec=risk_spec,
                 order_spec=order_spec, observer=observer, current_time=current_time,
                 minute_matching=minute_matching is not None,
+                opening_range=opening_range, opening_range_atr=opening_range_atr,
             )
             if (getattr(request.execution.fill_model, "sameOpenReentry", False)
                     and position is not None and pending_exit_order is not None

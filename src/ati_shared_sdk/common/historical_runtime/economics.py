@@ -665,6 +665,18 @@ class HistoricalEconomicsMixin:
         if reference_take_profit:
             new_position.entry_order["referenceTakeProfitProtection"] = True
         self._initialize_exit_targets(new_position, ee_spec, ee_atr)
+        geometry = getattr(state.request.execution, "strategyEntryGeometry", None)
+        if geometry is not None and geometry.openingRangeProtection is not None:
+            from ati_shared_sdk.common.pricing_defaults import normalize_stop_order_price
+            from .entry_geometry import opening_range_prices
+            from .prices import _on_grid, execution_price_increment
+
+            stop, target = opening_range_prices(geometry.openingRangeProtection,
+                signal["referenceLevels"], normalized_side)
+            new_position.stop_loss = normalize_stop_order_price(
+                stop, symbol=new_position.symbol, side=normalized_side.lower())
+            new_position.take_profit = _on_grid(target, execution_price_increment(new_position.symbol),
+                up=normalized_side == "LONG") if target is not None else None
         sizing_reason = size_frozen_position(state.request.execution, new_position,
             equity=entry_equity, point_value=point_value)
         if sizing_reason:

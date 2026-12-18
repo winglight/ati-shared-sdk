@@ -120,8 +120,10 @@ impl Audit {
         let receipt = input.facts.account.as_ref().ok_or_else(|| invalid("missing account receipt"))?;
         let bars = input.facts.execution.bars;
         let daily_clock = request["execution"]["dailyExecutionClock"].is_object();
-        let decision_delay = if daily_clock { 0 } else { input.spec.primary_bar_seconds };
-        let final_decision = input.facts.execution.last_bar + decision_delay;
+        let geometry = &request["execution"]["strategyEntryGeometry"];
+        let closed_entry_clock = geometry["matchingTimeframe"] == "1m" || geometry["openingRangeProtection"].is_object();
+        let decision_delay = if daily_clock || closed_entry_clock { 0 } else { input.spec.primary_bar_seconds };
+        let final_decision = input.facts.execution.last_bar + if daily_clock { 0 } else { input.spec.primary_bar_seconds };
         let capacity = !request["execution"]["entryCapacitySpec"].is_null();
         require(receipt.advance_count == 2 * bars || capacity && receipt.advance_count >= 2 * bars,
             "account observations fail bar coverage")?;
@@ -559,10 +561,16 @@ impl Audit {
                         pending_entry.take().filter(|(owner,_)|*owner == key).map(|(_,sequence)|sequence)
                     }.ok_or_else(||invalid("fill has no pending entry"))?;
                     let quantity = lot.entry.quantity;
+                    let exact_boundary = closed_entry_clock && lot.entry.time == lot.entry.source
+                        && sources.get(&(lot.entry.source, lot.entry.source_occurrence)).is_some_and(|source| {
+                            let metadata = &source.signal["metadata"];
+                            metadata["nextBarOpenContract"] == "exact_next_open.v1"
+                                && metadata["expectedNextBarOpenEpoch"].as_f64() == Some(lot.entry.time as f64)
+                        });
                     require(
                         lot.entry.time == *time
                             && active.is_none()
-                            && (lot.entry.time > lot.entry.source || input.spec.model_report.is_some()
+                            && (lot.entry.time > lot.entry.source || exact_boundary || input.spec.model_report.is_some()
                                 && execution["fillModel"] == "bar_close" && lot.entry.time == lot.entry.source)
                             && lot.entry.price > 0.0
                             && quantity > 0.0,

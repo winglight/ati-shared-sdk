@@ -12,6 +12,7 @@ mod entry_risk;
 mod feature_decimal;
 mod feedback;
 pub(super) mod lifecycle;
+mod opening_range;
 mod machine;
 pub(super) mod market_close;
 mod market_regime;
@@ -2448,6 +2449,10 @@ impl<'workflow> Program<'workflow> {
         }
         #[cfg(feature = "studio-script")]
         let script = self.coded_signal.take();
+        #[cfg(feature = "studio-script")]
+        if plan.opening_range.is_some() && script.is_some() {
+            return Err(invalid("opening_range_protection_requires_native_rule_signals"));
+        }
         #[cfg(feature = "studio-script")]
         let mut script_vm = script.as_ref().map(|script| script_vm::ScriptVm::install(script.config)).transpose()?;
         #[cfg(feature = "studio-script")]
