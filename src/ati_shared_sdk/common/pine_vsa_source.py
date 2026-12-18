@@ -7,14 +7,18 @@ relevant closed candles. This module is an offline comparison reference.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import zip_longest
 import math
 from typing import Literal
 
+from .historical_runtime.prices import protective_order_level
+
 
 TRADINGVIEW_SCRIPT_ID = "wPuAT5a1"
+SOURCE_CODE_HASH = "97ddcf55510778bd8a1b539f6a56c92537f9e442fd9b1e0e3d8edda3bca708f9"
 _BAR_DURATION = timedelta(minutes=5)
 _TICK = 0.25
 Side = Literal["long", "short"]
@@ -110,20 +114,20 @@ def _on_tick(price: float) -> bool:
     return abs(round(ticks) - ticks) <= 1e-9
 
 
-def _crosses_level(price: float, level: float, *, rising: bool) -> bool:
-    if _on_tick(level):
-        tick_level = round(level / _TICK) * _TICK
-        return price >= tick_level if rising else price <= tick_level
-    floor, ceiling = math.floor(level / _TICK) * _TICK, math.ceil(level / _TICK) * _TICK
-    if price == (floor if rising else ceiling):
-        raise ValueError("vsa_unverified_bracket_tick_rounding")
-    return price >= ceiling if rising else price <= floor
+def _executable_bracket(bracket: VsaBracket) -> tuple[float, float]:
+    buy = bracket.side == "short"
+    return (
+        protective_order_level(bracket.stop, _TICK, stop=True, buy=buy),
+        protective_order_level(bracket.limit, _TICK, stop=False, buy=buy),
+    )
 
 
 def _opening_touch(bar: _Bar, bracket: VsaBracket) -> Literal["stop", "target"] | None:
-    if _crosses_level(bar.open, bracket.stop, rising=bracket.side == "short"):
+    stop, target = _executable_bracket(bracket)
+    direction = 1 if bracket.side == "long" else -1
+    if (bar.open - stop) * direction <= 0:
         return "stop"
-    if _crosses_level(bar.open, bracket.limit, rising=bracket.side == "long"):
+    if (bar.open - target) * direction >= 0:
         return "target"
     return None
 
@@ -132,21 +136,41 @@ def _intrabar_touch(
     bar: _Bar, bracket: VsaBracket,
 ) -> tuple[float, Literal["stop", "target"]] | None:
     long = bracket.side == "long"
-    stop_extreme, target_extreme = (bar.low, bar.high) if long else (bar.high, bar.low)
-    stop_hit = _crosses_level(stop_extreme, bracket.stop, rising=not long)
-    target_hit = _crosses_level(target_extreme, bracket.limit, rising=long)
+    stop, target = _executable_bracket(bracket)
+    stop_hit = bar.low <= stop if long else bar.high >= stop
+    target_hit = bar.high >= target if long else bar.low <= target
     if stop_hit and target_hit:
         high_distance, low_distance = bar.high - bar.open, bar.open - bar.low
         if high_distance == low_distance:
             raise ValueError("vsa_unverified_equal_distance_ohlc_path")
         target_hit = (high_distance < low_distance) == long
         stop_hit = not target_hit
-    if not stop_hit and not target_hit:
-        return None
-    price = bracket.stop if stop_hit else bracket.limit
-    if not _on_tick(price):
-        raise ValueError("vsa_unverified_bracket_tick_rounding")
-    return round(price / _TICK) * _TICK, "stop" if stop_hit else "target"
+    if target_hit:
+        return target, "target"
+    if stop_hit:
+        return stop, "stop"
+    return None
+
+
+def _chart_opens(intervals: Iterable[tuple[datetime, datetime]]) -> Iterator[datetime]:
+    previous_end: datetime | None = None
+    for opened, closed in intervals:
+        if any(
+            not isinstance(stamp, datetime)
+            or stamp.utcoffset() is None
+            or stamp.minute % 5
+            or stamp.second
+            or stamp.microsecond
+            for stamp in (opened, closed)
+        ):
+            raise ValueError("vsa_chart_intervals_require_aware_five_minute_boundaries")
+        opened, closed = opened.astimezone(UTC), closed.astimezone(UTC)
+        if opened >= closed or (previous_end is not None and opened < previous_end):
+            raise ValueError("vsa_chart_intervals_require_ordered_disjoint_windows")
+        while opened < closed:
+            yield opened
+            opened += _BAR_DURATION
+        previous_end = closed
 
 
 class PineVsaReferenceReplay:
@@ -157,10 +181,11 @@ class PineVsaReferenceReplay:
         *,
         script_id: str,
         history_origin: datetime,
+        source_code_hash: str,
         commission_per_contract: float = 0.0,
         slippage_ticks: int = 0,
     ):
-        if script_id != TRADINGVIEW_SCRIPT_ID:
+        if script_id != TRADINGVIEW_SCRIPT_ID or source_code_hash != SOURCE_CODE_HASH:
             raise ValueError("vsa_reference_requires_published_script")
         if not isinstance(history_origin, datetime) or history_origin.utcoffset() is None:
             raise ValueError("vsa_reference_requires_history_origin")
@@ -181,6 +206,15 @@ class PineVsaReferenceReplay:
         self._previous_open: datetime | None = None
         self._position: Side | None = None
         self._previous_decision: VsaDecision | None = None
+
+    def replay_chart(
+        self, rows: Iterable[Mapping], *, matching_intervals: Iterable[tuple[datetime, datetime]],
+    ) -> Iterator[VsaReplayStep]:
+        """Replay one complete chart grid from its independently supplied clock."""
+        for row, expected in zip_longest(rows, _chart_opens(matching_intervals)):
+            if row is None or expected is None or row.get("timestamp") != expected:
+                raise ValueError("vsa_chart_candle_clock_mismatch")
+            yield self.step(row)
 
     def step(self, row: Mapping) -> VsaReplayStep:
         bar = _Bar.read(row)

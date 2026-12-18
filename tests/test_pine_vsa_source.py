@@ -2,7 +2,9 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from ati_shared_sdk.common.pine_vsa_source import PineVsaReferenceReplay, TRADINGVIEW_SCRIPT_ID
+from ati_shared_sdk.common.pine_vsa_source import (
+    PineVsaReferenceReplay, SOURCE_CODE_HASH, TRADINGVIEW_SCRIPT_ID, VsaBracket, _Bar, _intrabar_touch,
+)
 
 
 ORIGIN = datetime(2024, 1, 3, 14, 30, tzinfo=UTC)
@@ -23,7 +25,7 @@ def bar(index, *, opening=1050, high=1100, low=1000, close=1050, volume=10):
 
 
 def seed_and_signal(**costs):
-    replay = PineVsaReferenceReplay(script_id=TRADINGVIEW_SCRIPT_ID, history_origin=ORIGIN, **costs)
+    replay = PineVsaReferenceReplay(script_id=TRADINGVIEW_SCRIPT_ID, source_code_hash=SOURCE_CODE_HASH, history_origin=ORIGIN, **costs)
     for index in range(18):
         assert replay.step(bar(index)).decision.entry_side is None
     replay.step(bar(18, close=1000))
@@ -109,7 +111,7 @@ def test_equal_distance_and_opening_reversal_conflicts_fail_without_advancing_re
 
 
 def test_undefined_delta_breaks_the_previous_bar_flip():
-    replay = PineVsaReferenceReplay(script_id=TRADINGVIEW_SCRIPT_ID, history_origin=ORIGIN)
+    replay = PineVsaReferenceReplay(script_id=TRADINGVIEW_SCRIPT_ID, source_code_hash=SOURCE_CODE_HASH, history_origin=ORIGIN)
     for index in range(17):
         replay.step(bar(index))
     replay.step(bar(17, close=1000))
@@ -120,17 +122,17 @@ def test_undefined_delta_breaks_the_previous_bar_flip():
     assert no_entry.position is None
 
 
-def test_fractional_touch_is_not_published_as_a_pine_fill():
+def test_fractional_stop_waits_for_the_executable_tick():
     replay = seed_and_signal()
     result = replay.step(bar(20, high=1070, low=1000.25))
     assert result.next_bracket.stop == pytest.approx(990.2475)
-    with pytest.raises(ValueError, match="tick_rounding"):
-        replay.step(bar(21, high=1060, low=990.25))
-    assert replay.step(bar(21, high=1060, low=990.5)).position == "long"
+    retained = replay.step(bar(21, high=1060, low=990.25))
+    assert retained.fills == ()
+    assert retained.position == "long"
 
 
 def test_closed_scope_and_history_origin_required():
-    replay = PineVsaReferenceReplay(script_id=TRADINGVIEW_SCRIPT_ID, history_origin=ORIGIN)
+    replay = PineVsaReferenceReplay(script_id=TRADINGVIEW_SCRIPT_ID, source_code_hash=SOURCE_CODE_HASH, history_origin=ORIGIN)
     with pytest.raises(ValueError, match="history_origin_mismatch"):
         replay.step(bar(1))
     unclosed = dict(bar(0), is_closed=False)
@@ -139,3 +141,43 @@ def test_closed_scope_and_history_origin_required():
     assert replay.step(bar(0)).position is None
     with pytest.raises(ValueError, match="bars_out_of_order"):
         replay.step(bar(0))
+
+
+@pytest.mark.parametrize(
+    "scope,side,stop,target,opening,high,low,price,reason",
+    [
+        ("2024-01-18", "short", 16860.25 * 1.01, 16858.75 * 0.965, 16996.75, 17047.5, 16995.5, 17029, "stop"),
+        ("2024-04-25", "short", 17572.75 * 1.01, 17567.5 * 0.965, 17567.75, 17788, 17547, 17748.5, "stop"),
+        ("2024-07-30", "long", 18927.75 * 0.99, 18939.25 * 1.035, 18938.5, 18955.5, 18726.75, 18738.25, "stop"),
+        ("2025-04-07", "long", 17219.5 * 0.99, 17261.5 * 1.035, 17261.5, 18121.75, 17253.75, 17865.75, "target"),
+    ],
+)
+def test_native_bracket_prices(scope, side, stop, target, opening, high, low, price, reason):
+    observed = _Bar.read(bar(0, opening=opening, high=high, low=low, close=opening))
+    assert _intrabar_touch(observed, VsaBracket(side, stop, target)) == (price, reason), scope
+
+
+def test_vsa_rejects_different_source_code():
+    with pytest.raises(ValueError, match="requires_published_script"):
+        PineVsaReferenceReplay(
+            script_id=TRADINGVIEW_SCRIPT_ID, source_code_hash="0" * 64, history_origin=ORIGIN,
+        )
+
+
+def test_chart_clock_rejects_extra_holiday_candles_and_missing_regular_candles():
+    def replay(rows, intervals):
+        source = PineVsaReferenceReplay(
+            script_id=TRADINGVIEW_SCRIPT_ID, source_code_hash=SOURCE_CODE_HASH, history_origin=ORIGIN,
+        )
+        return list(source.replay_chart(rows, matching_intervals=intervals))
+
+    friday = ORIGIN
+    monday = ORIGIN + timedelta(days=3)
+    tuesday = ORIGIN + timedelta(days=4)
+    intervals = [(friday, friday + timedelta(minutes=5)), (tuesday, tuesday + timedelta(minutes=5))]
+    source_bars = [dict(bar(0), timestamp=friday), dict(bar(0), timestamp=tuesday)]
+    assert len(replay(source_bars, intervals)) == 2
+    with pytest.raises(ValueError, match="candle_clock_mismatch"):
+        replay([source_bars[0], dict(bar(0), timestamp=monday), source_bars[1]], intervals)
+    with pytest.raises(ValueError, match="candle_clock_mismatch"):
+        replay(source_bars[:1], intervals)
