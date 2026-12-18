@@ -1,4 +1,9 @@
 """Existing source protocol constants, shared without service imports."""
+from typing import Literal
+
+
+SampleTimeframe = Literal["5m", "1d", "4h"]
+
 DATABENTO_DAILY_POLICY = (
     "Aggregate each raw contract on CME Chicago trade date (17:00 session start), "
     "select whole bar by expiry UTC-date interval"

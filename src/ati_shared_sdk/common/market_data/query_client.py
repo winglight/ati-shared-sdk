@@ -19,7 +19,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, get_args
 
 import httpx
 
@@ -205,11 +205,11 @@ class StudioMarketDataQueryClient:
         import re
         from contextlib import suppress
         from datetime import timedelta
-        from ati_shared_sdk.common.market_data.source_constants import MAX_BYTES, MAX_ROWS, SAMPLE_FIELDS
+        from ati_shared_sdk.common.market_data.source_constants import MAX_BYTES, MAX_ROWS, SAMPLE_FIELDS, SampleTimeframe
 
         if (self._redis_manager is None or not 1 <= limit <= MAX_ROWS or
                 not timedelta(0) < end - start <= timedelta(days=7) or
-                timeframe not in {"5m", "1d"} or start.tzinfo is None or end.tzinfo is None):
+                timeframe not in get_args(SampleTimeframe) or start.tzinfo is None or end.tzinfo is None):
             raise StudioMarketDataQueryError("Invalid or unavailable bounded sample read")
         dataset_key = f"{symbol}|{timeframe}"
         binding = _sample_source_binding(source_binding, symbol, asset_class, timeframe)
@@ -266,13 +266,14 @@ class StudioMarketDataQueryClient:
             chunk = await self._request("POST", f"/internal/query/sessions/{session_id}/chunks/next",
                                         json={"cursor": cursor})
             if binding:
-                _validate_pinned_chunk(chunk, {
-                    target: {dataset_key: session[field]} for field, target in (
-                        ("datasetVersion", "datasetVersions"), ("manifestHash", "manifestHashes"),
-                        ("sourceDatasetVersion", "sourceDatasetVersions"), ("sourceManifestHash", "sourceManifestHashes"))
-                }, {dataset_key})
-                if chunk.get("datasetKey") == dataset_key and (chunk.get("metadata") or {}).get("sourceVersionId") != binding["sourceVersionId"]:
-                    raise StudioMarketDataQueryError("Sample page source version changed")
+                _validate_pinned_chunk(chunk, session, {dataset_key})
+                if chunk["datasetKey"] == dataset_key:
+                    metadata = chunk["metadata"]
+                    if (metadata.get("sourceIdentityPinned") is not True
+                            or _selected_sample_source(metadata) != binding["sourceVersionId"]
+                            or any(metadata.get(field) != session[field] for field in (
+                                "datasetVersion", "manifestHash", "sourceDatasetVersion", "sourceManifestHash"))):
+                        raise StudioMarketDataQueryError("Sample page source identity changed")
             count = chunk.get("rowCount")
             if not isinstance(count, int) or isinstance(count, bool) or not 0 <= count <= limit:
                 raise StudioMarketDataQueryError("Invalid sample row count")
@@ -1581,9 +1582,14 @@ def _sample_source_binding(binding, symbol, asset_class, timeframe):
     return dict(binding)
 
 
+def _selected_sample_source(profile):
+    return profile.get("selectedRegistrySourceId", profile.get("sourceVersionId"))
+
+
 def _sample_pinned_session(created, key, binding, asset_class, registered):
-    symbol, _, timeframe = key.partition("|")
-    _validate_source_bindings(created, [(symbol, timeframe)], {key: binding})
+    symbol = key.partition("|")[0]
+    if created.get("sourceIdentityPinned") is not True or created.get("endExclusive") is not True:
+        raise StudioMarketDataQueryError("Pinned sample source or half-open window was not confirmed")
     for field in ("datasetProfiles", "datasetIdentities", "datasetVersions", "manifestHashes",
                   "sourceDatasetVersions", "sourceManifestHashes"):
         if not isinstance(created.get(field), Mapping) or set(created[field]) != {key}:
@@ -1591,6 +1597,7 @@ def _sample_pinned_session(created, key, binding, asset_class, registered):
     profile = created["datasetProfiles"][key]
     if (not isinstance(profile, Mapping) or profile.get("instrumentId") != f"{asset_class}.{symbol}"
             or profile.get("assetClass") != asset_class
+            or _selected_sample_source(profile) != binding["sourceVersionId"]
             or created["datasetIdentities"][key] != profile["instrumentId"]
             or profile.get("datasetId", binding["datasetId"]) != binding["datasetId"]):
         raise StudioMarketDataQueryError("Mismatched sample source profile")
@@ -1598,7 +1605,12 @@ def _sample_pinned_session(created, key, binding, asset_class, registered):
     # this client. No connection IDs, provider configuration or storage metadata.
     attributes = registered["attributes"]
     for field in _SAMPLE_PROVENANCE_VALUES:
-        if attributes.get(field) != profile.get(field):
+        observed = profile.get(field)
+        # Legacy published OKX manifests declare bar_start, but their physical
+        # files have no timestamp convention field. Keep it unknown in a sample.
+        if field == "timestampConvention" and observed is None:
+            continue
+        if attributes.get(field) != observed:
             raise StudioMarketDataQueryError("Sample source provenance changed")
     provenance = {field: profile[field] for field, values in _SAMPLE_PROVENANCE_VALUES.items()
                   if isinstance(profile.get(field), str) and profile[field] in values}
