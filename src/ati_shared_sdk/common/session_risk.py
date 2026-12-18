@@ -197,12 +197,13 @@ def historical_session_liquidation(
     force_close_before_close_minutes: float = 0,
     symbol: str | None = None,
     deadline_bar_open: bool = False,
+    require_deadline_close: bool = False,
 ) -> dict[str, Any] | None:
     """Return only a price observable by the position's own session deadline.
 
-    Close is available exactly at the cutoff. A straddling bar uses its open,
-    never its future close. A later session or missing causal price is an error,
-    not a backdated fill. Research must surface that error rather than continue.
+    Close is available exactly at the cutoff. The default uses the open of a
+    straddling bar. An explicit close policy requires a bar ending at the cutoff.
+    A later session or missing causal price is an error.
     """
     calendar = session_calendar(session_windows, symbol=symbol)
     entered = session_utc(position_entry)
@@ -232,6 +233,8 @@ def historical_session_liquidation(
         return None
     if (start >= session.closed and not (deadline_bar_open and start == cutoff)) or start > cutoff:
         raise SessionPolicyError("SESSION_LIQUIDATION_MISSED", "no bar was available to liquidate before the frozen session close cutoff")
+    if require_deadline_close and end != cutoff:
+        raise SessionPolicyError("SESSION_LIQUIDATION_MISSED", "no bar closed at the frozen session cutoff")
     fill_at = cutoff if end == cutoff and not deadline_bar_open else start
     if fill_at < entered or fill_at < session.opened:
         raise SessionPolicyError("SESSION_LIQUIDATION_PRICE_UNAVAILABLE", "no causal liquidation price is available after position entry and before session cutoff")
