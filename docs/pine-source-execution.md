@@ -81,3 +81,28 @@ The independent v5 probe in
 target, equal or crossed trigger, and the presence or direction of the second
 entry. The test bar and the order IDs identify whether the competing orders
 settled on the same close. It uses only closed historical bars.
+
+## VSA Absorption next-open reference (BUG-974)
+
+`PineVsaReferenceReplay` evaluates the default published script `wPuAT5a1`
+on completed MNQ five-minute candles. Supply the chart's full history from
+its recorded origin. Signal detection uses the current volume against the
+20-value moving average, directional volume against its five-value moving
+average, the prior candle's delta comparison, and the current candle
+direction. The published code computes a spread filter separately and leaves
+it out of both entry conditions.
+
+Market orders wait for the next observed bar open. A direct reversal emits
+two one-contract legs at that open with the new entry ID. Both source exits
+are recomputed at each close from that candle's low or high and close. The
+active bracket belongs to its entry ID. It uses the prices from the prior
+close, including for a new lot entered at the open, and leaves the two sides
+of a completed lot's bracket behind. The candle label and open/intrabar
+phase are available for comparing against an independent trade export.
+
+The local reference stops on opening collisions between market and bracket
+orders, equal-distance OHLC paths with both exits touched, or fractional
+price levels where tick rounding can change the outcome. Optional fixed
+commission is recorded per leg. Optional tick slippage applies to market
+and stop fills. The original Audit plan and the Studio execution registry
+still require an independently verified source and native order trace.
