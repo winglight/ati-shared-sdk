@@ -162,6 +162,7 @@ pub(super) struct AccountReceipt {
 pub(super) struct Account {
     sequence: usize,
     count: usize,
+    matching_fills: usize,
     digest: Sha256,
     canonical: Vec<u8>,
     steps: Vec<(usize, Step)>,
@@ -206,6 +207,7 @@ impl Account {
         Self {
             sequence: 0,
             count: 0,
+            matching_fills: 0,
             digest: Sha256::new(),
             canonical: Vec::with_capacity(1024),
             steps: Vec::new(),
@@ -249,6 +251,13 @@ impl Account {
                                     balance: f64, equity: f64, referenced: bool,
                                     limits: Option<(&State<'_>, &Observation)>) -> Result<()> {
         self.observe_exposure(clock,None,Some(positions),post_fill,balance,equity,!post_fill.is_empty(),referenced,limits)
+    }
+
+    pub(super) fn observe_matched_fill(&mut self, clock: &Clock, position: PositionObservation<'_>,
+                                      balance: f64, equity: f64) -> Result<()> {
+        self.observe(clock, Some(position), balance, equity, true, false, None)?;
+        self.matching_fills += 1;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -312,7 +321,7 @@ impl Account {
     }
 
     pub fn finish(self, expected: usize) -> Result<AccountReceipt> {
-        if self.count != 2 * expected {
+        if self.count != 2 * expected + self.matching_fills {
             return Err(invalid("incomplete recorded account observations"));
         }
         self.receipt()

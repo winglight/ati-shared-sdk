@@ -1383,6 +1383,18 @@ async def replay_history_batch(
         )
         if minute_matching is not None and position is not None:
             for minute_bar in minute_matching.span(current_time, decision_close):
+                if (position.entry_time == minute_bar["timestamp"] and session.account_rule_state is not None
+                        and observer is not None and getattr(observer, "account_recorder", None) is not None):
+                    _, equity = historical_position_equity_observation(
+                        cash=cash, entry_price=position.entry_price, side=position.side,
+                        quantity=position.quantity, point_value=point_value, bar=minute_bar,
+                        protective_stop=position.stop_loss, symbol=position.symbol,
+                    )
+                    observed_fill = session.account_rule_state.advance(
+                        timestamp=minute_bar["timestamp"], equity=equity, balance=cash,
+                    )
+                    observer.account_recorder.observation(session.account_rule_state, observed_fill,
+                        bar=minute_bar, position=position, timeframe="1m")
                 position, cash, pending_order, pending_exit_order = _advance_lot_protection(
                     self, state=state, position=position, pending_order=pending_order, pending_exit_order=pending_exit_order,
                     bar=minute_bar, timeframe="1m", cash=cash, point_value=point_value,
