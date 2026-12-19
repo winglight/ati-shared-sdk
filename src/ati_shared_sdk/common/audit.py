@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
 from time import monotonic
 import uuid
@@ -17,6 +18,7 @@ import httpx
 __all__ = ["AuditEventReporter", "build_audit_reporter_from_env"]
 
 LOGGER = logging.getLogger(__name__)
+_COLLECTOR_BACKLOG_TTL_SECONDS = 300
 
 
 def _utc_now_iso() -> str:
@@ -60,6 +62,9 @@ class AuditEventReporter:
 
         self._client: httpx.AsyncClient | None = None
         self._pending: set[asyncio.Task[None]] = set()
+        self._deferred: deque[tuple[float, dict[str, Any]]] = deque()
+        self._drain_task: asyncio.Task[None] | None = None
+        self._collector_mode = not bool((ingest_url or "").strip())
         self._dropped_count = 0
 
     @property
@@ -77,9 +82,18 @@ class AuditEventReporter:
 
     async def aclose(self) -> None:
         pending = list(self._pending)
+        if self._drain_task is not None:
+            pending.append(self._drain_task)
+            self._drain_task = None
         for task in pending:
             task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
         self._pending.clear()
+        if self._deferred:
+            self._dropped_count += len(self._deferred)
+            LOGGER.warning("Audit collector closed with unsent events | service=%s count=%s",
+                           self._service, len(self._deferred))
+            self._deferred.clear()
         if self._client is not None:
             await self._client.aclose()
             self._client = None
@@ -106,7 +120,7 @@ class AuditEventReporter:
         except RuntimeError:
             return None
 
-        if len(self._pending) >= self._max_pending_tasks:
+        if len(self._pending) + len(self._deferred) >= self._max_pending_tasks:
             self._dropped_count += 1
             return None
 
@@ -155,6 +169,40 @@ class AuditEventReporter:
     async def _post_event(self, payload: Mapping[str, Any]) -> None:
         if not self._enabled:
             return
+        # Only defer a known unsubmitted collector event. A timeout after
+        # writing or an HTTP response can mean acceptance; do not replay it.
+        reason = "backlog" if self._deferred else await self._send_once(payload)
+        if reason is None:
+            return
+        if not (self._collector_mode and payload.get("event_id") and payload.get("event_time")):
+            self._record_failure(reason)
+            return
+        if len(self._deferred) >= self._max_pending_tasks:
+            self._record_failure("collector_backlog_full")
+            return
+        self._deferred.append((monotonic() + _COLLECTOR_BACKLOG_TTL_SECONDS, dict(payload)))
+        if self._drain_task is None or self._drain_task.done():
+            LOGGER.warning("Audit collector delivery deferred | service=%s reason=%s", self._service, reason)
+            self._drain_task = asyncio.create_task(self._drain_collector())
+
+    async def _drain_collector(self) -> None:
+        delay = 1
+        while self._deferred:
+            await asyncio.sleep(delay)
+            while self._deferred:
+                expires, payload = self._deferred[0]
+                if monotonic() >= expires:
+                    self._deferred.popleft()
+                    self._record_failure("collector_backlog_expired")
+                    continue
+                if await self._send_once(payload) is not None:
+                    delay = min(delay * 2, 10)
+                    break
+                self._deferred.popleft()
+                delay = 1
+
+    async def _send_once(self, payload: Mapping[str, Any]) -> str | None:
+        """Return a retry reason only when no event bytes could have been sent."""
         if self._client is None:
             await self.start()
         client = self._client
@@ -163,23 +211,22 @@ class AuditEventReporter:
         headers: dict[str, str] = {}
         if self._auth_token:
             headers["Authorization"] = f"Bearer {self._auth_token}"
-        # Work stays in bounded background tasks; discovery and transport never
-        # delay the trading caller. Later events retry discovery after its TTL.
         try:
             endpoint = self._endpoint
             if not endpoint:
-                endpoint = await asyncio.wait_for(
-                    self._resolver.resolve(), self._timeout_seconds
-                )
+                try:
+                    endpoint = await asyncio.wait_for(self._resolver.resolve(), self._timeout_seconds)
+                except TimeoutError:
+                    return "discovery_timeout"
             if not endpoint:
-                self._record_failure("collector_not_registered")
-                return
+                return "collector_not_registered"
             response = await client.post(endpoint, json={"events": [dict(payload)]}, headers=headers)
             response.raise_for_status()
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return "collector_connect_failed"
         except Exception:
             self._record_failure("discovery_or_transport_error")
-            # Do not replay an ambiguously accepted event. The existing five-
-            # second discovery TTL bounds retries and finds replacement instances.
+        return None
 
 
 def build_audit_reporter_from_env(
