@@ -157,8 +157,8 @@ def test_pause_envelope_opt_in_does_not_change_matching_query_or_evidence_bounds
     assert result == full
     assert result['sessions'][0]['date'] == '2019-05-07'
     with pytest.raises(ValueError, match='evidence bounds'):
-        cme_equity_matching_sessions('future.MNQ', datetime(2024,1,2,tzinfo=UTC),
-            datetime(2024,1,3,tzinfo=UTC), include_envelope_overlap=True)
+        cme_equity_matching_sessions('future.MNQ', datetime(2027,1,2,tzinfo=UTC),
+            datetime(2027,1,3,tzinfo=UTC), include_envelope_overlap=True)
 
 
 def test_long_minute_window_retains_only_compact_segments_and_one_byte_per_slot():

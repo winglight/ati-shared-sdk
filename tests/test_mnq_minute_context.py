@@ -60,7 +60,7 @@ def test_proof_tampering_or_invalid_rows_fail(kind):
     with pytest.raises(ValueError):context_available_prefix_count(proof,as_of=END)
 
 @pytest.mark.parametrize('start,end',[(datetime(2019,5,5,tzinfo=UTC),START),
-    (datetime(2023,12,31,tzinfo=UTC),datetime(2024,1,2,tzinfo=UTC)),
+    (datetime(2026,12,31,tzinfo=UTC),datetime(2027,1,2,tzinfo=UTC)),
     (START.replace(tzinfo=None),END),(END,START)])
 def test_evidence_bounds_fail_closed(start,end):
     with pytest.raises(ValueError):expected_mnq_context_slots('15m',start,end)

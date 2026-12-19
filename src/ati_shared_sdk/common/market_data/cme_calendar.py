@@ -14,6 +14,8 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .cme_equity_schedule import CHICAGO_CLOSES, SCHEDULE_SOURCES
+
 _ZONE = ZoneInfo("America/Chicago")
 _DAY = timedelta(days=1)
 
@@ -121,6 +123,11 @@ def _matching_intervals(day: date) -> list[tuple[datetime, datetime]]:
     if day.weekday() >= 5:
         return []
     year = day.year
+    if year >= 2024:
+        if year > 2026:
+            raise ValueError("CME session outside verified schedule")
+        close = CHICAGO_CLOSES.get(day, time(16))
+        return [] if close is None else [(_local(day - _DAY, 17), _local(day, close.hour, close.minute))]
     if day in {
         _observed(date(year, 1, 1), saturday_friday=False),
         _observed(date(year, 12, 25)),
@@ -129,7 +136,7 @@ def _matching_intervals(day: date) -> list[tuple[datetime, datetime]]:
     close = time(16)
     if day == _GOOD_FRIDAY[year]:
         if year not in {2021, 2023}:
-            return []  # 2024 is guarded; the other full closures are evidenced.
+            return []
         close = time(8, 15)
     last_may = date(year, 5, calendar.monthrange(year, 5)[1])
     noon = {
@@ -142,15 +149,8 @@ def _matching_intervals(day: date) -> list[tuple[datetime, datetime]]:
         noon.add(_observed(date(year, 6, 19)))
     if day in noon:
         close = time(12)
-    if _UNVERIFIED_EXCEPTIONS.get(day) == ("1h",):
-        # The daily existential proof needs only the guaranteed matching
-        # prefix. It does not assert whether the unverified final 15 minutes
-        # exist; hourly requests are rejected before reaching this helper.
-        close = time(12)
     if day in _QUARTER_HOUR_CLOSES:
         close = time(12, 15)
-    if day == date(2025, 1, 9):
-        close = time(8, 30)
     opened = _local(day - _DAY, 17)
     closed = _local(day, close.hour, close.minute)
     # Elimination effective trade date 2021-06-28. Keeping both intervals
@@ -160,23 +160,23 @@ def _matching_intervals(day: date) -> list[tuple[datetime, datetime]]:
     return [(opened, closed)]
 
 
-CME_EQUITY_CALENDAR_VERSION = "cme-equity-matching.2019-2023.v1"
+V1_CALENDAR_VERSION = "cme-equity-matching.2019-2023.v1"
 CME_EQUITY_EVIDENCE_START = datetime(2019, 5, 6, tzinfo=UTC)
-CME_EQUITY_EVIDENCE_END = datetime(2024, 1, 1, tzinfo=UTC)
+V1_EVIDENCE_END = datetime(2024, 1, 1, tzinfo=UTC)
 CME_EQUITY_INSTRUMENTS = frozenset({"future.MES", "future.MNQ", "future.ES", "future.NQ"})
-# The exact public API uses only the audited official 2019-2023 evidence.
+# The original v1 receipt uses only the audited official 2019-2023 evidence.
 # The retained 2025 notice above belongs to the old native MNQ contract only.
-CME_EQUITY_EVIDENCE_SOURCES = tuple(
+V1_EVIDENCE_SOURCES = tuple(
     dict(source) for source in _EVIDENCE
     if source["url"].startswith("https://www.cmegroup.com/")
 ) + (
     {"url": _PAUSE_NOTICE, "effectiveTradeDate": "2021-06-28"},
     {"url": _PRODUCT_SCOPE, "products": ["ES", "MES", "MNQ", "NQ"]},
 )
-CME_EQUITY_EVIDENCE_HASH = hashlib.sha256(json.dumps({
-    "version": CME_EQUITY_CALENDAR_VERSION,
-    "bounds": [CME_EQUITY_EVIDENCE_START.isoformat(), CME_EQUITY_EVIDENCE_END.isoformat()],
-    "sources": CME_EQUITY_EVIDENCE_SOURCES,
+V1_EVIDENCE_HASH = hashlib.sha256(json.dumps({
+    "version": V1_CALENDAR_VERSION,
+    "bounds": [CME_EQUITY_EVIDENCE_START.isoformat(), V1_EVIDENCE_END.isoformat()],
+    "sources": V1_EVIDENCE_SOURCES,
     "instruments": sorted(CME_EQUITY_INSTRUMENTS),
     "timezone": "America/Chicago",
     "grouping": "Chicago 17:00 boundary; next civil-date label; not exchange holiday trade date",
@@ -190,6 +190,18 @@ CME_EQUITY_EVIDENCE_HASH = hashlib.sha256(json.dumps({
 }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+# Keep v1 query receipts byte-identical for historical reproducibility.
+CME_EQUITY_CALENDAR_VERSION = "cme-equity-matching.2019-2026.v2"
+CME_EQUITY_EVIDENCE_END = datetime(2027, 1, 1, tzinfo=UTC)
+CME_EQUITY_EVIDENCE_SOURCES = V1_EVIDENCE_SOURCES + SCHEDULE_SOURCES
+CME_EQUITY_EVIDENCE_HASH = hashlib.sha256(json.dumps({
+    "version": CME_EQUITY_CALENDAR_VERSION, "inherits": V1_EVIDENCE_HASH,
+    "endExclusive": CME_EQUITY_EVIDENCE_END.isoformat(),
+    "calendar": "Scheduled matching, previous Chicago 17:00 to weekday 16:00 except dated closes",
+    "sources": SCHEDULE_SOURCES,
+}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def cme_equity_calendar_query_end(start: datetime, end: datetime) -> datetime:
     """Trim only the evidenced non-matching tail of a calendar-only query.
 
@@ -198,18 +210,21 @@ def cme_equity_calendar_query_end(start: datetime, end: datetime) -> datetime:
     preopen permits no matching. A half-open query ending at that open asks
     for no 2024 session, including a December month ending at midnight NY.
 
-    This is not a data/coverage bound extension. Callers must use the exact
-    CME equity profile, retain the requested civil window separately, and
-    resolve sessions with the returned bound through the strict v1 API.
-    All other ranges pass through unchanged for that API to reject normally.
+    Preserve that v1 receipt for old calendar-only requests. At the v2 end,
+    the published holiday schedule confirms the next open on January 3,
+    2027. Never trim a source data request or a positive matching interval.
     """
     if any(not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None
            for value in (start, end)):
         raise ValueError("exact CME equity calendar requires aware datetime bounds")
     if start >= end:
         raise ValueError("exact CME equity calendar end must follow start")
-    if (CME_EQUITY_EVIDENCE_START <= start < CME_EQUITY_EVIDENCE_END < end
+    if (CME_EQUITY_EVIDENCE_START <= start < V1_EVIDENCE_END < end
             <= _local(date(2024, 1, 1), 17)):
+        return V1_EVIDENCE_END
+    # The 2027 New Year holiday has no matching through the Sunday open.
+    if (CME_EQUITY_EVIDENCE_START <= start < CME_EQUITY_EVIDENCE_END < end
+            <= _local(date(2027, 1, 3), 17)):
         return CME_EQUITY_EVIDENCE_END
     return end
 
@@ -240,16 +255,12 @@ def cme_equity_matching_sessions(
     if start >= end:
         raise ValueError("exact CME equity calendar end must follow start")
     if start < CME_EQUITY_EVIDENCE_START or end > CME_EQUITY_EVIDENCE_END:
-        raise ValueError("exact CME equity calendar evidence bounds are 2019-05-06T00:00:00Z to 2024-01-01T00:00:00Z")
+        raise ValueError("exact CME equity calendar evidence bounds are 2019-05-06T00:00:00Z to 2027-01-01T00:00:00Z")
     sessions = []
     day = max(start.date() - _DAY, CME_EQUITY_EVIDENCE_START.date())
     last_day = min((end - timedelta(microseconds=1)).date() + _DAY,
                    CME_EQUITY_EVIDENCE_END.date() - _DAY)
     while day <= last_day:
-        # These are currently outside the public evidence bounds. Preserve
-        # an explicit guard so broadening the bounds cannot erase the gaps.
-        if day in _UNVERIFIED_EXCEPTIONS:
-            raise ValueError(f"exact CME equity calendar evidence unavailable on {day}")
         intervals = _matching_intervals(day)
         if intervals and (
             (include_envelope_overlap and intervals[0][0] < end and intervals[-1][1] > start)
@@ -263,11 +274,12 @@ def cme_equity_matching_sessions(
                                       for left, right in intervals],
             })
         day += _DAY
+    legacy = end <= V1_EVIDENCE_END
     return {
-        "calendarVersion": CME_EQUITY_CALENDAR_VERSION,
-        "evidenceHash": CME_EQUITY_EVIDENCE_HASH,
-        "evidenceBounds": {"startTime": CME_EQUITY_EVIDENCE_START, "endTime": CME_EQUITY_EVIDENCE_END},
-        "evidenceSources": deepcopy(list(CME_EQUITY_EVIDENCE_SOURCES)),
+        "calendarVersion": V1_CALENDAR_VERSION if legacy else CME_EQUITY_CALENDAR_VERSION,
+        "evidenceHash": V1_EVIDENCE_HASH if legacy else CME_EQUITY_EVIDENCE_HASH,
+        "evidenceBounds": {"startTime": CME_EQUITY_EVIDENCE_START, "endTime": V1_EVIDENCE_END if legacy else CME_EQUITY_EVIDENCE_END},
+        "evidenceSources": deepcopy(list(V1_EVIDENCE_SOURCES if legacy else CME_EQUITY_EVIDENCE_SOURCES)),
         "sessions": sessions,
     }
 

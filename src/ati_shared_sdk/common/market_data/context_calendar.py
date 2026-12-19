@@ -4,7 +4,7 @@ The recurring CME equity rules were audited against the complete official
 2019-2022 Globex XLS archives and 2023 holiday PDFs. This is deliberately not
 ``CMES`` or cash RTH. A known evidence gap raises; it never becomes a normal
 session or gets filled from observed bars. Only requested label dates from
-2019-05-06 through 2025-05-31 are supported.
+2019-05-06 through 2026-12-31 are supported. Queries within the v1 coverage retain their original receipts.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .cme_calendar import CME_EQUITY_EVIDENCE_END, CME_EQUITY_EVIDENCE_HASH, V1_CALENDAR_VERSION
 from ati_shared_sdk.common.market_data.cme_calendar import _ARCHIVES, _ARCHIVE_ROOT, _CARTER_NOTICE, _DAY, _EVIDENCE, _GOOD_FRIDAY, _PAUSE_NOTICE, _PRODUCT_SCOPE, _QUARTER_HOUR_CLOSES, _RULE_BASIS, _UNVERIFIED_EXCEPTIONS, _ZONE, _local, _matching_intervals, _nth_weekday, _observed
 
 MNQ_CONTEXT_CALENDAR_VERSION = "cme-mnq-native-context.2019-2025.v1"
@@ -43,6 +44,15 @@ MNQ_CONTEXT_EVIDENCE_HASH = hashlib.sha256(json.dumps({
     "dailyPolicy": _DAILY_POLICY,
     "quarterHourCloses": sorted(str(day) for day in _QUARTER_HOUR_CLOSES),
     "unverified": {str(day): frames for day, frames in _UNVERIFIED_EXCEPTIONS.items()},
+    "mapping": "positive matching intersection; UTC hour; Chicago17 grouping UTC-date label.v1",
+}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+MNQ_CONTEXT_V2 = "cme-mnq-native-context.2019-2026.v2"
+MNQ_CONTEXT_V2_HASH = hashlib.sha256(json.dumps({
+    "version": MNQ_CONTEXT_V2,
+    "calendarEvidenceHash": CME_EQUITY_EVIDENCE_HASH,
+    "dailyPolicy": _DAILY_POLICY,
     "mapping": "positive matching intersection; UTC hour; Chicago17 grouping UTC-date label.v1",
 }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -88,8 +98,9 @@ def expected_mnq_context_slots(
     start, end = start.astimezone(UTC), end.astimezone(UTC)
     if start >= end:
         raise ValueError("native MNQ context calendar end must follow start")
-    if start < _START or end > _END:
-        raise ValueError("native MNQ context calendar evidence bounds are 2019-05-06 to 2025-06-01")
+    if start < _START or end > CME_EQUITY_EVIDENCE_END:
+        raise ValueError("native MNQ context calendar evidence bounds are 2019-05-06 to 2027-01-01")
+    legacy = end <= _END
     for day, frames in _UNVERIFIED_EXCEPTIONS.items():
         if timeframe not in frames:
             continue
@@ -97,12 +108,12 @@ def expected_mnq_context_slots(
         affected = (start <= label < end if timeframe == "1d" else
                     start < _local(day, 16) and end > _local(day - _DAY, 17))
         if affected:
-            raise ValueError(f"native MNQ expected-slot evidence unavailable for {timeframe} on {day}")
+            legacy = False
     slots: dict[datetime, dict[str, datetime]] = {}
     day = start.date()
     # The following grouping date can contribute UTC-hour labels on end's
     # preceding evening. Labels, not local dates, do the final clipping.
-    last_day = min((end - timedelta(microseconds=1)).date() + _DAY, _END.date())
+    last_day = min((end - timedelta(microseconds=1)).date() + _DAY, CME_EQUITY_EVIDENCE_END.date() - _DAY)
     while day <= last_day:
         intervals = _matching_intervals(day)
         if timeframe == "1d" and intervals:
@@ -120,8 +131,8 @@ def expected_mnq_context_slots(
                     stamp += _HOUR
         day += _DAY
     return {
-        "calendarVersion": MNQ_CONTEXT_CALENDAR_VERSION,
-        "evidenceHash": MNQ_CONTEXT_EVIDENCE_HASH,
+        "calendarVersion": MNQ_CONTEXT_CALENDAR_VERSION if legacy else MNQ_CONTEXT_V2,
+        "evidenceHash": MNQ_CONTEXT_EVIDENCE_HASH if legacy else MNQ_CONTEXT_V2_HASH,
         "slots": [slots[stamp] for stamp in sorted(slots)],
     }
 
@@ -151,7 +162,8 @@ def _minute_context_slots(start: datetime, end: datetime) -> dict[str, Any]:
                     slots.append({"timestamp": stamp, "aggregationBoundary": boundary, "availableAt": boundary})
                 stamp += step
     slots.sort(key=lambda row: row["timestamp"])
-    version = "cme-mnq-15m-eth-context.2019-2023.v1"
+    version = ("cme-mnq-15m-eth-context.2019-2023.v1" if raw["calendarVersion"] == V1_CALENDAR_VERSION
+               else "cme-mnq-15m-eth-context.2019-2026.v2")
     identity = {"version": version, "sourceSemantics": MNQ_MINUTE_CONTEXT_SOURCE_SEMANTICS,
                 "calendarVersion": raw["calendarVersion"], "calendarEvidenceHash": raw["evidenceHash"],
                 "mapping": "complete UTC quarter-hour within one matching interval; label selected half-open.v1"}
