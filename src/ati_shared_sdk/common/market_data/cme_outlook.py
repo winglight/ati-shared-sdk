@@ -31,10 +31,18 @@ def equity_index_outlook(year: int) -> list[dict]:
     """One planning row per Chicago grouping date. Blanks are intentional."""
     if year not in WINDOWS:
         raise ValueError("CME annual outlook not yet published in this SDK")
+    return project_windows(year, WINDOWS[year])
+
+
+def project_windows(year: int, windows: tuple[tuple[str, str, str], ...]) -> list[dict]:
+    """Project a reviewed annual window list, without granting replay eligibility."""
     affected = {}
-    for first, last, name in WINDOWS[year]:
+    for first, last, name in windows:
         day = date.fromisoformat(first)
-        while day <= date.fromisoformat(last):
+        end = date.fromisoformat(last)
+        if not name or end < day or not day.year <= year <= end.year or (end - day).days > 10:
+            raise ValueError("invalid CME annual holiday window")
+        while day <= end:
             if day in affected:
                 raise ValueError("overlapping CME holiday windows")
             affected[day] = (name, date.fromisoformat(first) - 14 * _DAY)
@@ -63,6 +71,6 @@ def equity_index_outlook(year: int) -> list[dict]:
         rows.append(dict(groupingDate=day.isoformat(), scheduleState=state, holiday=name,
                          planningOpenChicago=opened, planningCloseChicago=closed,
                          reviewFrom=check.isoformat() if check else "", replayEligible=False,
-                         source=SOURCE, hoursSource=HOURS if day <= date(2027, 1, 4) else ""))
+                         source=SOURCE, hoursSource=HOURS if date(2027, 1, 1) <= day <= date(2027, 1, 4) else ""))
         day += _DAY
     return rows
