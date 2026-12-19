@@ -81,3 +81,29 @@ The independent v5 probe in
 target, equal or crossed trigger, and the presence or direction of the second
 entry. The test bar and the order IDs identify whether the competing orders
 settled on the same close. It uses only closed historical bars.
+
+## ORB/VWAP close reference (BUG-1099)
+
+`ati_shared_sdk.common.pine_orb_source` evaluates the frozen default Pine v5
+source on standard, completed one-minute NQ or MNQ bars. Supply the exact
+source hash, full chart history origin, exchange trading day, and actual
+position and average fill price after standing orders match. The decision
+includes both named ATR exits at the pre-fill average, the market entry, and
+the time or session close requests. A direct reversal retains the source's
+hold timer until a flat position is observed.
+
+The local reference replay emits same-close entry and reversal fills on
+unambiguous bars. It stops at competing close orders, tick-rounding cases that
+could change fills, and equal-distance dual touches. The published MNQ
+report contains bracket exits only. It does not establish the order between
+an opposite entry, its new bracket, and a coincident close request on NQ.
+This reference is not registered as a Studio execution owner.
+
+`compare_native_trace` compares a separate native report with that reference.
+Supply the symbol exactly as recorded by the chart, Pine code hash, 1m
+timeframe, replay origin and last candle from both sources. Each native row
+identifies the order ID, entry or exit side, price, quantity and candle-open
+label. Preserve the reported order within each candle and split a direct
+reversal into its one-contract closing and opening legs. A match means every
+supplied leg agrees at this resolution. A different or missing leg reports
+its first position in the sequence, and unproved broker paths stop the replay.
