@@ -3,10 +3,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import httpx
 import pytest
+from ati_shared_sdk.app_logging.context import bind_request_id
 from ati_shared_sdk.common.broker.options_client import OptionsReadClientMixin
 from ati_shared_sdk.common.options.errors import OptionDomainError
 
-@pytest.mark.parametrize('path', ['/history', '/underlying/history', '/snapshots'])
+@pytest.mark.parametrize('path', ['/history', '/underlying/history', '/snapshots', '/context/current', '/guard'])
 @pytest.mark.parametrize('error_type,label', [(httpx.ReadTimeout,'READ_TIMEOUT'), (httpx.ConnectTimeout,'CONNECT_TIMEOUT'), (httpx.ConnectError,'CONNECT_ERROR'), (httpx.PoolTimeout,'POOL_TIMEOUT'), (httpx.RemoteProtocolError,'REMOTE_PROTOCOL_ERROR')])
 def test_read_diagnostics_are_allowlisted_and_never_retry(path,error_type,label):
     async def run():
@@ -15,7 +16,7 @@ def test_read_diagnostics_are_allowlisted_and_never_retry(path,error_type,label)
         remote._timeout=5
         client=SimpleNamespace(post=AsyncMock(side_effect=error_type('https://private-host/?token=secret account=private')))
         remote._ensure_client=AsyncMock(return_value=client)
-        with pytest.raises(OptionDomainError) as caught:
+        with bind_request_id('orders-request'), pytest.raises(OptionDomainError) as caught:
             await remote._options_http(path, {})
         error=caught.value.response('correlation')['error']
         assert error['code']=='BROKER_OPTIONS_TRANSPORT_UNAVAILABLE'
@@ -24,6 +25,7 @@ def test_read_diagnostics_are_allowlisted_and_never_retry(path,error_type,label)
         assert 'verify any state-changing outcome' in error['next_action']
         assert 'secret' not in str(error) and 'private' not in str(error)
         client.post.assert_awaited_once()
+        assert client.post.await_args.kwargs['headers']['X-Request-ID'] == 'orders-request'
     asyncio.run(run())
 
 @pytest.mark.parametrize('path', ['/context','/quotes/subscriptions','/orders','/control','/history/not-allowlisted'])

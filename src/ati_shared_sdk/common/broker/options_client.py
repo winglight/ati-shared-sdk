@@ -2,6 +2,7 @@
 
 import httpx
 from pydantic import ValidationError
+from ...app_logging.context import ContextRequestIdManager
 from ..discovery import ServiceDiscoveryError
 from .errors import BrokerConnectionError
 
@@ -194,14 +195,19 @@ class OptionsReadClientMixin:
         token = self._options_service_token
         if not token:
             raise OptionDomainError("SERVICE_AUTH_UNCONFIGURED", "An explicit options service credential is required.", status=503)
+        headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+        request_id = ContextRequestIdManager().get_request_id()
+        if request_id:
+            headers["X-Request-ID"] = request_id
         try:
             client = await self._ensure_client()
             response = await client.post("/broker/options/v1" + path, content=canonical_bytes(payload),
-                headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}, timeout=self._timeout)
+                headers=headers, timeout=self._timeout)
         except (httpx.TransportError, ServiceDiscoveryError, BrokerConnectionError) as exc:
             # Only fixed read endpoints receive transport-stage diagnostics. Do not
             # expose exception text/URLs, infer DNS failures, or retry requests.
-            read_paths = {"/history", "/underlying/history", "/snapshots", "/calendar", "/capabilities"}
+            read_paths = {"/history", "/underlying/history", "/snapshots", "/calendar", "/capabilities",
+                          "/context/current", "/guard"}
             message = "Options read transport is unavailable."
             if path in read_paths:
                 kind = next((label for error_type, label in (
