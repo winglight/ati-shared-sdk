@@ -113,3 +113,20 @@ def test_legacy_partial_gap_only_blocks_uncovered_full_sessions(workflow):
     require_bbe73_calendar_coverage(config, None, start, end)
     with pytest.raises(ValueError, match='uncovered session on 2026-01-02'):
         require_bbe73_calendar_coverage(config, None, start, datetime.fromisoformat('2026-01-02T20:00:00+00:00'))
+
+
+@pytest.mark.parametrize('transition_id', ['openFullSession', 'newDayReset'])
+def test_calendar_guard_rejects_mixed_legacy_and_versioned_predicates(workflow, transition_id):
+    snapshot = build_bbe73_calendar_snapshot('2026-01-01', '2026-02-01', version=VERSION_2026)
+    patched = patch_bbe73_calendar(workflow, snapshot)
+    config = next(node['config'] for node in patched['nodes'] if node['nodeId'] == 'rth')
+    legacy = next(node['config'] for node in workflow['nodes'] if node['nodeId'] == 'rth')
+    transitions = config['machines'][0]['transitions']
+    original = next(transition for transition in legacy['machines'][0]['transitions']
+                    if transition['id'] == transition_id)
+    index = next(index for index, transition in enumerate(transitions) if transition['id'] == transition_id)
+    transitions[index] = original
+    start = datetime.fromisoformat('2026-01-05T14:30:00+00:00')
+    end = datetime.fromisoformat('2026-01-05T21:00:00+00:00')
+    with pytest.raises(ValueError, match='could not be verified'):
+        require_bbe73_calendar_coverage(config, snapshot, start, end)

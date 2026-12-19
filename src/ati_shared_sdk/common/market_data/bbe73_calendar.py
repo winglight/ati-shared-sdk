@@ -37,6 +37,11 @@ _EARLY = {2019:'07-03 11-29 12-24',2020:'11-27 12-24',2021:'11-26',
 ZONE = ZoneInfo('America/New_York')
 OLD = "marketLocalDate >= '2025-01-01' and marketLocalDate <= '2025-12-31' and marketLocalWeekday <= 5 and marketLocalDate not in parameters.closedDates and marketLocalDate not in parameters.earlyDates"
 NEW = 'marketLocalDate in parameters.fullSessionDates'
+_OPEN_FULL_SESSION = "({predicate}) and marketBarStartTime == '09:30:00'"
+_RESET_COVERAGE = (
+    "coverageMissing or tracking or (({predicate}) and "
+    "marketBarStartTime > '09:30:00' and marketBarStartTime <= '15:55:00')"
+)
 
 
 def digest(value):
@@ -121,24 +126,30 @@ def patch_bbe73_calendar(workflow, snapshot):
         raise ValueError('bbe73_calendar_source_parameters_mismatch')
     if config['exports'].get('fullSessionKnown') != OLD:
         raise ValueError('bbe73_calendar_source_predicate_mismatch')
-    machines = config.get('machines',[])
-    if len(machines) != 1 or machines[0].get('id') != 'rth':
-        raise ValueError('bbe73_calendar_source_shape_mismatch')
-    transitions = machines[0]['transitions']
-    by_id = {t['id']:t for t in transitions}
-    opening = '('+OLD+") and marketBarStartTime == '09:30:00'"
-    reset = 'coverageMissing or tracking or (('+OLD+") and marketBarStartTime > '09:30:00' and marketBarStartTime <= '15:55:00')"
-    if len(by_id) != len(transitions) or by_id.get('openFullSession',{}).get('when') != opening or by_id.get('newDayReset',{}).get('set',{}).get('coverageMissing') != reset:
-        raise ValueError('bbe73_calendar_source_predicate_mismatch')
+    by_id = _calendar_transitions(config, OLD)
     config['exports']['fullSessionKnown'] = NEW
-    by_id['openFullSession']['when'] = opening.replace(OLD,NEW)
-    by_id['newDayReset']['set']['coverageMissing'] = reset.replace(OLD,NEW)
+    by_id['openFullSession']['when'] = _OPEN_FULL_SESSION.format(predicate=NEW)
+    by_id['newDayReset']['set']['coverageMissing'] = _RESET_COVERAGE.format(predicate=NEW)
     config['parameters'] = {'fullSessionDates':canonical['fullSessionDates']}
     metadata = result.setdefault('metadata',{})
     metadata['calendarScope'] = f"{snapshot['startDate']}..{snapshot['endDate']} full NYSE sessions; unscored calendar prefix from {snapshot['warmupStartDate']}; out-of-scope is technical missing"
     metadata['calendarSources'] = canonical['sources']
     metadata['calendarBinding'] = canonical
     return result
+
+
+def _calendar_transitions(config, predicate):
+    machines = config.get('machines', [])
+    if len(machines) != 1 or machines[0].get('id') != 'rth':
+        raise ValueError('bbe73_calendar_source_shape_mismatch')
+    transitions = machines[0]['transitions']
+    by_id = {transition['id']: transition for transition in transitions}
+    if (len(by_id) != len(transitions)
+            or by_id.get('openFullSession', {}).get('when') != _OPEN_FULL_SESSION.format(predicate=predicate)
+            or by_id.get('newDayReset', {}).get('set', {}).get('coverageMissing')
+            != _RESET_COVERAGE.format(predicate=predicate)):
+        raise ValueError('bbe73_calendar_source_predicate_mismatch')
+    return by_id
 
 
 def require_bbe73_calendar_coverage(config, binding, start, end):
@@ -152,6 +163,7 @@ def require_bbe73_calendar_coverage(config, binding, start, end):
         if not isinstance(binding, dict):
             raise ValueError('The frozen XNYS calendar binding is missing.')
         try:
+            _calendar_transitions(config, NEW)
             lower, upper = _bounds(binding['startDate'], binding['endDate'], binding['schemaVersion'])
             canonical = build_bbe73_calendar_snapshot(binding['startDate'], binding['endDate'],
                                                        version=binding['schemaVersion'])
