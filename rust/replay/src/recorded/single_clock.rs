@@ -38,6 +38,7 @@ pub(super) mod stock_fee;
 pub(super) mod crypto;
 mod technical;
 mod trend_guard;
+mod trend_tracker;
 mod volatility_gate;
 mod volume_profile;
 mod windowed_computations;
@@ -948,6 +949,7 @@ pub(super) struct Program<'a> {
     feedback: bool,
     stateful: bool,
     volatility_gate: Option<volatility_gate::Gate>,
+    tracker: Option<trend_tracker::Tracker>,
     trend_guard: Option<trend_guard::Guard<'a>>,
     matching_minutes: Option<Arc<[Bar]>>,
     #[cfg(feature = "studio-script")]
@@ -1233,6 +1235,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let mut volatility_guard = None;
     let mut trend_guard = None;
     let mut trend_nodes = BTreeSet::new();
+    let mut confirmations = Vec::new();
     let mut snapshot_nodes = BTreeSet::new();
     let snapshot_source = |edge: &Value, kind: &str| -> Result<&str> {
         let snapshot = graph.single_input(
@@ -1282,7 +1285,9 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                     _ => {}
                 }
                 if !matches!(port, "decision" | "features" | "featuresList" | "trendFeatures" | "trendFeaturesList")
-                    || edge["fromPath"] != "$" || !edge["when"].is_null() || !edge["toInputHandle"].is_null()
+                    || edge["fromPath"] != "$" || !edge["when"].is_null()
+                    || (!edge["toInputHandle"].is_null() && !(port == "features"
+                        && edge["toInputHandle"] == port && edge["toInputAlias"] == edge["fromNodeId"]))
                 {
                     return Err(invalid("historical trend guard requires native feature sources"));
                 }
@@ -1291,6 +1296,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
                 config(pack, "feature.indicator_pack")?;
                 let source = input(pack, "bars", "$.data.bars")?;
                 config(source, "source.market_bars")?;
+                confirmations.push((pack, source));
                 trend_nodes.extend([pack,source]);
             }
             graph.single_input(decision, "decision")?
@@ -1331,22 +1337,23 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         Some(routing::Definition::discover(&graph,decision,symbol)?)
     } else { None };
     let decision_kind = graph.node_type(decision);
+    let is_tracker = decision_kind == "strategy.trend_tracker";
     let enhanced = decision_kind == "decision.ee_signal_engine";
     let scripted = decision_kind == "decision.coded_signal";
     if scripted && (!cfg!(feature = "studio-script") || signal_guards.iter().any(|id| graph.node_type(id) != "risk.signal_guardrails")) {
         return Err(invalid("historical Coded Signal execution is unavailable for this workflow"));
     }
     let decision_config = if routed.is_none() {
-        Some(config(decision, if enhanced || scripted { decision_kind } else { "decision.signal_rule_engine" })?)
+        Some(config(decision, if enhanced || scripted || is_tracker { decision_kind } else { "decision.signal_rule_engine" })?)
     } else { None };
-    let direct_named = !scripted && decision_config.is_some_and(|config| config["version"] == "signal_rule_engine.dsl.v3");
+    let direct_named = !scripted && !is_tracker && decision_config.is_some_and(|config| config["version"] == "signal_rule_engine.dsl.v3");
     if enhanced && direct_named {
         return Err(invalid("EE Signal Engine does not pass aliased inputs to its decision rules"));
     }
-    let raw_script = scripted && !graph.incoming(decision).iter().any(|edge| edge["toInputKey"] == "features");
+    let raw_bars = is_tracker || scripted && !graph.incoming(decision).iter().any(|edge| edge["toInputKey"] == "features");
     let anchor = if direct_named {
         decision_config.and_then(|config| config["anchorInput"].as_str()).ok_or_else(|| invalid("missing historical decision anchor"))?
-    } else if raw_script { "bars" } else { "features" };
+    } else if raw_bars { "bars" } else { "features" };
     let mut inputs = BTreeMap::new();
     let mut analysis = None;
     let mut script_market_input = None;
@@ -1362,7 +1369,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
             }
             continue;
         }
-        if scripted && !raw_script && edge["toInputKey"] == "bars" {
+        if scripted && !raw_bars && edge["toInputKey"] == "bars" {
             let node = edge["fromNodeId"].as_str().ok_or_else(|| invalid("missing Coded Signal market input"))?;
             if edge["fromPath"] != "$.data.bars" || !edge["when"].is_null()
                 || !edge["toInputAlias"].is_null() || !edge["toInputHandle"].is_null()
@@ -1382,7 +1389,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
             snapshot_nodes.insert(node);
             continue;
         }
-        let (port, path) = if raw_script { ("bars", "$.data.bars") } else { ("features", "$") };
+        let (port, path) = if raw_bars { ("bars", "$.data.bars") } else { ("features", "$") };
         if edge["toInputKey"] != port || edge["fromPath"] != path || !edge["when"].is_null()
             || !edge["toInputHandle"].is_null() {
             return Err(invalid("unsupported historical decision feature input"));
@@ -1397,8 +1404,8 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         }
     }
     let anchor_node = *inputs.get(anchor).ok_or_else(|| invalid("missing historical decision anchor input"))?;
-    if scripted && !(matches!(graph.node_type(anchor_node), "feature.indicator_pack" | "feature.state_machine") && !raw_script
-        || raw_script && graph.node_type(anchor_node) == "source.market_bars") {
+    if (scripted || is_tracker) && !(matches!(graph.node_type(anchor_node), "feature.indicator_pack" | "feature.state_machine") && !raw_bars
+        || raw_bars && graph.node_type(anchor_node) == "source.market_bars") {
         return Err(invalid("unsupported historical Coded Signal feature contract"));
     }
     let mut upstream = anchor_node;
@@ -1407,7 +1414,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     let mut stage_nodes = BTreeSet::new();
     let mut extra_edges = 0;
     let mut merge_nodes = BTreeSet::new();
-    let mut market_source = raw_script.then_some(anchor_node);
+    let mut market_source = raw_bars.then_some(anchor_node);
     loop {
         match graph.node_type(upstream) {
             "feature.state_machine" => {
@@ -1501,7 +1508,8 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         return Err(invalid("Coded Signal raw bars and features require the same market source"));
     }
     extra_edges += usize::from(script_market_input.is_some()) + script_snapshots.len();
-    let (symbol, timeframe) = asof::source_identity(source_config)?;
+    let (symbol, timeframe) = if is_tracker { asof::trend_source(source_config)? }
+        else { asof::source_identity(source_config)? };
     let width = timeframe_width(timeframe).expect("validated native market resolution");
     let shared_features = usize::from(stage_nodes.contains(upstream));
     let mut counted: BTreeSet<_> = stage_nodes.iter().copied().chain([output, upstream, source_node])
@@ -1576,7 +1584,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
     }
     counted.extend(snapshot_nodes);
     let node_count = counted.len() + usize::from(feedback);
-    let decision_edges = routed.as_ref().map_or(if raw_script { 2 } else { 3 }, |route| 2 + route.edges);
+    let decision_edges = routed.as_ref().map_or(if raw_bars { 2 } else { 3 }, |route| 2 + route.edges);
     let guard_edges = signal_guards.iter().map(|node| graph.incoming(node).len()).sum::<usize>();
     let edge_count = decision_edges + guard_edges + stages.len() + usize::from(feedback) + extra_edges - shared_features
         + inputs.len().saturating_sub(1) + extras.len();
@@ -1603,7 +1611,10 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         || !graph.incoming(source_node).is_empty()
         || !evaluation_supported || routed.is_some() && (!stateful || feedback)
         || !supported_timezone
-        || output_config.as_object().is_none_or(|config| !config.is_empty())
+        || (output_config.as_object().is_none_or(|config| !config.is_empty())
+            && !(is_tracker && output_config == &json!({"mode":"research","publish":true})
+                && workflow["workflowConfig"]["liveTradingEnabled"] == false
+                && workflow["executionProfile"]["mode"] == "research"))
     {
         return Err(invalid("unsupported single-clock historical workflow topology"));
     }
@@ -1699,7 +1710,26 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         }
     }
     let variables = Value::Object(variables);
-    let rules = decision_config.filter(|_| !scripted)
+    let tracker = if is_tracker {
+        // The legacy tracker uses exactly two independent, closed HMA
+        // confirmations. Reject ambiguous wiring and incompatible pack lengths.
+        let mut frames = BTreeSet::new();
+        for (pack, source) in confirmations {
+            let cfg = config(pack, "feature.indicator_pack")?;
+            let (asset, frame) = asof::trend_source(config(source, "source.market_bars")?)?;
+            if asset != symbol || !frames.insert(frame) || !graph.incoming(source).is_empty()
+                || cfg.get("hmaLen").is_some_and(|v| v.as_u64() != Some(55))
+                || cfg.get("timeframe").is_some_and(|v| v != frame) {
+                return Err(invalid("unsupported TrendTracker confirmation input"));
+            }
+        }
+        if frames != BTreeSet::from(["1h", "1d"]) || trend_guard.is_none() || symbol != "MNQ" || timeframe != "5m" || feedback
+            || graph.incoming(decision).iter().any(|edge| !edge["toInputAlias"].is_null()) {
+            return Err(invalid("unsupported historical TrendTracker topology"));
+        }
+        Some(trend_tracker::Tracker::compile(config(decision, decision_kind)?, width)?)
+    } else { None };
+    let rules = decision_config.filter(|_| !scripted && !is_tracker)
         .map(|config| DecisionRules::compile(config, &layouts, stateful, causal_availability, &variables)).transpose()?;
     let router = routed.map(|route| route.bind(&names,&variables,
         workflow["workflowId"].as_str().ok_or_else(|| invalid("missing routed workflow identity"))?)).transpose()?;
@@ -1723,7 +1753,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
         trend_guard::Guard::compile(workflow, guard, (symbol,timeframe))
     }).transpose()?;
     let program = Program { symbol, timeframe, width, features, additional_features, named_features, anchor_width,
-        steps, names, rules, router, lifecycle, feedback, stateful, volatility_gate, trend_guard, matching_minutes: None,
+        steps, names, rules, router, lifecycle, feedback, stateful, volatility_gate, tracker, trend_guard, matching_minutes: None,
         #[cfg(feature = "studio-script")]
         coded_signal: scripted.then(|| {
             let projection = if signal_guards.iter().any(|id| {
@@ -1740,7 +1770,7 @@ pub(super) fn compile_for_request<'a>(workflow: &'a Value, request: &Value, simu
             Ok::<_, Box<dyn std::error::Error>>(CodedSignal {
                 config: decision_config.expect("enabled scripted decision"), projection, feature_kind,
                 feature_node_id: anchor_node, feature_config, checkpoint_hash, computation_plan: None,
-                market_config: (raw_script || script_market_input.is_some()).then_some(source_config),
+                market_config: (raw_bars || script_market_input.is_some()).then_some(source_config),
                 retained_feature_rows: 0,
                 snapshots: script_snapshots.into_iter().map(|(port, (path, node))|
                     CodedSnapshot { port, path, config:&graph.node(node)["config"] }).collect(),
@@ -1831,7 +1861,7 @@ fn compile_unconfigured_agent<'a>(
         symbol, timeframe, width, features, additional_features: Vec::new(), named_features: None, anchor_width: names.len(),
         steps: Vec::new(), names, rules: None, router: None, lifecycle: true, feedback: false,
         stateful: workflow["workflowConfig"]["evaluationMode"] == "stateful_bar",
-        volatility_gate: None, trend_guard: None, matching_minutes: None,
+        volatility_gate: None, tracker: None, trend_guard: None, matching_minutes: None,
         #[cfg(feature = "studio-script")]
         coded_signal: None,
     })
@@ -2172,6 +2202,7 @@ impl<'workflow> Program<'workflow> {
 
     fn directional_kernels(&mut self) -> Vec<&mut technical::DirectionalMovement> {
         let mut kernels = self.features.directional_kernels().collect::<Vec<_>>();
+        if let Some(tracker) = &mut self.tracker { kernels.push(&mut tracker.dmi); }
         for features in &mut self.additional_features {
             kernels.extend(features.directional_kernels());
         }
@@ -2658,6 +2689,7 @@ impl<'workflow> Program<'workflow> {
                 }
                 continue;
             }
+            let transition = self.tracker.as_mut().and_then(|tracker| tracker.update(bar, &clock, index));
             let (row, _) = self.features_at(bar, &clock, index, snapshot.as_ref(), position, false)?;
             let signal_index = self.signal_index(if preserve_source_ordinal { index } else { decision_rows }, scored);
             decision_rows += usize::from(!row.is_empty());
@@ -2668,7 +2700,8 @@ impl<'workflow> Program<'workflow> {
             if let Some(router) = &mut self.router && !row.is_empty() {
                 router.select(&row,&clock,bar,ledger.route_position(),position)?;
             }
-            let mut signals = self.signals(&row, &clock, bar.close, signal_index, &history);
+            let mut signals = if self.tracker.is_some() { transition.into_iter().collect() }
+                else { self.signals(&row, &clock, bar.close, signal_index, &history) };
             if !row.is_empty() && self.flat_gate() && ledger.gate_blocked() {
                 // The stateful DSL evaluates the previous carry row together
                 // with the current row. The gate records both pre-admission

@@ -54,6 +54,17 @@ pub(super) struct Join<'a> {
     exact: bool,
 }
 
+pub(super) fn trend_source(config: &Value) -> Result<Source<'_>> {
+    if config["symbol"] == "MNQ" && config["instrument"] == "futures" && config["dataMode"] == "historical"
+        && config.as_object().is_some_and(|obj| obj.keys().all(|k| matches!(k.as_str(),
+            "symbol" | "timeframe" | "lookbackBars" | "instrument" | "dataMode")))
+        && let Some(frame @ ("5m" | "1h" | "1d")) = config["timeframe"].as_str()
+    {
+        return Ok(("MNQ", frame));
+    }
+    source_identity(config)
+}
+
 pub(super) fn source_identity<'a>(config: &'a Value) -> Result<Source<'a>> {
     let symbol = config["symbol"].as_str().filter(|symbol| !symbol.is_empty()
         && symbol.bytes().all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')))

@@ -83,7 +83,7 @@ impl<'a> Guard<'a> {
         } else { true };
         let nodes = workflow["nodes"].as_array().ok_or_else(|| invalid("missing historical trend guard workflow nodes"))?;
         let eligible_sources = nodes.iter().filter(|node| node["type"] == "source.market_bars" && node["enabled"] == true)
-            .map(|node| asof::source_identity(&node["config"])).collect::<Result<Vec<_>>>()?;
+            .map(|node| asof::trend_source(&node["config"])).collect::<Result<Vec<_>>>()?;
         let mtf = &config["mtfAlignment"];
         let mut frames = Vec::new();
         if require_alignment && higher_alignment {

@@ -2660,7 +2660,10 @@ impl<'a> Ledger<'a> {
             if source.entry_side().is_some() && (guards.trend.is_some() || guards.volatility.is_some()) {
                 if let Some(trend) = guards.trend {
                     source.row["preEntryRisk"] = trend.evaluate(bar, &source.row);
-                    if source.row["preEntryRisk"]["decision"] == "block" {
+                    let risk = &source.row["preEntryRisk"];
+                    let zero_tracker_size = source.row["replaySource"] == "workflow_engine_trendtracker"
+                        && risk["decision"] == "degrade" && risk["effectiveQty"].as_f64() == Some(0.0);
+                    if risk["decision"] == "block" || zero_tracker_size {
                         source.reject_workflow_entry("trend_guardrails blocked entry");
                     }
                 }

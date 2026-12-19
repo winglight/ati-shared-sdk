@@ -288,8 +288,24 @@ def _write_native_input(writer: asyncio.StreamWriter, payload: bytes | bytearray
         raise BrokenPipeError("Native replay input pipe is closed") from error
 
 
+def _mnq_daily_boundary(row, label):
+    from .market_data.source_constants import DAILY_AVAILABILITY_DERIVATION, DATABENTO_DAILY_POLICY
+    from .market_data.read_semantics import MNQ_DAILY_SOURCE_SEMANTICS
+    day = datetime.fromtimestamp(label, UTC).date()
+    boundary = int(datetime.combine(day, time(17), ZoneInfo("America/Chicago")).timestamp())
+    if (label % 86400 or row.get("isClosed") is not True
+            or row.get("sourceContextSemantics") not in (None, MNQ_DAILY_SOURCE_SEMANTICS)
+            or row.get("availabilityDerivation") != DAILY_AVAILABILITY_DERIVATION
+            or row.get("sourceDailyPolicy") != DATABENTO_DAILY_POLICY
+            or row.get("barTimeSemantics") != "trade_date_label"
+            or row.get("aggregationBoundary") is None or _epoch(row["aggregationBoundary"]) != boundary
+            or row.get("availableAt") is None or _epoch(row["availableAt"]) != boundary):
+        raise ValueError("RUST_STUDIO_MNQ_DAILY_CONTEXT_UNVERIFIED")
+    return boundary
+
+
 async def _write_series(writer, bars, width, *, preserve_close_aliases, named_source=None, columnar_flag=0,
-                        daily_clock=None, chart_start=None, protection_volume=False, prepared_trade_bars=False):
+                        daily_clock=None, chart_start=None, protection_volume=False, prepared_trade_bars=False, mnq_daily=False):
     from ati_shared_sdk.common.market_data.read_semantics import DATABENTO_TRADE_BARS_FIELD, DATABENTO_TRADE_BARS_VERSION
     previous_hour = None
     offset = 0
@@ -300,7 +316,7 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
             if not 0 < len(batch) <= _MAX_BATCH:
                 raise ValueError("RUST_STUDIO_BATCH_SIZE_INVALID")
             if isinstance(batch, HistoricalBarColumns):
-                if daily_clock is not None:
+                if daily_clock is not None or mnq_daily:
                     raise ValueError("daily_clock_receipt_columns_required")
                 _write_native_input(writer, _encode_columns(batch, width, columnar_flag))
                 await writer.drain()
@@ -314,7 +330,7 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
                     if row.get("symbol", symbol) != symbol or row.get("timeframe", timeframe) != timeframe:
                         raise ValueError("RUST_PORTFOLIO_SOURCE_IDENTITY_MISMATCH")
                 label = _epoch(row["timestamp"])
-                close_epoch = label + width
+                close_epoch = _mnq_daily_boundary(row, label) if mnq_daily else label + width
                 start = _LENGTH.size + index * item_size
                 if daily_clock is None:
                     for field in ("end", "availableAt", "available_at", "revisionAvailableAt", "revision_available_at"):
@@ -342,6 +358,8 @@ async def _write_series(writer, bars, width, *, preserve_close_aliases, named_so
                 flags = int(row.get("end") is not None) | (2 * int(row.get("isClosed") is True))
                 if preserve_close_aliases:
                     flags |= (4 * int(row.get("is_closed") is True)) | (8 * int(row.get("closed") is True))
+                if mnq_daily:
+                    flags |= 16  # verified MNQ daily context, decoded only for this named series
                 if prepared_trade_bars and width in (60, 300) and row.get(DATABENTO_TRADE_BARS_FIELD) == DATABENTO_TRADE_BARS_VERSION:
                     flags |= 128
                 extras = None
@@ -849,6 +867,12 @@ async def run_historical_studio(
     if data_source.get("type") == "uploaded_dataset":
         uploaded_bars = json.dumps(data_source["bars"], ensure_ascii=False, separators=(",", ":"),
                                    allow_nan=False).encode("utf-8")
+    # Fixed-width Arrow replay cannot express Chicago aggregation boundaries.
+    # Use the existing pinned, checksummed typed stream for this graph.
+    tracker = any(node.get("type") == "strategy.trend_tracker" and node.get("enabled") is True
+                  for node in workflow.get("nodes", ()))
+    if tracker:
+        prepare_arrow = None
     daily_clock = _owned_daily_clock(request,start,end)
     plan = _encode_plan(
         kind=kind, run_id=run_id, workflow=workflow, request=request,
@@ -917,6 +941,7 @@ async def run_historical_studio(
                 await _write_series(process.stdin, bars, _frame_width(timeframe),
                                     preserve_close_aliases=True, named_source=identity,
                                     daily_clock=daily_clock if identity == primary else None,
+                                    mnq_daily=tracker and identity == ("MNQ", "1d") and identity != primary,
                                     protection_volume=protection_volume and identity == primary,
                                     prepared_trade_bars=read_named_batches is not None and uploaded_bars is None)
             frames = ()

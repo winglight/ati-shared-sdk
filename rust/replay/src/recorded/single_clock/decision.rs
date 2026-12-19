@@ -393,7 +393,9 @@ pub(super) struct DecisionRules {
 pub(super) struct Signal<'a> {
     pub(super) action: &'static str,
     bar_index: usize,
-    confidence: u8,
+    confidence: serde_json::Number,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    tracker_fields: Option<Value>,
     pub(super) entry_price: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     failed_optional_rule_ids: Option<Vec<&'a str>>,
@@ -417,6 +419,18 @@ pub(super) struct Signal<'a> {
     pub(super) symbol: &'a str,
     timeframe: &'a str,
     pub(super) timestamp: Cow<'a, str>,
+}
+
+impl<'a> Signal<'a> {
+    pub(super) fn tracker(clock: &'a Clock<'_>, index: usize, close: f64, action: &'static str, fields: Value) -> Self {
+        Self { action, bar_index: index, confidence: serde_json::Number::from_f64(0.79).unwrap(),
+            tracker_fields: Some(fields), entry_price: close, price: close, side: action,
+            timestamp: Cow::Borrowed(&clock.signal_timestamp), symbol: clock.symbol, timeframe: clock.timeframe,
+            reason: format!("trendtracker_{}_qualified", action.to_ascii_lowercase()),
+            replay_source: "workflow_engine_trendtracker", failed_optional_rule_ids: None,
+            matched_rule_ids: Vec::new(), metadata: None, producer_node_id: None, quantity: None,
+            reference_levels: None, route_key: None, route_episode_id: None }
+    }
 }
 
 impl DecisionRules {
@@ -607,7 +621,7 @@ impl DecisionRules {
                 };
                 signals.push(Signal {
                     action: if entry { entry_action } else { exit_action }, bar_index: index,
-                    confidence: 1, entry_price: price, reason: matched_ids.join(","), matched_rule_ids: matched_ids,
+                    confidence: 1.into(), tracker_fields: None, entry_price: price, reason: matched_ids.join(","), matched_rule_ids: matched_ids,
                     failed_optional_rule_ids: self.legacy.then_some(failed_optional),
                     metadata: phase.metadata.as_ref().map(bind), price, producer_node_id:None, quantity:None,
                     reference_levels: phase.reference_levels.as_ref().map(bind),

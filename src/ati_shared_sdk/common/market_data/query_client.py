@@ -845,6 +845,9 @@ class StudioMarketDataQueryClient:
                     "datasetRoles": roles,
                 })
                 context["sourceWindows"] = windows
+                from . import mnq_pause
+                if "MNQ|5m" in bounds and mnq_pause.applies(*bounds["MNQ|5m"]):
+                    context["pauseQuarantine"] = mnq_pause.VERSION
                 accumulators = {}
                 for key, profile in context["datasets"].items():
                     arguments = dict(
@@ -1151,6 +1154,7 @@ class StudioMarketDataQueryClient:
         seen_cursors: set[str] = set()
         acknowledge_on_next = query_session.get("acknowledgeOnNext") is True
         pending_ack: str | None = None
+        quarantined = set()
         while cursor:
             preparation_step("reading_reference_page", querySessionId=session_id)
             if cursor in seen_cursors:
@@ -1167,6 +1171,9 @@ class StudioMarketDataQueryClient:
             preparation_source_page(chunk.get('queryPerformance'))
             preparation_step("reference_page_received", reference_rows=int(chunk.get("rowCount") or 0), querySessionId=session_id)
             if chunk.get("rowCount"):
+                if pinned and adjustment_view == "raw" and chunk.get("datasetKey") == "MNQ|5m":
+                    from .mnq_pause import project_reference
+                    chunk = await project_reference(self, chunk, quarantined)
                 references.append({
                     "datasetKey": chunk["datasetKey"], "redisKey": chunk["redisKey"],
                     "checksum": chunk["checksum"], "rowCount": chunk["rowCount"],

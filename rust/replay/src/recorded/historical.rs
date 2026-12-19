@@ -569,7 +569,16 @@ impl<'a, R: Read> Bars<'a, R> {
         if self.preserve_chart_fields {
             allowed_flags |= CHART_FIELDS;
         }
-        let end = time.checked_add(self.step).ok_or_else(|| invalid("RUST_STUDIO_BAR_INVALID"))?;
+        // Bit 16 on the wire is reserved for the pinned Chicago daily context.
+        // It cannot turn a regular daily label or a primary bar into a shorter bar.
+        let daily_context = source_flags & 16 != 0 && self.preserve_close_aliases
+            && self.identity.as_deref() == Some("MNQ/1d") && self.step == 86_400 && source_flags & CLOSED != 0;
+        let end = if daily_context {
+            source_flags &= !16;
+            let day = DateTime::from_timestamp(time, 0).ok_or_else(||invalid("invalid daily label"))?.date_naive();
+            day.and_hms_opt(17,0,0).and_then(|close|close.and_local_timezone(chrono_tz::America::Chicago).single())
+                .ok_or_else(||invalid("invalid Chicago daily boundary"))?.timestamp()
+        } else { time.checked_add(self.step).ok_or_else(|| invalid("RUST_STUDIO_BAR_INVALID"))? };
         if time % self.step != 0
             || self.previous.is_some_and(|previous| previous >= time)
             || time > self.upper
