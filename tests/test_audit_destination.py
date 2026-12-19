@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import datetime, timezone, timedelta
 
 import httpx
@@ -85,13 +86,15 @@ def test_discovery_startup_cache_and_endpoint_replacement(monkeypatch, caplog):
             assert reporter.emit_nowait(event_name='risk.test', stage='risk')
             await asyncio.gather(*reporter._pending)
         await emit()
-        assert reporter.dropped_count == 1
+        assert reporter.dropped_count == 0
+        assert len(reporter._deferred) == 1
         assert not calls
         discovery.instance = instance()
         now[0] += 6
+        await asyncio.wait_for(reporter._drain_task, 3)
         await emit()
         await emit()
-        assert len(calls) == 2
+        assert len(calls) == 3
         assert discovery.calls == 2
         discovery.instance = instance('collector-b')
         now[0] += 6
@@ -102,7 +105,7 @@ def test_discovery_startup_cache_and_endpoint_replacement(monkeypatch, caplog):
     asyncio.run(run())
 
 
-def test_transport_failure_refreshes_discovery_without_replaying_event(monkeypatch):
+def test_ambiguous_transport_failure_refreshes_discovery_without_replaying_event(monkeypatch):
     async def run():
         discovery = Discovery()
         now = [100.0]
@@ -111,17 +114,92 @@ def test_transport_failure_refreshes_discovery_without_replaying_event(monkeypat
         def handler(request):
             calls.append(request)
             if len(calls) == 1:
-                raise httpx.ConnectError('offline')
+                raise httpx.ReadTimeout('delivery unknown')
             return httpx.Response(200)
         reporter = build_audit_reporter_from_env({}, service='risk', discovery_provider=lambda: discovery)
         reporter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        await reporter._post_event({'event_id': 'one'})
+        await reporter._post_event({'event_id': 'one', 'event_time':'2026-12-19T13:28:34Z'})
         assert len(calls) == 1
+        assert not reporter._deferred
         discovery.instance = instance('collector-b')
         now[0] += 6
         await reporter._post_event({'event_id': 'two'})
         assert str(calls[-1].url).startswith('http://collector-b:')
         assert reporter.dropped_count == 1
+        await reporter.aclose()
+    asyncio.run(run())
+
+
+def test_collector_restart_retains_original_events_without_retry_storm():
+    async def run():
+        calls = []
+        def handler(request):
+            calls.append(json.loads(request.content)["events"][0])
+            if len(calls) == 1:
+                raise httpx.ConnectError("not listening")
+            return httpx.Response(200)
+        reporter = build_audit_reporter_from_env({"AUDIT_COLLECTOR_URL":"http://collector:8110",
+            "AUDIT_COLLECTOR_MAX_PENDING":"10"}, service="risk")
+        reporter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        ids = [reporter.emit_nowait(event_name="risk.test", stage="risk") for _ in range(10)]
+        await asyncio.gather(*reporter._pending)
+        assert len(calls) == 1
+        assert len(reporter._deferred) == 10
+        assert reporter.emit_nowait(event_name="overflow",stage="risk") is None
+        assert reporter.dropped_count == 1
+        await asyncio.wait_for(reporter._drain_task, 3)
+        assert calls[0] == calls[1]
+        assert [event["event_id"] for event in calls[1:]] == ids
+        assert not reporter._deferred
+        await reporter.aclose()
+    asyncio.run(run())
+
+
+def test_collector_shutdown_records_unsubmitted_queue_and_cancels_drain():
+    async def run():
+        discovery = Discovery()
+        discovery.instance = None
+        reporter = build_audit_reporter_from_env({}, service="orders", discovery_provider=lambda:discovery)
+        reporter.emit_nowait(event_name="order.test",stage="orders")
+        await asyncio.gather(*reporter._pending)
+        task = reporter._drain_task
+        await reporter.aclose()
+        assert task.cancelled() and not reporter._deferred
+        assert reporter.dropped_count == 1
+    asyncio.run(run())
+
+
+def test_collector_expiry_drops_once_without_posting_stale_evidence(monkeypatch):
+    async def run():
+        clock = [100.]
+        monkeypatch.setattr("ati_shared_sdk.common.audit.monotonic", lambda: clock[0])
+        discovery = Discovery()
+        discovery.instance = None
+        calls = []
+        reporter = build_audit_reporter_from_env({}, service="orders", discovery_provider=lambda: discovery)
+        reporter._client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: calls.append(request)))
+        reporter.emit_nowait(event_name="test", stage="orders")
+        await asyncio.gather(*reporter._pending)
+        clock[0] += 301
+        discovery.instance = instance()
+        await asyncio.wait_for(reporter._drain_task, 3)
+        assert not calls and not reporter._deferred and reporter.dropped_count == 1
+        await reporter.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout, httpx.WriteError, httpx.RemoteProtocolError])
+def test_ambiguous_collector_failure_is_never_retried(failure):
+    async def run():
+        calls = []
+        def handler(request):
+            calls.append(request)
+            raise failure("unknown outcome")
+        reporter = build_audit_reporter_from_env({"AUDIT_COLLECTOR_URL":"http://collector:8110"}, service="risk")
+        reporter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        reporter.emit_nowait(event_name="test", stage="risk")
+        await asyncio.gather(*reporter._pending)
+        assert not reporter._deferred and reporter.dropped_count == len(calls) == 1
         await reporter.aclose()
     asyncio.run(run())
 
