@@ -25,7 +25,7 @@ def sample(monkeypatch, stamp=STAMP):
     with pa.ipc.new_stream(sink, table.schema) as writer:
         writer.write_table(table)
     data = sink.getvalue().to_pybytes()
-    chunk = dict(rowCount=3, checksum=hashlib.sha256(data).hexdigest(), redisKey="raw",
+    chunk = dict(datasetKey="MNQ|5m", rowCount=3, checksum=hashlib.sha256(data).hexdigest(), redisKey="raw",
                  metadata=dict(chunkStartTime=rows[0]["timestamp"].isoformat(),
                                chunkEndTime=rows[-1]["timestamp"].isoformat(),
                                sourceIdentityPinned=True, adjustmentView="raw",
@@ -84,3 +84,14 @@ def test_daily_uses_closed_chicago_context_only(month,hour):
                    dict(sourceDailyPolicy=None),dict(aggregationBoundary=day)):
         with pytest.raises(ValueError,match="UNVERIFIED"):
             _mnq_daily_boundary({**row, **change},label)
+
+
+def test_maintenance_is_bound_to_the_correct_bar_width(monkeypatch):
+    stamp = datetime(2020, 3, 31, 21, tzinfo=UTC)
+    assert pause.applies("MNQ|1h",stamp,stamp)
+    assert not pause.applies("MNQ|5m",stamp,stamp)
+    assert not pause.applies("MNQ|1d",stamp,stamp)
+    _, data, chunk = sample(monkeypatch, stamp)
+    monkeypatch.setitem(pause._HOURLY, stamp, pause._LABELS[stamp])
+    chunk["datasetKey"] = "MNQ|1h"
+    assert pause._project(data,chunk,set())[1] == 2

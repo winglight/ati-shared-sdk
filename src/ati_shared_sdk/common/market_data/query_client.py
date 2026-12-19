@@ -846,7 +846,7 @@ class StudioMarketDataQueryClient:
                 })
                 context["sourceWindows"] = windows
                 from . import mnq_pause
-                if "MNQ|5m" in bounds and mnq_pause.applies(*bounds["MNQ|5m"]):
+                if any(mnq_pause.applies(key, *window) for key, window in bounds.items()):
                     context["pauseQuarantine"] = mnq_pause.VERSION
                 accumulators = {}
                 for key, profile in context["datasets"].items():
@@ -1171,7 +1171,7 @@ class StudioMarketDataQueryClient:
             preparation_source_page(chunk.get('queryPerformance'))
             preparation_step("reference_page_received", reference_rows=int(chunk.get("rowCount") or 0), querySessionId=session_id)
             if chunk.get("rowCount"):
-                if pinned and adjustment_view == "raw" and chunk.get("datasetKey") == "MNQ|5m":
+                if pinned and adjustment_view == "raw" and chunk.get("datasetKey") in {"MNQ|5m", "MNQ|1h"}:
                     from .mnq_pause import project_reference
                     chunk = await project_reference(self, chunk, quarantined)
                 references.append({

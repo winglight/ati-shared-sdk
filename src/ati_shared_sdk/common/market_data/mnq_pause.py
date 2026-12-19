@@ -1,4 +1,4 @@
-"""Versioned quarantine for confirmed 2020 MNQ five-minute pause labels.
+"""Versioned quarantine for confirmed 2020 MNQ pause and maintenance labels.
 
 The immutable raw archive remains readable. Never infer a new execution time
 from vendor receive time. Project only the exact reviewed rows, before both
@@ -10,7 +10,7 @@ import hashlib
 import json
 import struct
 
-VERSION = "mnq.cme-pause-quarantine.v1"
+VERSION = "mnq.cme-pause-quarantine.v2"
 # Matched Databento GLBX.MDP3 1m/5m archives and unmodified Studio samples.
 # SHA256 of binary64 big-endian (open, high, low, close, volume).
 _REVIEWED = {
@@ -23,8 +23,18 @@ _REVIEWED = {
 _LABELS = {datetime.fromisoformat(day + "T20:25:00+00:00"): digest for day, digest in _REVIEWED.items()}
 
 
-def applies(first, last):
-    return any(first <= ts <= last for ts in _LABELS)
+# Each off-session hour has exactly one received minute at 21:59 UTC.
+# Its independently stored hourly and 5m aggregates have identical OHLCV.
+_HOURLY = {
+    datetime(2020, 3, 31, 21, tzinfo=UTC): "26591f369b16c9a3b487c22299efcbad96868579579439467cbd66c0dc0b713f",
+    datetime(2020, 6, 30, 21, tzinfo=UTC): "e2a10864a257432bff3b2211cadd42784b180a2605359ff329731df3deddabf8",
+}
+_LABELS.update({ts + timedelta(minutes=55): digest for ts, digest in _HOURLY.items()})
+_SERIES = {"MNQ|5m": (_LABELS, timedelta(minutes=5)), "MNQ|1h": (_HOURLY, timedelta(hours=1))}
+
+
+def applies(key, first, last):
+    return key in _SERIES and any(first <= ts <= last for ts in _SERIES[key][0])
 
 
 def _instant(value):
@@ -39,6 +49,7 @@ def _project(payload, chunk, seen):
     from .cme_calendar import cme_equity_matching_sessions
 
     meta = chunk["metadata"]
+    labels, width = _SERIES[chunk["datasetKey"]]
     with pa.ipc.open_stream(payload) as reader:
         table = reader.read_all()
     if table.num_rows != chunk["rowCount"] or not table.num_rows:
@@ -50,13 +61,13 @@ def _project(payload, chunk, seen):
     excluded = []
     keep = []
     for index, stamp in enumerate(times):
-        if stamp not in _LABELS:
+        if stamp not in labels:
             keep.append(index)
             continue
         values = [table[key][index].as_py() for key in ("open","high","low","close","volume")]
         digest = hashlib.sha256(struct.pack(">5d", *values)).hexdigest()
-        end = stamp + timedelta(minutes=5)
-        if (stamp in seen or digest != _LABELS[stamp] or
+        end = stamp + width
+        if (stamp in seen or digest != labels[stamp] or
                 ("symbol" in table.column_names and table["symbol"][index].as_py() != "MNQ") or
                 cme_equity_matching_sessions("future.MNQ", stamp, end)["sessions"]):
             raise ValueError("MNQ pause quarantine conflict, source review required")
@@ -85,7 +96,7 @@ async def project_reference(client, chunk, seen):
     if (meta.get("instrumentId") != "future.MNQ" or meta.get("calendar") != "CME_FUTURES"
             or meta.get("adjustmentView") != "raw" or not meta.get("sourceIdentityPinned")
             or meta.get("historicalBarAttestation") or not meta.get("chunkStartTime")
-            or not applies(_instant(meta["chunkStartTime"]), _instant(meta["chunkEndTime"]))):
+            or not applies(chunk["datasetKey"], _instant(meta["chunkStartTime"]), _instant(meta["chunkEndTime"]))):
         return chunk
     payload = await client._chunk_payload(chunk)
     if hashlib.sha256(payload).hexdigest() != chunk["checksum"]:
