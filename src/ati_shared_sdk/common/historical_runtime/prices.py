@@ -50,6 +50,11 @@ def _on_grid(price: float | Decimal, increment: float, *, up: bool) -> float:
     return float(units.to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR) * tick)
 
 
+def protective_order_level(price: float, increment: float, *, stop: bool, buy: bool) -> float:
+    """Round a protective stop adversely and a limit toward its required price."""
+    return _on_grid(price, increment, up=buy if stop else not buy)
+
+
 @dataclass(frozen=True)
 class ProtectiveBarFill:
     reason: str
@@ -87,7 +92,7 @@ def protective_bar_fill(
         if theoretical is None:
             continue
         stop = reason == "stop_loss"
-        order_price = _on_grid(theoretical, increment, up=buy if stop else not buy)
+        order_price = protective_order_level(theoretical, increment, stop=stop, buy=buy)
         touched = high >= order_price if buy == stop else low <= order_price
         if not touched:
             continue

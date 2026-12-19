@@ -107,3 +107,33 @@ label. Preserve the reported order within each candle and split a direct
 reversal into its one-contract closing and opening legs. A match means every
 supplied leg agrees at this resolution. A different or missing leg reports
 its first position in the sequence, and unproved broker paths stop the replay.
+
+## VSA Absorption next-open reference (BUG-974)
+
+`PineVsaReferenceReplay` evaluates the default published script `wPuAT5a1`
+on completed MNQ five-minute candles. Supply the chart's full history from
+its recorded origin and the verified Pine source SHA-256. The whole-chart
+entry point checks all candle opens against separately supplied chart
+intervals. Unexpected holiday candles and missing regular candles stop
+the replay. Signal detection uses the current volume against the
+20-value moving average, directional volume against its five-value moving
+average, the prior candle's delta comparison, and the current candle
+direction. The published code computes a spread filter separately and leaves
+it out of both entry conditions.
+
+Market orders wait for the next observed bar open. A direct reversal emits
+two one-contract legs at that open with the new entry ID. Both source exits
+are recomputed at each close from that candle's low or high and close. The
+active bracket belongs to its entry ID. It uses the prices from the prior
+close, including for a new lot entered at the open, and leaves the two sides
+of a completed lot's bracket behind. The candle label and open/intrabar
+phase are available for comparing against an independent trade export.
+
+The VSA reference uses the SDK protective order price grid. Native MNQ
+examples include buy stops at 17029.00 (January 18, 2024) and 17748.50
+(April 25, 2024), a sell stop at 18738.25 (July 30, 2024), and a sell
+limit at 17865.75 (April 7, 2025). The reference stops on opening
+collisions between market and bracket orders and equal-distance OHLC paths
+with both exits touched. Optional fixed commission is recorded per leg. Optional tick slippage applies to market
+and stop fills. The original Audit plan and the Studio execution registry
+still require an independently verified source and native order trace.
