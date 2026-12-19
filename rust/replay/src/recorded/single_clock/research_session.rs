@@ -23,6 +23,15 @@ fn clock(value: &Value) -> Result<i64> {
     Ok(instant.timestamp())
 }
 
+// Project only the request bounds exactly as historical::verify_window_epoch.
+// Session intervals and executions still require exact whole seconds.
+fn window_bound(value: &Value, lower: bool) -> Result<(i64, String)> {
+    let raw = value.as_str().ok_or_else(|| invalid("missing research window timestamp"))?;
+    let instant = DateTime::parse_from_rfc3339(raw)?.with_timezone(&Utc);
+    let epoch = instant.timestamp() + i64::from(lower && instant.timestamp_subsec_nanos() != 0);
+    Ok((epoch, instant.to_rfc3339_opts(SecondsFormat::AutoSi, true)))
+}
+
 fn text(epoch: i64) -> String {
     DateTime::<Utc>::from_timestamp(epoch, 0).expect("validated research session clock")
         .to_rfc3339_opts(SecondsFormat::Secs, true)
@@ -121,7 +130,7 @@ impl Session {
 
 pub(super) struct Plan {
     rows: Vec<Session>,
-    start: i64,
+    window: Value,
     pub(super) end: i64,
     width: i64,
     digest: String,
@@ -150,7 +159,9 @@ impl Plan {
             return Err(invalid("unsupported research bar coverage policy"));
         }
         let timeframe = request["timeframe"].as_str().ok_or_else(||invalid("missing research session timeframe"))?.to_owned();
-        let (start,end) = (clock(&request["startTime"])?,clock(&request["endTime"])?);
+        let (start, start_time) = window_bound(&request["startTime"], true)?;
+        let (end, end_time) = window_bound(&request["endTime"], false)?;
+        let window = json!({"startTime":start_time,"endTime":end_time});
         let raw = raw.as_array().ok_or_else(||invalid("invalid frozen research session calendar"))?;
         let observed = !raw.is_empty() && raw.iter().all(|row| row["observationBasis"] == OBSERVED_BASIS);
         let observed_timezone = if observed {
@@ -180,7 +191,7 @@ impl Plan {
         }
         let manifest: Vec<_> = rows.iter().map(Session::manifest).collect();
         let digest = format!("{:x}",Sha256::digest(serde_json::to_vec(&manifest)?));
-        Ok(Some(Self {rows,start,end,width,digest,initial_cash,timeframe,coverage,observed_timezone,overnight}))
+        Ok(Some(Self {rows,window,end,width,digest,initial_cash,timeframe,coverage,observed_timezone,overnight}))
     }
 
     pub(super) fn terminal_close(&self) -> Option<i64> {
@@ -355,7 +366,7 @@ impl<'a> Book<'a> {
         let version=if self.plan.observed_timezone.is_some() {OBSERVED_VERSION} else if self.plan.overnight {OVERNIGHT_VERSION}
             else if self.plan.coverage {COVERAGE_VERSION} else {VERSION};
         let mut contract = json!({"schemaVersion":version,"status":"VERIFIED","sessionCount":rows.len(),"manifestHash":self.plan.digest,
-            "window":{"startTime":text(self.plan.start),"endTime":text(self.plan.end)},"initialCash":self.plan.initial_cash,
+            "window":self.plan.window,"initialCash":self.plan.initial_cash,
             "endingEquity":prior,"outsideSessionObservationCount":self.outside_count,
             "outsideSessionFirstObservationTime":self.outside_first.map(text),"outsideSessionLastObservationTime":self.outside_last.map(text)});
         let has_pauses=self.plan.rows.iter().any(|session|session.intervals.len()>1);
@@ -387,5 +398,36 @@ impl<'a> Book<'a> {
             contract["replayBarCoverage"]=proof;
         }
         Ok(DayEquity {rows,contract,ending:prior,returns})
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn sealed_window_only_projects_inward_and_keeps_exact_evidence() {
+        let mut request = json!({
+            "timeframe":"5m",
+            "startTime":"2025-06-02T00:00:00.000001Z",
+            "endTime":"2025-06-03T18:59:59.999999-05:00",
+            "execution":{"researchSessionWindows":[
+                {"date":"2025-06-02","startTime":"2025-06-02T00:00:00Z","sessionOpen":"2025-06-02T00:00:00Z",
+                 "sessionClose":"2025-06-02T21:00:00Z","endTime":"2025-06-02T21:00:00Z"},
+                {"date":"2025-06-03","startTime":"2025-06-02T22:00:00Z","sessionOpen":"2025-06-02T22:00:00Z",
+                 "sessionClose":"2025-06-03T21:00:00Z","endTime":"2025-06-03T21:00:00Z"},
+                {"date":"2025-06-04","startTime":"2025-06-03T22:00:00Z","sessionOpen":"2025-06-03T22:00:00Z",
+                 "sessionClose":"2025-06-04T00:00:00Z","endTime":"2025-06-04T00:00:00Z"}
+            ]}
+        });
+        let plan = Plan::compile(&request, None, 300, 10000.0).unwrap().unwrap();
+        assert_eq!(plan.rows.len(), 1);
+        assert_eq!(plan.rows[0].date.to_string(), "2025-06-03");
+        assert_eq!(plan.window["startTime"], request["startTime"]);
+        assert_eq!(plan.window["endTime"], "2025-06-03T23:59:59.999999Z");
+        assert_eq!(plan.end, clock(&json!("2025-06-04T00:00:00Z")).unwrap() - 1);
+        assert!(clock(&request["endTime"]).is_err());
+        request["execution"]["researchSessionWindows"][1]["sessionOpen"] = json!("2025-06-02T22:00:00.000001Z");
+        assert!(Plan::compile(&request, None, 300, 10000.0).is_err());
     }
 }
