@@ -1,4 +1,5 @@
 import asyncio
+from collections import defaultdict
 
 import pytest
 
@@ -7,7 +8,8 @@ from ati_shared_sdk.common.change_signals import ChangeSignals
 
 class Redis:
     def __init__(self):
-        self.entries = []
+        self.entries = defaultdict(list)
+        self.sequence = defaultdict(int)
         self.changed = asyncio.Condition()
         self.reads = 0
         self.fail_send = False
@@ -19,10 +21,10 @@ class Redis:
         return self
 
     async def xrevrange(self, key, count):
-        return self.entries[-count:][::-1]
+        return self.entries[key][-count:][::-1]
 
     async def xrange(self, key, *, min, max, count):
-        return [entry for entry in self.entries if entry[0] == min][:count]
+        return [entry for entry in self.entries[key] if entry[0] == min][:count]
 
     async def xadd(self, key, fields, **kwargs):
         self.sending.set()
@@ -31,16 +33,24 @@ class Redis:
             self.fail_send = False
             raise ConnectionError('offline')
         async with self.changed:
-            self.entries.append((f'{len(self.entries)+1}-0', fields))
+            self.sequence[key] += 1
+            self.entries[key].append((f'{self.sequence[key]}-0', fields))
             self.changed.notify_all()
 
     async def xread(self, cursors, *, count, block):
         assert block == 0
         self.reads += 1
-        after = int(next(iter(cursors.values())).split('-')[0])
+        def new_pages():
+            pages = []
+            for key, cursor in cursors.items():
+                after = int(cursor.split('-')[0])
+                rows = [entry for entry in self.entries[key] if int(entry[0].split('-')[0]) > after]
+                if rows:
+                    pages.append((key, rows[:count]))
+            return pages
+
         async with self.changed:
-            await self.changed.wait_for(lambda: len(self.entries) > after)
-            return [('changes', self.entries[after:after+count])]
+            return await self.changed.wait_for(new_pages)
 
 
 @pytest.mark.asyncio
@@ -109,14 +119,54 @@ async def test_rejected_delivery_retains_work_without_timed_retries():
 @pytest.mark.asyncio
 async def test_malformed_pushed_hint_repairs_once_then_blocks_on_same_cursor():
     redis = Redis()
-    await redis.xadd('changes', {'topic':'initial', 'subject':'*'})
     signals = ChangeSignals(redis)
+    await redis.xadd(signals.key, {'topic':'initial', 'subject':'*'})
     cursor = await signals.open()
-    await redis.xadd('changes', {'topic':'incomplete'})
+    await redis.xadd(signals.key, {'topic':'incomplete'})
     assert await cursor.wait() == [('runtime.resync', '*')]
     waiting = asyncio.create_task(cursor.wait())
     await asyncio.sleep(0)
     assert not waiting.done() and redis.reads == 2
-    await redis.xadd('changes', {'topic':'options.local', 'subject':'alice'})
+    await redis.xadd(signals.key, {'topic':'options.local', 'subject':'alice'})
     assert await asyncio.wait_for(waiting, 1) == [('options.local', 'alice')]
+    await signals.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_reader_waits_for_committed_registry_events_without_publishing_there():
+    redis = Redis()
+    signals = ChangeSignals(redis, listen_keys=('services:test:changes',))
+    registry_key = 'services:test:changes'
+    await redis.xadd(registry_key, {'topic': 'service.registry', 'subject': 'screeners'})
+    await redis.xadd(signals.key, {'topic': 'initial', 'subject': '*'})
+    cursor = await signals.open()
+    waiting = asyncio.create_task(cursor.wait())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    await redis.xadd(registry_key, {'topic': 'service.registry', 'subject': 'strategy-spec'})
+    assert await asyncio.wait_for(waiting, 1) == [('service.registry', 'strategy-spec')]
+
+    signals.notify('runner.connection')
+    await signals._sender
+    assert await cursor.wait() == [('runner.connection', '*')]
+    assert len(redis.entries[registry_key]) == 2
+    await signals.close()
+
+
+@pytest.mark.asyncio
+async def test_trimmed_registry_stream_requests_resync_without_discarding_runtime_events():
+    redis = Redis()
+    registry_key = 'services:test:changes'
+    signals = ChangeSignals(redis, listen_keys=(registry_key,))
+    await redis.xadd(registry_key, {'topic': 'service.registry', 'subject': 'screeners'})
+    await redis.xadd(signals.key, {'topic': 'initial', 'subject': '*'})
+    cursor = await signals.open()
+    redis.entries[registry_key].clear()
+    await redis.xadd(registry_key, {'topic': 'service.registry', 'subject': 'strategy-spec'})
+    await redis.xadd(signals.key, {'topic': 'runner.connection', 'subject': '*'})
+    assert await cursor.wait() == [
+        ('runtime.resync', '*'),
+        ('runner.connection', '*'),
+        ('service.registry', 'strategy-spec'),
+    ]
     await signals.close()

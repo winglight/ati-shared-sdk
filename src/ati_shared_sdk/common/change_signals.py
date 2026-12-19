@@ -22,8 +22,11 @@ RESYNC_TOPIC = 'runtime.resync'
 
 
 class ChangeSignals:
-    def __init__(self, redis, *, key='ati:runtime:changes', maxlen=10000):
+    def __init__(self, redis, *, key='ati:runtime:changes', maxlen=10000, listen_keys=()):
         self.redis, self.key, self.maxlen = redis, key, maxlen
+        # Additional streams are read-only for this consumer. Publishing
+        # continues to use the domain's own stream.
+        self._listen_keys = tuple(dict.fromkeys((key, *listen_keys)))
         self._pending = set()
         self._sender = None
         self._closed = False
@@ -61,8 +64,11 @@ class ChangeSignals:
 
     async def open(self):
         client = await self.redis.get_client()
-        head = await client.xrevrange(self.key, count=1)
-        return ChangeCursor(self, head[0][0] if head else '0-0')
+        positions = {}
+        for key in self._listen_keys:
+            head = await client.xrevrange(key, count=1)
+            positions[key] = head[0][0] if head else '0-0'
+        return ChangeCursor(self, positions)
 
     async def close(self):
         self._closed = True
@@ -72,19 +78,21 @@ class ChangeSignals:
 
 
 class ChangeCursor:
-    def __init__(self, signals, position):
-        self.signals, self.position = signals, position
+    def __init__(self, signals, positions):
+        self.signals, self.positions = signals, positions
 
     async def wait(self):
         blocking_client = getattr(self.signals.redis, 'get_blocking_client', None)
         client = await (blocking_client() if blocking_client is not None else self.signals.redis.get_client())
         # BLOCK 0 is a server-side indefinite wait, not a timed empty read.
-        pages = await client.xread({self.signals.key: self.position}, count=100, block=0)
+        pages = await client.xread(self.positions, count=100, block=0)
         hints = []
-        previous = self.position
-        for _, entries in pages:
+        resync = False
+        for stream, entries in pages:
+            key = self._text(stream)
+            previous = self.positions[key]
             for position, fields in entries:
-                self.position = position
+                self.positions[key] = position
                 try:
                     fields = {self._text(k): self._text(v) for k, v in fields.items()}
                     topic, subject = fields.get('topic'), fields.get('subject')
@@ -96,15 +104,17 @@ class ChangeCursor:
                     hints.append((RESYNC_TOPIC, '*'))
                     continue
                 hints.append((topic, subject))
-        if hints:
+            if not entries:
+                continue
             # A slow consumer may have lost the only hint for its topic or
             # subject when the shared stream was trimmed. Merely filtering
             # the retained hints could strand durable financial work forever.
             # Check only after a pushed batch; an idle XREAD stays blocked.
             retained = [] if self._text(previous) == '0-0' else await client.xrange(
-                self.signals.key, min=previous, max=previous, count=1)
-            if not retained:
-                hints.insert(0, (RESYNC_TOPIC, '*'))
+                key, min=previous, max=previous, count=1)
+            resync |= not retained
+        if resync:
+            hints.insert(0, (RESYNC_TOPIC, '*'))
         return hints
 
     @staticmethod
